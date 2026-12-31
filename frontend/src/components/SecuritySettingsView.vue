@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue';
+import { ref, computed, watch } from 'vue';
 import { Copy, RotateCw, LogOut } from 'lucide-vue-next';
 import { state, activeServer, setServerToken, toast } from '@/stores/app';
+import { copyToClipboard } from '@/bridge/native';
 import {
   changePassword,
   prepareTOTP,
@@ -15,12 +16,15 @@ import { generateQRSvg } from '@/core/qrcode';
 
 const emit = defineEmits<{
   (e: 'logged-out'): void;
+  (e: 'password-changed', newToken: string): void;
 }>();
 
 const curPw = ref('');
 const newPw = ref('');
 const newPw2 = ref('');
 const pwMsg = ref('');
+const pwBusy = ref(false);
+const totpBusy = ref(false);
 
 const showTotpSetup = ref(false);
 const totpSecret = ref('');
@@ -37,25 +41,49 @@ const srvName = ref(state.serverName);
 const accName = ref(state.accountName);
 const turnIP = ref(state.turnPublicIP);
 
-const qrSvg = computed(() => (totpUri.value ? generateQRSvg(totpUri.value) : ''));
+watch(
+  () => [state.serverName, state.accountName, state.turnPublicIP],
+  ([sn, an, tip]) => {
+    srvName.value = sn;
+    accName.value = an;
+    turnIP.value = tip;
+  },
+);
+
+const qrSvg = computed(() => {
+  if (!totpUri.value) return '';
+  try {
+    return generateQRSvg(totpUri.value);
+  } catch {
+    return '';
+  }
+});
 
 async function handleChangePassword() {
   pwMsg.value = '';
+  if (newPw.value.length < 8) {
+    pwMsg.value = '新密码长度至少为 8 位';
+    return;
+  }
   if (newPw.value !== newPw2.value) {
     pwMsg.value = '两次输入的新密码不一致';
     return;
   }
+  pwBusy.value = true;
   try {
     const res = await changePassword(activeServer.value.url, state.token, curPw.value, newPw.value);
     state.token = res.token;
     state.hostToken = res.host_token || state.hostToken;
     setServerToken(activeServer.value.id, res.token);
+    emit('password-changed', res.token);
     curPw.value = '';
     newPw.value = '';
     newPw2.value = '';
     toast('密码已更新，旧会话令牌已全部失效');
   } catch (e) {
     pwMsg.value = e instanceof Error ? e.message : '修改失败';
+  } finally {
+    pwBusy.value = false;
   }
 }
 
@@ -73,6 +101,8 @@ async function startTotpSetup() {
 }
 
 async function submitTotpEnable() {
+  if (totpBusy.value) return;
+  totpBusy.value = true;
   try {
     const res = await confirmTOTP(activeServer.value.url, state.token, totpCode.value.trim());
     state.totpEnabled = true;
@@ -82,6 +112,8 @@ async function submitTotpEnable() {
     toast('二次验证已开启，请保存恢复码');
   } catch (e) {
     toast(e instanceof Error ? e.message : '验证码不正确');
+  } finally {
+    totpBusy.value = false;
   }
 }
 
@@ -116,12 +148,8 @@ async function handleRotateHostToken() {
 }
 
 async function copyText(t: string, label: string) {
-  try {
-    await navigator.clipboard.writeText(t);
-    toast(`已复制${label}`);
-  } catch {
-    toast('请手动复制');
-  }
+  const ok = await copyToClipboard(t);
+  toast(ok ? `已复制${label}` : '请手动复制');
 }
 
 async function saveServerSettings() {
@@ -162,7 +190,7 @@ async function logoutAll() {
           <div class="field"><label>新密码（至少 8 位）</label><input v-model="newPw" class="input" type="password" required /></div>
           <div class="field"><label>确认新密码</label><input v-model="newPw2" class="input" type="password" required /></div>
           <p v-if="pwMsg" class="err-text">{{ pwMsg }}</p>
-          <button class="btn primary full" type="submit">更新密码</button>
+          <button class="btn primary full" type="submit" :disabled="pwBusy">{{ pwBusy ? '更新中...' : '更新密码' }}</button>
         </form>
       </div>
 
@@ -194,7 +222,7 @@ async function logoutAll() {
             </div>
             <div style="display:flex;gap:8px;">
               <input v-model="totpCode" class="input mono" maxlength="6" placeholder="6 位动态码" />
-              <button class="btn primary" type="button" @click="submitTotpEnable">确认</button>
+              <button class="btn primary" type="button" :disabled="totpBusy" @click="submitTotpEnable">确认</button>
             </div>
           </div>
         </template>

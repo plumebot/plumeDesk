@@ -33,6 +33,10 @@ target_link_libraries(plume-capture PRIVATE
     user32
 )
 
+if(MSVC)
+    target_compile_options(plume-capture PRIVATE /utf-8)
+endif()
+
 if(MINGW)
     target_link_options(plume-capture PRIVATE -static-libgcc -static-libstdc++ -Wl,--nxcompat -Wl,--dynamicbase -Wl,--high-entropy-va)
 endif()

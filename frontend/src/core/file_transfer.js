@@ -89,13 +89,28 @@ export class FileTransferClient {
         this._handleBinary(ev.data);
       }
     };
+
+    if (dc.readyState === 'open') {
+      this.h.onReady?.(true);
+      this.listDir('');
+    }
   }
 
   detachChannel() {
     this._flushLowResolvers();
+    for (const up of this.uploads.values()) {
+      up.cancelled = true;
+      up.ackResolve?.(false);
+    }
     this.uploads.clear();
     this.downloads.clear();
-    this.dc = null;
+    if (this.dc) {
+      this.dc.onopen = null;
+      this.dc.onclose = null;
+      this.dc.onmessage = null;
+      this.dc.onbufferedamountlow = null;
+      this.dc = null;
+    }
     this.h.onReady?.(false);
   }
 
@@ -112,11 +127,14 @@ export class FileTransferClient {
     if (!this.dc || this.dc.readyState !== 'open') return Promise.resolve();
     if (this.dc.bufferedAmount <= 256 * 1024) return Promise.resolve();
     return new Promise((resolve) => {
-      const timer = setTimeout(() => resolve(), 2000);
-      this.lowResolvers.push(() => {
+      const done = () => {
         clearTimeout(timer);
+        const idx = this.lowResolvers.indexOf(done);
+        if (idx >= 0) this.lowResolvers.splice(idx, 1);
         resolve();
-      });
+      };
+      const timer = setTimeout(done, 2000);
+      this.lowResolvers.push(done);
     });
   }
 
@@ -374,8 +392,27 @@ export class FileTransferClient {
       }
       const end = Math.min(offset + CHUNK_SIZE, file.size);
       const slice = await file.slice(offset, end).arrayBuffer();
+      if (up.cancelled || !this.isOpen()) {
+        this.uploads.delete(id);
+        return;
+      }
       const frame = encodeChunk(id, new Uint8Array(slice));
-      this.dc.send(frame);
+      try {
+        this.dc.send(frame);
+      } catch (e) {
+        this._upsertTask({
+          id,
+          dir: 'up',
+          name: file.name,
+          done: offset,
+          total: file.size,
+          speedMBs: 0,
+          status: 'error',
+          error: e instanceof Error ? e.message : '发送中断',
+        });
+        this.uploads.delete(id);
+        return;
+      }
       offset = end;
 
       const now = performance.now();
@@ -399,6 +436,11 @@ export class FileTransferClient {
       try {
         sha256 = await computeSHA256Hex(file);
       } catch {}
+    }
+    if (up.cancelled || !this.isOpen()) {
+      this._sendJSON({ type: 'cancel', id });
+      this.uploads.delete(id);
+      return;
     }
     const doneMsg = { type: 'upload_done', id };
     if (sha256) doneMsg.sha256 = sha256;

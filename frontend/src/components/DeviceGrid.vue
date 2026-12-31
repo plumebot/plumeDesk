@@ -1,13 +1,15 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue';
+import { ref, computed, watch } from 'vue';
 import { Power, Edit3, Trash2 } from 'lucide-vue-next';
 import { state, activeServer, toast, type DeviceInfo } from '@/stores/app';
 import { updateDeviceMeta, deleteOfflineDevice } from '@/core/api';
 import {
+  getLocalHostStatus,
   startLocalHost,
   stopLocalHost,
   installHostService,
   uninstallHostService,
+  extractErrorMessage,
 } from '@/bridge/native';
 
 const emit = defineEmits<{
@@ -30,6 +32,12 @@ const groups = computed(() => {
     if (d.group) set.add(d.group);
   }
   return ['ALL', 'ONLINE', ...Array.from(set)];
+});
+
+watch(groups, (gs) => {
+  if (!gs.includes(activeGroup.value)) {
+    activeGroup.value = 'ALL';
+  }
 });
 
 const filteredDevices = computed(() => {
@@ -85,12 +93,15 @@ async function removeOffline(d: DeviceInfo) {
 }
 
 async function toggleLocalHost(ev: Event) {
-  const checked = (ev.target as HTMLInputElement).checked;
+  const input = ev.target as HTMLInputElement;
+  const checked = input.checked;
+  const prev = Boolean(state.hostStatus?.running);
   hostBusy.value = true;
   try {
     if (checked) {
       const tok = state.hostToken;
       if (!tok) {
+        input.checked = prev;
         toast('当前服务器使用哈希 host_token，请先在「安全」页轮换生成凭证');
         return;
       }
@@ -101,26 +112,32 @@ async function toggleLocalHost(ev: Event) {
         activeServer.value.allowSelfSigned,
       );
       if (res) state.hostStatus = res;
+      input.checked = Boolean(state.hostStatus?.running);
       toast('已启动本机被控服务');
     } else {
       const res = await stopLocalHost();
       if (res) state.hostStatus = res;
+      input.checked = Boolean(state.hostStatus?.running);
       toast('已停止本机被控服务');
     }
   } catch (e) {
-    toast(e instanceof Error ? e.message : '操作本机被控失败');
+    input.checked = Boolean(state.hostStatus?.running);
+    toast(extractErrorMessage(e, '操作本机被控失败'));
   } finally {
     hostBusy.value = false;
   }
 }
 
 async function toggleHostService(ev: Event) {
-  const checked = (ev.target as HTMLInputElement).checked;
+  const input = ev.target as HTMLInputElement;
+  const checked = input.checked;
+  const prev = Boolean(state.hostStatus?.serviceInstalled);
   hostBusy.value = true;
   try {
     if (checked) {
       const tok = state.hostToken;
       if (!tok) {
+        input.checked = prev;
         toast('请先在「安全」页生成被控凭证');
         return;
       }
@@ -130,15 +147,22 @@ async function toggleHostService(ev: Event) {
         '',
         activeServer.value.allowSelfSigned,
       );
-      if (state.hostStatus) state.hostStatus.serviceInstalled = true;
+      const st = await getLocalHostStatus();
+      if (st) state.hostStatus = st;
+      input.checked = Boolean(state.hostStatus?.serviceInstalled);
       toast(msg || '已安装无人值守服务');
     } else {
       const msg = await uninstallHostService();
-      if (state.hostStatus) state.hostStatus.serviceInstalled = false;
+      const st = await getLocalHostStatus();
+      if (st) state.hostStatus = st;
+      input.checked = Boolean(state.hostStatus?.serviceInstalled);
       toast(msg || '已卸载无人值守服务');
     }
   } catch (e) {
-    toast(e instanceof Error ? e.message : '服务操作失败');
+    const st = await getLocalHostStatus().catch(() => null);
+    if (st) state.hostStatus = st;
+    input.checked = Boolean(state.hostStatus?.serviceInstalled);
+    toast(extractErrorMessage(e, '服务操作失败'));
   } finally {
     hostBusy.value = false;
   }

@@ -300,3 +300,70 @@ func TestZeroConfigOnboardingPassword2FAAndDeviceMeta(t *testing.T) {
 		t.Fatalf("unexpected persisted config: %+v", saved)
 	}
 }
+
+func TestTokenGenPersistenceAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	fileCfg, _, err := EnsureZeroConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("EnsureZeroConfig: %v", err)
+	}
+	var saveMu sync.Mutex
+	onCfgChange := func(mutator func(*FileConfig)) {
+		saveMu.Lock()
+		defer saveMu.Unlock()
+		mutator(&fileCfg)
+		if serr := SaveFileConfig(cfgPath, fileCfg); serr != nil {
+			t.Errorf("SaveFileConfig: %v", serr)
+		}
+	}
+
+	makeServer := func(fc FileConfig) *httptest.Server {
+		h := NewHub(Config{
+			PasswordHash:       fc.PasswordHash,
+			MustChangePassword: fc.MustChangePassword,
+			SessionSecret:      fc.SessionSecret,
+			TokenGen:           fc.TokenGen,
+			OnConfigChange:     onCfgChange,
+		})
+		mux := http.NewServeMux()
+		h.RegisterAPI(mux, APIOptions{})
+		return httptest.NewServer(mux)
+	}
+
+	ts1 := makeServer(fileCfg)
+	defer ts1.Close()
+
+	_, loginResp, _ := apiDo(t, ts1, http.MethodPost, "/api/auth/login", "", map[string]any{"password": DefaultInitialPassword})
+	oldTok, _ := loginResp["token"].(string)
+	if oldTok == "" {
+		t.Fatalf("expected onboarding token")
+	}
+
+	st, chResp, _ := apiDo(t, ts1, http.MethodPost, "/api/account/change-password", oldTok, map[string]any{
+		"current_password": DefaultInitialPassword,
+		"new_password":     "RestartSafe!2026",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("change-password failed: %d %+v", st, chResp)
+	}
+	newTok, _ := chResp["token"].(string)
+
+	reloaded, err := LoadFileConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadFileConfig: %v", err)
+	}
+	if reloaded.TokenGen <= 1 {
+		t.Fatalf("expected persisted token_gen > 1, got %d", reloaded.TokenGen)
+	}
+
+	ts2 := makeServer(reloaded)
+	defer ts2.Close()
+
+	if st, _, _ := apiDo(t, ts2, http.MethodGet, "/api/account/profile", oldTok, nil); st != http.StatusUnauthorized {
+		t.Fatalf("expected old token rejected after restart, got %d", st)
+	}
+	if st, _, _ := apiDo(t, ts2, http.MethodGet, "/api/account/profile", newTok, nil); st != http.StatusOK {
+		t.Fatalf("expected new token valid after restart, got %d", st)
+	}
+}

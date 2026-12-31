@@ -77,9 +77,35 @@ function saveJSON(key: string, val: unknown): void {
   } catch {}
 }
 
+const DEFAULT_PREFS: Prefs = {
+  mode: 'office',
+  fps: 60,
+  bitrateMbps: 4,
+  autoBitrate: true,
+  scaleHeight: 0,
+  codec: 'h264',
+  touchMode: 'trackpad',
+  autoClip: true,
+  physicalGamepad: true,
+  globalHotkeys: false,
+};
+
+const DEFAULT_UPDATE_SETTINGS: UpdateSettings = {
+  repo: DEFAULT_GITHUB_REPO,
+  channel: 'stable',
+  cnAccel: true,
+  customMirror: '',
+  autoCheck: true,
+};
+
 function initialServers(): ServerProfile[] {
-  const saved = loadJSON<ServerProfile[]>(STORAGE_KEYS.servers, []);
-  if (saved.length > 0) return saved;
+  const saved = loadJSON<unknown>(STORAGE_KEYS.servers, []);
+  if (Array.isArray(saved) && saved.length > 0) {
+    const valid = saved.filter(
+      (s): s is ServerProfile => Boolean(s && typeof s === 'object' && typeof (s as ServerProfile).id === 'string'),
+    );
+    if (valid.length > 0) return valid;
+  }
   const plat = detectPlatform();
   if (plat === 'web' && typeof window !== 'undefined' && window.location?.origin?.startsWith('http')) {
     return [
@@ -120,6 +146,7 @@ export const state = reactive({
   token: '',
   tokenScope: '' as '' | 'onboarding' | 'full',
   loginPasswordCache: '',
+  suppressAutoLogin: false,
   serverName: 'PlumeDesk Server',
   accountName: 'admin',
   mustChangePassword: false,
@@ -137,26 +164,12 @@ export const state = reactive({
 
   hostStatus: null as LocalHostStatus | null,
 
-  prefs: loadJSON<Prefs>(STORAGE_KEYS.prefs, {
-    mode: 'office',
-    fps: 60,
-    bitrateMbps: 4,
-    autoBitrate: true,
-    scaleHeight: 0,
-    codec: 'h264',
-    touchMode: 'trackpad',
-    autoClip: true,
-    physicalGamepad: true,
-    globalHotkeys: false,
-  }),
+  prefs: { ...DEFAULT_PREFS, ...loadJSON<Partial<Prefs>>(STORAGE_KEYS.prefs, {}) },
 
-  updateSettings: loadJSON<UpdateSettings>(STORAGE_KEYS.update, {
-    repo: DEFAULT_GITHUB_REPO,
-    channel: 'stable',
-    cnAccel: true,
-    customMirror: '',
-    autoCheck: true,
-  }),
+  updateSettings: {
+    ...DEFAULT_UPDATE_SETTINGS,
+    ...loadJSON<Partial<UpdateSettings>>(STORAGE_KEYS.update, {}),
+  },
   updateResult: null as UpdateCheckResult | null,
   updateChecking: false,
   updateError: '',

@@ -62,6 +62,7 @@ type FileConfig struct {
 	PasswordHash       string          `json:"password_hash,omitempty"`
 	MustChangePassword bool            `json:"must_change_password,omitempty"`
 	SessionSecret      string          `json:"session_secret,omitempty"`
+	TokenGen           int64           `json:"token_gen,omitempty"`
 	HostToken          string          `json:"host_token,omitempty"`
 	HostTokenHash      string          `json:"host_token_hash,omitempty"`
 	AllowedOrigins     []string        `json:"allowed_origins,omitempty"`

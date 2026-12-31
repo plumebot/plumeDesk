@@ -3,7 +3,9 @@
 package main
 
 import (
+	"errors"
 	"os"
+	"strings"
 
 	"golang.org/x/sys/windows/registry"
 )
@@ -18,19 +20,35 @@ func getAutoStartEnabled() bool {
 	}
 	defer k.Close()
 	v, _, err := k.GetStringValue(runValueName)
-	return err == nil && v != ""
+	if err != nil || strings.TrimSpace(v) == "" {
+		return false
+	}
+	exe := strings.Trim(strings.TrimSpace(v), `"`)
+	fi, serr := os.Stat(exe)
+	return serr == nil && !fi.IsDir()
 }
 
 func setAutoStartEnabled(enabled bool) bool {
+	if !enabled {
+		k, err := registry.OpenKey(registry.CURRENT_USER, runKeyPath, registry.SET_VALUE)
+		if err != nil {
+			if errors.Is(err, registry.ErrNotExist) {
+				return false
+			}
+			return getAutoStartEnabled()
+		}
+		defer k.Close()
+		if err := k.DeleteValue(runValueName); err != nil && !errors.Is(err, registry.ErrNotExist) {
+			return true
+		}
+		return false
+	}
+
 	k, _, err := registry.CreateKey(registry.CURRENT_USER, runKeyPath, registry.SET_VALUE)
 	if err != nil {
 		return false
 	}
 	defer k.Close()
-	if !enabled {
-		_ = k.DeleteValue(runValueName)
-		return false
-	}
 	exe, err := os.Executable()
 	if err != nil {
 		return false

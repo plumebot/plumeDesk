@@ -41,16 +41,24 @@ const newSrvName = ref('');
 const newSrvUrl = ref('');
 const newSrvSelfSigned = ref(true);
 
-async function probeCurrent() {
+let probeSeq = 0;
+
+async function probeCurrent(allowAutoResume = false) {
   const srv = activeServer.value;
   if (!srv) return;
+  const seq = ++probeSeq;
   probing.value = true;
   errorText.value = '';
+  totpRequired.value = false;
+  mustChangeDetected.value = false;
+  totp.value = '';
+  recoveryCode.value = '';
   try {
-    if (srv.allowSelfSigned && srv.url) {
-      await trustCertHost(srv.url, true);
+    if (srv.url) {
+      await trustCertHost(srv.url, Boolean(srv.allowSelfSigned));
     }
     const { info, rttMs } = await pingServer(srv.url);
+    if (seq !== probeSeq || activeServer.value?.id !== srv.id) return;
     srv.lastRttMs = rttMs;
     persistServers();
     serverOnline.value = true;
@@ -63,11 +71,12 @@ async function probeCurrent() {
     totpRequired.value = info.totp_required;
     mustChangeDetected.value = info.must_change_password;
 
-    // Auto-resume saved session token if still valid.
+    // Auto-resume saved session token only on initial app startup (not after explicit switch-server).
     const savedTok = getSavedToken(srv.id);
-    if (savedTok && !info.must_change_password) {
+    if (allowAutoResume && savedTok && !info.must_change_password) {
       try {
         const prof = await getProfile(srv.url, savedTok);
+        if (seq !== probeSeq || activeServer.value?.id !== srv.id) return;
         if (prof.scope === 'full') {
           state.token = savedTok;
           state.tokenScope = 'full';
@@ -79,15 +88,16 @@ async function probeCurrent() {
           return;
         }
       } catch {
-        clearSavedToken(srv.id);
+        if (seq === probeSeq) clearSavedToken(srv.id);
       }
     }
   } catch (e) {
+    if (seq !== probeSeq || activeServer.value?.id !== srv.id) return;
     serverOnline.value = false;
     serverStatusText.value = '连接失败';
     errorText.value = e instanceof Error ? `无法连接服务器：${e.message}` : '无法连接服务器';
   } finally {
-    probing.value = false;
+    if (seq === probeSeq) probing.value = false;
   }
 }
 
@@ -111,18 +121,21 @@ async function handleLogin() {
     state.accountName = res.account_name;
     state.mustChangePassword = res.must_change_password;
     state.totpEnabled = res.totp_enabled;
-    state.loginPasswordCache = password.value;
+    state.suppressAutoLogin = false;
 
-    if (res.scope === 'full') {
+    if (res.scope === 'onboarding') {
+      state.loginPasswordCache = password.value;
+      clearSavedToken(srv.id);
+    } else {
+      state.loginPasswordCache = '';
       setServerToken(srv.id, res.token);
       try {
         const prof = await getProfile(srv.url, res.token);
         state.hostToken = prof.host_token || '';
         state.recoveryRemaining = prof.recovery_remaining;
       } catch {}
-    } else {
-      clearSavedToken(srv.id);
     }
+    password.value = '';
     emit('authenticated', res.scope);
   } catch (e) {
     const err = e as APIError;
@@ -157,7 +170,6 @@ function addServer() {
   newSrvName.value = '';
   newSrvUrl.value = '';
   showAddServer.value = false;
-  void probeCurrent();
 }
 
 function removeServer(id: string) {
@@ -176,12 +188,14 @@ function removeServer(id: string) {
 watch(
   () => state.activeServerId,
   () => {
-    void probeCurrent();
+    void probeCurrent(false);
   },
 );
 
 onMounted(() => {
-  void probeCurrent();
+  const allowAuto = !state.suppressAutoLogin;
+  state.suppressAutoLogin = false;
+  void probeCurrent(allowAuto);
 });
 </script>
 
@@ -249,7 +263,7 @@ onMounted(() => {
             <button class="btn ghost sm" type="button" @click="showAddServer = !showAddServer">
               <Plus :size="13" /> 添加服务器
             </button>
-            <button class="btn ghost sm mono" type="button" :disabled="probing" @click="probeCurrent">
+            <button class="btn ghost sm mono" type="button" :disabled="probing" @click="probeCurrent(false)">
               <RefreshCw :size="13" :class="{ spin: probing }" />
               <span>{{ probing ? '探测中...' : serverStatusText }}</span>
             </button>
@@ -323,7 +337,7 @@ onMounted(() => {
           </p>
           <p v-if="errorText" class="err-text">{{ errorText }}</p>
 
-          <button class="btn primary full" type="submit" :disabled="loading || !serverOnline && !activeServer?.url">
+          <button class="btn primary full" type="submit" :disabled="loading">
             {{ loading ? '验证中...' : '连接并登录控制台' }}
           </button>
         </form>

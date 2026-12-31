@@ -114,10 +114,19 @@ func ensureClipWindowClass() bool {
 	return !clipClassErr
 }
 
+func openClipboardRetry() bool {
+	for i := 0; i < 3; i++ {
+		if r, _, _ := procOpenClip.Call(0); r != 0 {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return false
+}
+
 // GetClipboardText reads UTF-16 text from the Windows clipboard.
 func GetClipboardText() string {
-	r, _, _ := procOpenClip.Call(0)
-	if r == 0 {
+	if !openClipboardRetry() {
 		return ""
 	}
 	defer procCloseClip.Call()
@@ -161,8 +170,7 @@ func SetClipboardText(text string) bool {
 	}
 	size := uintptr(len(u16) * 2)
 
-	r, _, _ := procOpenClip.Call(0)
-	if r == 0 {
+	if !openClipboardRetry() {
 		return false
 	}
 	defer procCloseClip.Call()
@@ -220,8 +228,9 @@ func NewClipboardWatcher(onChange func(string)) *ClipboardWatcher {
 
 // MarkRemoteSet records text written from the remote viewer to prevent echoing it back.
 func (w *ClipboardWatcher) MarkRemoteSet(text string) {
+	cleaned := strings.ReplaceAll(text, "\x00", "")
 	w.mu.Lock()
-	w.lastText = text
+	w.lastText = cleaned
 	w.suppressUntil = time.Now().Add(1500 * time.Millisecond)
 	w.mu.Unlock()
 }
@@ -236,11 +245,16 @@ func (w *ClipboardWatcher) notifyChanged() {
 		w.mu.Unlock()
 		return
 	}
-	if text == w.lastText {
-		w.mu.Unlock()
-		return
+	if !w.suppressUntil.IsZero() && time.Now().Before(w.suppressUntil) {
+		normNew := strings.ReplaceAll(text, "\r\n", "\n")
+		normLast := strings.ReplaceAll(w.lastText, "\r\n", "\n")
+		if normNew == normLast {
+			w.lastText = text
+			w.mu.Unlock()
+			return
+		}
 	}
-	if !w.suppressUntil.IsZero() && time.Now().Before(w.suppressUntil) && text == w.lastText {
+	if text == w.lastText {
 		w.mu.Unlock()
 		return
 	}

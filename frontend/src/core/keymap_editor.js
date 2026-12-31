@@ -58,11 +58,14 @@ export class VirtualGamepadManager {
     this.activeProfileId = this.profiles[0]?.id || 'fps_default';
 
     this.activeWASD = { KeyW: false, KeyA: false, KeyS: false, KeyD: false };
+    this.activeReleases = new Set();
     this.camTouchId = null;
     this.camLast = { x: 0, y: 0 };
 
     this._initCameraZone();
-    this._bindEditorBar();
+    if (this.editorBarEl) {
+      this._bindEditorBar();
+    }
     this.render();
   }
 
@@ -164,6 +167,10 @@ export class VirtualGamepadManager {
         this.client.sendKey(k, false);
       }
     }
+    for (const fn of this.activeReleases) {
+      try { fn(); } catch {}
+    }
+    this.activeReleases.clear();
     this.camTouchId = null;
   }
 
@@ -303,9 +310,21 @@ export class VirtualGamepadManager {
       wrap.addEventListener('touchend', (e) => {
         e.preventDefault();
         e.stopPropagation();
-        reset();
+        for (const t of e.changedTouches) {
+          if (t.identifier === joyId) {
+            reset();
+            break;
+          }
+        }
       }, { passive: false });
-      wrap.addEventListener('touchcancel', reset);
+      wrap.addEventListener('touchcancel', (e) => {
+        for (const t of e.changedTouches) {
+          if (t.identifier === joyId) {
+            reset();
+            break;
+          }
+        }
+      });
     }
     return wrap;
   }
@@ -320,6 +339,7 @@ export class VirtualGamepadManager {
 
     if (!this.editing) {
       const activeIds = new Set();
+      let isDown = false;
       const sendPress = (down) => {
         if (item.kind === 'key' && item.code) {
           this.client.sendKey(item.code, down);
@@ -333,13 +353,26 @@ export class VirtualGamepadManager {
           }
         }
       };
+      const releaseBtn = () => {
+        activeIds.clear();
+        btn.classList.remove('active');
+        if (isDown) {
+          isDown = false;
+          sendPress(false);
+        }
+        this.activeReleases.delete(releaseBtn);
+      };
 
       btn.addEventListener('touchstart', (e) => {
         e.preventDefault();
         e.stopPropagation();
         for (const t of e.changedTouches) activeIds.add(t.identifier);
         btn.classList.add('active');
-        sendPress(true);
+        if (!isDown) {
+          isDown = true;
+          this.activeReleases.add(releaseBtn);
+          sendPress(true);
+        }
       }, { passive: false });
 
       const onEnd = (e) => {
@@ -347,8 +380,7 @@ export class VirtualGamepadManager {
         e.stopPropagation();
         for (const t of e.changedTouches) activeIds.delete(t.identifier);
         if (activeIds.size === 0) {
-          btn.classList.remove('active');
-          sendPress(false);
+          releaseBtn();
         }
       };
       btn.addEventListener('touchend', onEnd, { passive: false });
@@ -358,18 +390,20 @@ export class VirtualGamepadManager {
         e.preventDefault();
         e.stopPropagation();
         btn.classList.add('active');
-        sendPress(true);
+        if (!isDown) {
+          isDown = true;
+          this.activeReleases.add(releaseBtn);
+          sendPress(true);
+        }
       });
       btn.addEventListener('mouseup', (e) => {
         e.preventDefault();
         e.stopPropagation();
-        btn.classList.remove('active');
-        sendPress(false);
+        releaseBtn();
       });
       btn.addEventListener('mouseleave', () => {
-        if (btn.classList.contains('active')) {
-          btn.classList.remove('active');
-          sendPress(false);
+        if (isDown) {
+          releaseBtn();
         }
       });
     }
@@ -379,8 +413,11 @@ export class VirtualGamepadManager {
   _bindDragEdit(el, item) {
     let dragging = false;
     const onMove = (clientX, clientY) => {
-      item.x = Math.max(4, Math.min(96, Number(((clientX / window.innerWidth) * 100).toFixed(1))));
-      item.y = Math.max(8, Math.min(95, Number(((clientY / window.innerHeight) * 100).toFixed(1))));
+      const rect = this.overlayEl.getBoundingClientRect();
+      const w = rect.width || window.innerWidth;
+      const h = rect.height || window.innerHeight;
+      item.x = Math.max(4, Math.min(96, Number((((clientX - rect.left) / w) * 100).toFixed(1))));
+      item.y = Math.max(8, Math.min(95, Number((((clientY - rect.top) / h) * 100).toFixed(1))));
       el.style.left = `${item.x}%`;
       el.style.top = `${item.y}%`;
     };
@@ -408,15 +445,20 @@ export class VirtualGamepadManager {
 
   _bindEditorBar() {
     const bar = this.editorBarEl;
+    if (!bar) return;
     const $b = (id) => bar.querySelector(`#${id}`);
+    const on = (id, ev, fn) => {
+      const el = $b(id);
+      if (el) el.addEventListener(ev, fn);
+    };
 
-    $b('pad-profile-select').addEventListener('change', (e) => {
+    on('pad-profile-select', 'change', (e) => {
       this.activeProfileId = e.target.value;
       this.selectedId = null;
       this.render();
     });
 
-    $b('pad-profile-new').addEventListener('click', () => {
+    on('pad-profile-new', 'click', () => {
       const name = prompt('输入新键位方案名称：', `自定义方案 ${this.profiles.length + 1}`);
       if (!name) return;
       const cur = clone(this.getActiveProfile());
@@ -428,7 +470,7 @@ export class VirtualGamepadManager {
       this.render();
     });
 
-    $b('pad-profile-del').addEventListener('click', () => {
+    on('pad-profile-del', 'click', () => {
       if (this.profiles.length <= 1) {
         this.onToast('至少保留一个方案');
         return;
@@ -440,7 +482,7 @@ export class VirtualGamepadManager {
       this.render();
     });
 
-    $b('pad-profile-reset').addEventListener('click', () => {
+    on('pad-profile-reset', 'click', () => {
       this.profiles = defaultProfiles();
       this.activeProfileId = this.profiles[0].id;
       this.selectedId = null;
@@ -449,7 +491,7 @@ export class VirtualGamepadManager {
       this.onToast('已恢复默认键位');
     });
 
-    $b('pad-export-btn').addEventListener('click', () => {
+    on('pad-export-btn', 'click', () => {
       const data = JSON.stringify(this.profiles, null, 2);
       const blob = new Blob([data], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
@@ -460,7 +502,7 @@ export class VirtualGamepadManager {
       setTimeout(() => URL.revokeObjectURL(url), 2000);
     });
 
-    $b('pad-import-input').addEventListener('change', async (e) => {
+    on('pad-import-input', 'change', async (e) => {
       const file = e.target.files?.[0];
       e.target.value = '';
       if (!file) return;
@@ -480,15 +522,15 @@ export class VirtualGamepadManager {
       }
     });
 
-    $b('pad-add-btn').addEventListener('click', () => {
+    on('pad-add-btn', 'click', () => {
       const form = $b('pad-add-form');
-      form.classList.toggle('hidden');
+      if (form) form.classList.toggle('hidden');
     });
 
-    $b('pad-add-confirm').addEventListener('click', () => {
-      const kind = $b('pad-add-kind').value;
-      const label = $b('pad-add-label').value.trim() || 'Key';
-      const bind = $b('pad-add-bind').value.trim();
+    on('pad-add-confirm', 'click', () => {
+      const kind = $b('pad-add-kind')?.value || 'key';
+      const label = $b('pad-add-label')?.value.trim() || 'Key';
+      const bind = $b('pad-add-bind')?.value.trim() || '';
       const item = {
         id: `item_${Date.now().toString(36)}`,
         kind,
@@ -504,12 +546,13 @@ export class VirtualGamepadManager {
       const prof = this.getActiveProfile();
       prof.items.push(item);
       this.selectedId = item.id;
-      $b('pad-add-form').classList.add('hidden');
+      const form = $b('pad-add-form');
+      if (form) form.classList.add('hidden');
       this._saveProfiles();
       this.render();
     });
 
-    $b('pad-item-scale').addEventListener('input', (e) => {
+    on('pad-item-scale', 'input', (e) => {
       const item = this._getSelectedItem();
       if (!item) return;
       item.scale = Number(e.target.value);
@@ -518,7 +561,7 @@ export class VirtualGamepadManager {
       this._saveProfiles();
     });
 
-    $b('pad-item-opacity').addEventListener('input', (e) => {
+    on('pad-item-opacity', 'input', (e) => {
       const item = this._getSelectedItem();
       if (!item) return;
       item.opacity = Number(e.target.value);
@@ -527,14 +570,14 @@ export class VirtualGamepadManager {
       this._saveProfiles();
     });
 
-    $b('pad-cam-sens').addEventListener('input', (e) => {
+    on('pad-cam-sens', 'input', (e) => {
       const prof = this.getActiveProfile();
       if (!prof) return;
       prof.camSens = Number(e.target.value);
       this._saveProfiles();
     });
 
-    $b('pad-item-del').addEventListener('click', () => {
+    on('pad-item-del', 'click', () => {
       if (!this.selectedId) return;
       const prof = this.getActiveProfile();
       prof.items = prof.items.filter((i) => i.id !== this.selectedId);
@@ -543,7 +586,7 @@ export class VirtualGamepadManager {
       this.render();
     });
 
-    $b('pad-edit-done').addEventListener('click', () => {
+    on('pad-edit-done', 'click', () => {
       this.setEditing(false);
       this.onToast('键位布局已保存');
     });
@@ -556,30 +599,38 @@ export class VirtualGamepadManager {
 
   _syncEditorControls() {
     const bar = this.editorBarEl;
+    if (!bar) return;
     const $b = (id) => bar.querySelector(`#${id}`);
     const sel = $b('pad-profile-select');
-    sel.innerHTML = '';
-    for (const p of this.profiles) {
-      const opt = document.createElement('option');
-      opt.value = p.id;
-      opt.textContent = p.name;
-      sel.appendChild(opt);
+    if (sel) {
+      sel.innerHTML = '';
+      for (const p of this.profiles) {
+        const opt = document.createElement('option');
+        opt.value = p.id;
+        opt.textContent = p.name;
+        sel.appendChild(opt);
+      }
+      sel.value = this.activeProfileId;
     }
-    sel.value = this.activeProfileId;
 
     const prof = this.getActiveProfile();
-    if (prof) {
-      $b('pad-cam-sens').value = String(prof.camSens ?? 1.4);
+    const camSens = $b('pad-cam-sens');
+    if (prof && camSens) {
+      camSens.value = String(prof.camSens ?? 1.4);
     }
 
     const item = this._getSelectedItem();
-    $b('pad-selected-name').textContent = item ? `已选: ${item.label}` : '点选控件可调整';
-    $b('pad-item-scale').disabled = !item;
-    $b('pad-item-opacity').disabled = !item;
-    $b('pad-item-del').disabled = !item;
+    const selName = $b('pad-selected-name');
+    if (selName) selName.textContent = item ? `已选: ${item.label}` : '点选控件可调整';
+    const scaleEl = $b('pad-item-scale');
+    const opacityEl = $b('pad-item-opacity');
+    const delEl = $b('pad-item-del');
+    if (scaleEl) scaleEl.disabled = !item;
+    if (opacityEl) opacityEl.disabled = !item;
+    if (delEl) delEl.disabled = !item;
     if (item) {
-      $b('pad-item-scale').value = String(item.scale ?? 1);
-      $b('pad-item-opacity').value = String(item.opacity ?? 0.85);
+      if (scaleEl) scaleEl.value = String(item.scale ?? 1);
+      if (opacityEl) opacityEl.value = String(item.opacity ?? 0.85);
     }
   }
 }

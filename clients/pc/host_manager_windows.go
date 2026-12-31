@@ -6,29 +6,72 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
+
+const (
+	seeMaskNoCloseProcess = 0x00000040
+	waitInfinite          = 0xFFFFFFFF
+)
+
+type shellExecuteInfoW struct {
+	CbSize       uint32
+	FMask        uint32
+	HWnd         syscall.Handle
+	LpVerb       *uint16
+	LpFile       *uint16
+	LpParameters *uint16
+	LpDirectory  *uint16
+	NShow        int32
+	HInstApp     syscall.Handle
+	LpIDList     uintptr
+	LpClass      *uint16
+	HkeyClass    syscall.Handle
+	DwHotKey     uint32
+	HIcon        syscall.Handle
+	HProcess     syscall.Handle
+}
 
 type hostManager struct {
 	mu         sync.Mutex
 	cmd        *exec.Cmd
+	waitDone   chan struct{}
+	starting   bool
 	running    bool
 	pid        int
 	lastLog    string
 	serverURL  string
 	deviceName string
 	lastErr    string
+	onStatus   func(LocalHostStatus)
 }
 
 func newHostManager() *hostManager {
 	return &hostManager{
 		lastLog: "未启动本机被控",
+	}
+}
+
+func (m *hostManager) SetStatusHandler(fn func(LocalHostStatus)) {
+	m.mu.Lock()
+	m.onStatus = fn
+	m.mu.Unlock()
+}
+
+func (m *hostManager) emitStatus() {
+	m.mu.Lock()
+	fn := m.onStatus
+	m.mu.Unlock()
+	if fn != nil {
+		fn(m.Status())
 	}
 }
 
@@ -42,36 +85,45 @@ func findHostExe() (string, error) {
 		}
 		for _, c := range candidates {
 			if st, serr := os.Stat(c); serr == nil && !st.IsDir() {
-				abs, _ := filepath.Abs(c)
-				return abs, nil
+				if abs, aerr := filepath.Abs(c); aerr == nil {
+					return abs, nil
+				}
+				return c, nil
 			}
 		}
-	}
-	if st, serr := os.Stat(`build\plume-host.exe`); serr == nil && !st.IsDir() {
-		abs, _ := filepath.Abs(`build\plume-host.exe`)
-		return abs, nil
 	}
 	return "", fmt.Errorf("未找到 plume-host.exe，请确保与 PlumeDesk.exe 位于同一目录")
 }
 
 func toWSURL(raw string) string {
-	s := strings.TrimRight(strings.TrimSpace(raw), "/")
+	s := strings.TrimSpace(raw)
 	if s == "" {
 		return "ws://127.0.0.1:8443/ws"
 	}
-	if strings.HasPrefix(s, "ws://") || strings.HasPrefix(s, "wss://") {
-		if strings.HasSuffix(s, "/ws") {
-			return s
-		}
-		return s + "/ws"
+	if !strings.Contains(s, "://") {
+		s = "ws://" + s
 	}
-	if strings.HasPrefix(s, "https://") {
-		return "wss://" + strings.TrimPrefix(s, "https://") + "/ws"
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return "ws://" + strings.TrimRight(raw, "/") + "/ws"
 	}
-	if strings.HasPrefix(s, "http://") {
-		return "ws://" + strings.TrimPrefix(s, "http://") + "/ws"
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		u.Scheme = "wss"
+	case "http":
+		u.Scheme = "ws"
+	case "ws", "wss":
+		u.Scheme = strings.ToLower(u.Scheme)
+	default:
+		u.Scheme = "ws"
 	}
-	return "ws://" + s + "/ws"
+	p := strings.TrimRight(u.Path, "/")
+	if !strings.HasSuffix(p, "/ws") {
+		u.Path = p + "/ws"
+	} else {
+		u.Path = p
+	}
+	return u.String()
 }
 
 func isHostServiceInstalled() bool {
@@ -80,38 +132,50 @@ func isHostServiceInstalled() bool {
 	return cmd.Run() == nil
 }
 
+func isHostServiceRunning() bool {
+	cmd := exec.Command("sc.exe", "query", "PlumeDeskHost")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+	return strings.Contains(strings.ToUpper(string(out)), "RUNNING")
+}
+
 func (m *hostManager) Status() LocalHostStatus {
+	svcInstalled := isHostServiceInstalled()
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	return LocalHostStatus{
+	st := LocalHostStatus{
 		Running:          m.running,
-		ServiceInstalled: isHostServiceInstalled(),
+		ServiceInstalled: svcInstalled,
 		PID:              m.pid,
 		LastLog:          m.lastLog,
 		ServerURL:        m.serverURL,
 		DeviceName:       m.deviceName,
 		Error:            m.lastErr,
 	}
+	m.mu.Unlock()
+	return st
 }
 
 func (m *hostManager) Start(serverURL, hostToken, deviceName string, insecure bool) (LocalHostStatus, error) {
 	m.mu.Lock()
-	if m.running && m.cmd != nil && m.cmd.Process != nil {
-		st := LocalHostStatus{
-			Running:          true,
-			ServiceInstalled: isHostServiceInstalled(),
-			PID:              m.pid,
-			LastLog:          m.lastLog,
-			ServerURL:        m.serverURL,
-			DeviceName:       m.deviceName,
-		}
+	if m.starting || (m.running && m.cmd != nil && m.cmd.Process != nil) {
 		m.mu.Unlock()
-		return st, nil
+		return m.Status(), nil
 	}
+	m.starting = true
 	m.mu.Unlock()
+
+	clearStarting := func() {
+		m.mu.Lock()
+		m.starting = false
+		m.mu.Unlock()
+	}
 
 	hostExe, err := findHostExe()
 	if err != nil {
+		clearStarting()
 		return m.Status(), err
 	}
 	wsURL := toWSURL(serverURL)
@@ -133,14 +197,19 @@ func (m *hostManager) Start(serverURL, hostToken, deviceName string, insecure bo
 
 	if err := cmd.Start(); err != nil {
 		m.mu.Lock()
+		m.starting = false
 		m.lastErr = err.Error()
 		m.lastLog = "启动失败: " + err.Error()
 		m.mu.Unlock()
+		m.emitStatus()
 		return m.Status(), err
 	}
 
+	waitDone := make(chan struct{})
 	m.mu.Lock()
+	m.starting = false
 	m.cmd = cmd
+	m.waitDone = waitDone
 	m.running = true
 	m.pid = cmd.Process.Pid
 	m.serverURL = wsURL
@@ -148,8 +217,11 @@ func (m *hostManager) Start(serverURL, hostToken, deviceName string, insecure bo
 	m.lastErr = ""
 	m.lastLog = fmt.Sprintf("被控进程已启动 (PID %d) → %s", cmd.Process.Pid, wsURL)
 	m.mu.Unlock()
+	m.emitStatus()
 
+	var logWG sync.WaitGroup
 	readLog := func(r io.Reader) {
+		defer logWG.Done()
 		if r == nil {
 			return
 		}
@@ -160,18 +232,24 @@ func (m *hostManager) Start(serverURL, hostToken, deviceName string, insecure bo
 				continue
 			}
 			m.mu.Lock()
-			m.lastLog = line
+			if m.cmd == cmd {
+				m.lastLog = line
+			}
 			m.mu.Unlock()
 		}
 	}
+	logWG.Add(2)
 	go readLog(stdout)
 	go readLog(stderr)
 
 	go func() {
+		defer close(waitDone)
+		logWG.Wait()
 		werr := cmd.Wait()
 		m.mu.Lock()
 		if m.cmd == cmd {
 			m.cmd = nil
+			m.waitDone = nil
 			m.running = false
 			m.pid = 0
 			if werr != nil {
@@ -182,6 +260,7 @@ func (m *hostManager) Start(serverURL, hostToken, deviceName string, insecure bo
 			}
 		}
 		m.mu.Unlock()
+		m.emitStatus()
 	}()
 
 	return m.Status(), nil
@@ -190,7 +269,9 @@ func (m *hostManager) Start(serverURL, hostToken, deviceName string, insecure bo
 func (m *hostManager) Stop() (LocalHostStatus, error) {
 	m.mu.Lock()
 	cmd := m.cmd
+	waitDone := m.waitDone
 	m.cmd = nil
+	m.waitDone = nil
 	m.running = false
 	m.pid = 0
 	m.lastLog = "被控进程已停止"
@@ -198,63 +279,117 @@ func (m *hostManager) Stop() (LocalHostStatus, error) {
 
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
+		if waitDone != nil {
+			select {
+			case <-waitDone:
+			case <-time.After(3 * time.Second):
+			}
+		}
 	}
+	m.emitStatus()
 	return m.Status(), nil
 }
 
 var (
-	modShell32        = syscall.NewLazyDLL("shell32.dll")
-	procShellExecuteW = modShell32.NewProc("ShellExecuteW")
+	modShell32          = syscall.NewLazyDLL("shell32.dll")
+	procShellExecuteExW = modShell32.NewProc("ShellExecuteExW")
 )
 
-func shellExecuteRunAs(exe, params string) error {
-	verb, _ := syscall.UTF16PtrFromString("runas")
-	file, _ := syscall.UTF16PtrFromString(exe)
-	args, _ := syscall.UTF16PtrFromString(params)
-	dir, _ := syscall.UTF16PtrFromString(filepath.Dir(exe))
-	r, _, _ := procShellExecuteW.Call(
-		0,
-		uintptr(unsafe.Pointer(verb)),
-		uintptr(unsafe.Pointer(file)),
-		uintptr(unsafe.Pointer(args)),
-		uintptr(unsafe.Pointer(dir)),
-		1, // SW_SHOWNORMAL
-	)
-	if r <= 32 {
-		return fmt.Errorf("UAC 提权启动失败 (code=%d)", r)
+func rejectControlChars(s string) error {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("参数包含非法控制字符")
+		}
 	}
 	return nil
 }
 
+func shellExecuteRunAsWait(exe, params string) error {
+	verb, err := syscall.UTF16PtrFromString("runas")
+	if err != nil {
+		return err
+	}
+	file, err := syscall.UTF16PtrFromString(exe)
+	if err != nil {
+		return err
+	}
+	args, err := syscall.UTF16PtrFromString(params)
+	if err != nil {
+		return err
+	}
+	dir, err := syscall.UTF16PtrFromString(filepath.Dir(exe))
+	if err != nil {
+		return err
+	}
+	sei := shellExecuteInfoW{
+		CbSize:       uint32(unsafe.Sizeof(shellExecuteInfoW{})),
+		FMask:        seeMaskNoCloseProcess,
+		LpVerb:       verb,
+		LpFile:       file,
+		LpParameters: args,
+		LpDirectory:  dir,
+		NShow:        1, // SW_SHOWNORMAL
+	}
+	ok, _, callErr := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&sei)))
+	if ok == 0 {
+		return fmt.Errorf("UAC 提权启动失败: %v", callErr)
+	}
+	if sei.HProcess != 0 {
+		defer syscall.CloseHandle(sei.HProcess)
+		_, _ = syscall.WaitForSingleObject(sei.HProcess, 60000)
+		var exitCode uint32
+		if err := syscall.GetExitCodeProcess(sei.HProcess, &exitCode); err == nil && exitCode != 0 {
+			return fmt.Errorf("提权操作失败 (exit=%d)", exitCode)
+		}
+	}
+	return nil
+}
+
+func resolveServiceTokenPath() string {
+	if pd := strings.TrimSpace(os.Getenv("ProgramData")); pd != "" {
+		return filepath.Join(pd, "PlumeDesk", "host.token")
+	}
+	return filepath.Join(os.Getenv("LOCALAPPDATA"), "PlumeDesk", "host.token")
+}
+
 func (m *hostManager) InstallService(serverURL, hostToken, deviceName string, insecure bool) (string, error) {
+	if err := rejectControlChars(serverURL); err != nil {
+		return "", err
+	}
+	if err := rejectControlChars(deviceName); err != nil {
+		return "", err
+	}
 	hostExe, err := findHostExe()
 	if err != nil {
 		return "", err
 	}
-	cfgDir := filepath.Join(os.Getenv("LOCALAPPDATA"), "PlumeDesk")
-	if err := os.MkdirAll(cfgDir, 0700); err != nil {
+	// Stop user-mode local host first to avoid duplicate agents competing for capture/signaling.
+	_, _ = m.Stop()
+
+	tokFile := resolveServiceTokenPath()
+	if err := os.MkdirAll(filepath.Dir(tokFile), 0700); err != nil {
 		return "", err
 	}
-	tokFile := filepath.Join(cfgDir, "host.token")
 	if err := os.WriteFile(tokFile, []byte(hostToken), 0600); err != nil {
 		return "", err
 	}
 	wsURL := toWSURL(serverURL)
 	parts := []string{
 		"install",
-		"-server", fmt.Sprintf(`"%s"`, wsURL),
-		"-password-file", fmt.Sprintf(`"%s"`, tokFile),
+		"-server", syscall.EscapeArg(wsURL),
+		"-password-file", syscall.EscapeArg(tokFile),
 	}
-	if strings.TrimSpace(deviceName) != "" {
-		parts = append(parts, "-name", fmt.Sprintf(`"%s"`, strings.TrimSpace(deviceName)))
+	if dn := strings.TrimSpace(deviceName); dn != "" {
+		parts = append(parts, "-name", syscall.EscapeArg(dn))
 	}
 	if insecure {
 		parts = append(parts, "-insecure")
 	}
-	if err := shellExecuteRunAs(hostExe, strings.Join(parts, " ")); err != nil {
+	if err := shellExecuteRunAsWait(hostExe, strings.Join(parts, " ")); err != nil {
 		return "", err
 	}
-	return "已发起 UAC 提权安装 PlumeDeskHost 系统服务", nil
+	m.emitStatus()
+	return "PlumeDeskHost 系统服务已安装并启动", nil
 }
 
 func (m *hostManager) UninstallService() (string, error) {
@@ -262,8 +397,13 @@ func (m *hostManager) UninstallService() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := shellExecuteRunAs(hostExe, "uninstall"); err != nil {
+	if err := shellExecuteRunAsWait(hostExe, "uninstall"); err != nil {
 		return "", err
 	}
-	return "已发起 UAC 提权卸载 PlumeDeskHost 系统服务", nil
+	_ = os.Remove(resolveServiceTokenPath())
+	if la := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); la != "" {
+		_ = os.Remove(filepath.Join(la, "PlumeDesk", "host.token"))
+	}
+	m.emitStatus()
+	return "PlumeDeskHost 系统服务已卸载", nil
 }

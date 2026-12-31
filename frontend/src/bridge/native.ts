@@ -238,3 +238,46 @@ export function openExternal(url: string): void {
     window.open(url, '_blank', 'noopener');
   }
 }
+
+export function extractErrorMessage(e: unknown, fallback = '操作失败'): string {
+  if (typeof e === 'string' && e.trim()) return e;
+  if (e instanceof Error && e.message) return e.message;
+  return fallback;
+}
+
+export async function copyToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  if (window.PlumeAndroid?.copyText) {
+    try {
+      window.PlumeAndroid.copyText(text);
+      return true;
+    } catch {}
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function onHostStatusEvent(cb: (st: LocalHostStatus) => void): () => void {
+  const off = window.runtime?.EventsOn?.('host:status', (data) => {
+    if (data && typeof data === 'object') {
+      cb(data as LocalHostStatus);
+    }
+  });
+  return () => off?.();
+}
+
+export function onHotkeyEvent(cb: (evt: { code: string; down: boolean }) => void): () => void {
+  const off = window.runtime?.EventsOn?.('hotkey:key', (data) => {
+    if (data && typeof data === 'object') {
+      const rec = data as { code?: unknown; down?: unknown };
+      if (typeof rec.code === 'string') {
+        cb({ code: rec.code, down: Boolean(rec.down) });
+      }
+    }
+  });
+  return () => off?.();
+}

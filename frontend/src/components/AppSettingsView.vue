@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue';
+import { ref, computed, onMounted, onBeforeUnmount } from 'vue';
 import { Download, RefreshCw } from 'lucide-vue-next';
 import {
   state,
@@ -13,6 +13,7 @@ import {
   applyUpdate,
   getAutoStart,
   setAutoStart,
+  extractErrorMessage,
   type UpdateProgressEvent,
 } from '@/bridge/native';
 
@@ -22,6 +23,9 @@ const emit = defineEmits<{
 
 const autoStartEnabled = ref(false);
 const updProgress = ref<UpdateProgressEvent | null>(null);
+const updating = computed(() =>
+  Boolean(updProgress.value && ['downloading', 'verifying', 'applying'].includes(updProgress.value.stage)),
+);
 
 async function doCheckUpdate() {
   state.updateChecking = true;
@@ -46,6 +50,7 @@ async function doCheckUpdate() {
 }
 
 async function doApplyUpdate() {
+  if (updating.value) return;
   const res = state.updateResult;
   if (!res?.resolvedUrl) {
     toast('未找到当前平台的更新包地址');
@@ -58,21 +63,31 @@ async function doApplyUpdate() {
       if (evt.stage === 'error') toast(evt.message);
     });
   } catch (e) {
-    updProgress.value = { stage: 'error', percent: 0, message: e instanceof Error ? e.message : '更新失败' };
+    updProgress.value = { stage: 'error', percent: 0, message: extractErrorMessage(e, '更新失败') };
   }
 }
 
 async function togglePCAutoStart(ev: Event) {
-  const checked = (ev.target as HTMLInputElement).checked;
+  const input = ev.target as HTMLInputElement;
+  const checked = input.checked;
   const ok = await setAutoStart(checked);
   autoStartEnabled.value = ok;
-  toast(ok ? '已开启开机自启' : '已关闭开机自启');
+  input.checked = ok;
+  if (checked && !ok) {
+    toast('开启开机自启失败');
+  } else {
+    toast(ok ? '已开启开机自启' : '已关闭开机自启');
+  }
 }
 
 onMounted(async () => {
   if (state.platform === 'pc') {
     autoStartEnabled.value = await getAutoStart();
   }
+});
+
+onBeforeUnmount(() => {
+  window.__plumeOnUpdateProgress = undefined;
 });
 </script>
 
@@ -179,9 +194,10 @@ onMounted(async () => {
             v-if="state.updateResult?.hasUpdate"
             class="btn primary"
             type="button"
+            :disabled="updating"
             @click="doApplyUpdate"
           >
-            <Download :size="13" /> 升级至 {{ state.updateResult.latestVersion }}
+            <Download :size="13" /> {{ updating ? '更新中...' : `升级至 ${state.updateResult.latestVersion}` }}
           </button>
         </div>
 

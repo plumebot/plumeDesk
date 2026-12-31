@@ -8,7 +8,7 @@ import { TouchInputController } from '@/core/input_touch.js';
 import { PhysicalGamepadController } from '@/core/input_gamepad.js';
 import { FileTransferClient, formatBytes } from '@/core/file_transfer.js';
 import { VirtualGamepadManager } from '@/core/keymap_editor.js';
-import { setGlobalHotkeyHook, setRemoteMobileMode } from '@/bridge/native';
+import { setGlobalHotkeyHook, setRemoteMobileMode, copyToClipboard, onHotkeyEvent } from '@/bridge/native';
 
 const props = defineProps<{
   client: InstanceType<typeof PlumeClient>;
@@ -23,6 +23,7 @@ const emit = defineEmits<{
 const videoEl = ref<HTMLVideoElement | null>(null);
 const cursorEl = ref<HTMLElement | null>(null);
 const padOverlayEl = ref<HTMLElement | null>(null);
+const padEditorBarEl = ref<HTMLElement | null>(null);
 
 const connecting = ref(true);
 const connectingText = ref('正在建立低延迟 WebRTC 连接...');
@@ -69,13 +70,18 @@ const fileTasks = ref<Array<{ id: string; dir: string; name: string; done: numbe
 
 // Mobile float ball
 const ballOpen = ref(false);
-const isTouch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+const isTouch =
+  state.platform === 'android' ||
+  (typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(pointer: coarse) and (hover: none)').matches));
 
+let dragCounter = 0;
 let pcInput: InstanceType<typeof PCInputController> | null = null;
 let touchCtrl: InstanceType<typeof TouchInputController> | null = null;
 let physGamepad: InstanceType<typeof PhysicalGamepadController> | null = null;
 let padManager: InstanceType<typeof VirtualGamepadManager> | null = null;
 let fileClient: InstanceType<typeof FileTransferClient> | null = null;
+let offHotkey: (() => void) | null = null;
 let lastClipText = '';
 let pendingClipText = '';
 let onTrackFn: ((s: MediaStream) => void) | null = null;
@@ -115,10 +121,17 @@ function changeDisplay() {
 }
 
 function changeCodec() {
+  if (codec.value === 'h265' && (!hevcSupported.value || !supportsWebRTCH265())) {
+    toast('当前设备或浏览器不支持 WebRTC H.265，保持 H.264');
+    codec.value = 'h264';
+    state.prefs.codec = 'h264';
+    persistPrefs();
+    return;
+  }
   state.prefs.codec = codec.value;
   persistPrefs();
   props.client.startSession(props.device.device_id, {
-    codec: codec.value === 'h265' && supportsWebRTCH265() ? 'h265' : 'h264',
+    codec: codec.value,
   });
   connecting.value = true;
   connectingText.value = `正在协商 ${codec.value.toUpperCase()} 编码...`;
@@ -246,13 +259,39 @@ function onUploadFiles(ev: Event) {
   }
 }
 
+function onTextKeydown(ev: KeyboardEvent) {
+  if (ev.isComposing) return;
+  ev.preventDefault();
+  sendText();
+}
+
+function onDragEnter() {
+  dragCounter++;
+  dropActive.value = true;
+}
+
+function onDragLeave() {
+  dragCounter = Math.max(0, dragCounter - 1);
+  if (dragCounter === 0) dropActive.value = false;
+}
+
 function onDropFile(ev: DragEvent) {
   ev.preventDefault();
+  dragCounter = 0;
   dropActive.value = false;
   if (ev.dataTransfer?.files?.length) {
     filePanelOpen.value = true;
     void fileClient?.uploadFiles(ev.dataTransfer.files, fileCurPath.value);
   }
+}
+
+function retryPendingClipboard() {
+  if (!pendingClipText) return;
+  const text = pendingClipText;
+  pendingClipText = '';
+  void copyToClipboard(text).then((ok) => {
+    if (ok) toast('已同步远端剪贴板');
+  });
 }
 
 function openFileDir(path: string) {
@@ -325,13 +364,27 @@ onMounted(async () => {
     },
   });
   physGamepad.setEnabled(state.prefs.physicalGamepad);
+  physPadCount.value = physGamepad.connectedNames.length;
 
   if (padOverlayEl.value) {
     try {
-      padManager = new VirtualGamepadManager(padOverlayEl.value, props.client, {
-        onToast: (m: string) => toast(m),
-      });
-    } catch {}
+      padManager = new VirtualGamepadManager(
+        padOverlayEl.value,
+        padEditorBarEl.value,
+        props.client,
+        (m: string) => toast(m),
+      );
+    } catch (e) {
+      console.warn('VirtualGamepadManager init failed', e);
+    }
+  }
+
+  if (state.platform === 'pc') {
+    offHotkey = onHotkeyEvent(({ code, down }) => {
+      if (isSessionActive()) {
+        props.client.sendKey(code, down);
+      }
+    });
   }
 
   onTrackFn = (stream: MediaStream) => {
@@ -343,6 +396,7 @@ onMounted(async () => {
       if (!videoEl.value) return;
       videoEl.value.muted = true;
       audioMuted.value = true;
+      props.client.sendAudioEnabled(false);
       videoEl.value.play().catch(() => {});
       toast('浏览器限制自动播放声音，点击顶部声音图标开启');
     });
@@ -350,6 +404,9 @@ onMounted(async () => {
   };
 
   // Wire per-session callbacks onto client.
+  props.client.h.onCtrlOpen = () => {
+    sendModeUpdate();
+  };
   props.client.h.onTrack = onTrackFn;
   props.client.h.onRTCState = (st: string) => {
     if (st === 'connecting') connectingText.value = '正在打洞直连 / 协商传输通道...';
@@ -373,6 +430,8 @@ onMounted(async () => {
     if (typeof info.privacyEnabled === 'boolean') privacyEnabled.value = info.privacyEnabled;
     if (typeof info.virtualDisplay === 'boolean') virtualDisplay.value = info.virtualDisplay;
     if (typeof info.gamepadAvailable === 'boolean') physPadAvail.value = info.gamepadAvailable;
+    if (typeof info.monitorIndex === 'number') monitorIndex.value = info.monitorIndex;
+    if (typeof info.scaleHeight === 'number') scaleHeight.value = info.scaleHeight;
     if (Array.isArray(info.monitors)) {
       monitors.value = info.monitors as typeof monitors.value;
     }
@@ -385,12 +444,12 @@ onMounted(async () => {
     if (!text) return;
     if (auto && !state.prefs.autoClip) return;
     lastClipText = text;
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyToClipboard(text);
+    if (ok) {
       if (!auto) toast('已同步远端剪贴板');
-    } catch {
+    } else {
       pendingClipText = text;
-      if (!auto) toast('剪贴板权限受限，点击页面后重试');
+      if (!auto) toast('剪贴板权限受限，点击画面后重试');
     }
   };
   props.client.h.onFileChannel = (ch: RTCDataChannel | null) => {
@@ -411,13 +470,28 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   document.removeEventListener('pointerlockchange', handlePointerLockChange);
   window.__plumeOnBackPressed = undefined;
+  offHotkey?.();
+  offHotkey = null;
   void setGlobalHotkeyHook(false);
   setRemoteMobileMode(false);
-  touchCtrl?.releaseWakeLock();
+  pcInput?.destroy();
+  touchCtrl?.destroy();
   physGamepad?.destroy();
+  padManager?.releaseAll();
   fileClient?.detachChannel();
+  props.client.h.onCtrlOpen = undefined;
   props.client.h.onTrack = undefined;
+  props.client.h.onRTCState = undefined;
+  props.client.h.onStats = undefined;
+  props.client.h.onHostInfo = undefined;
+  props.client.h.onCursor = undefined;
+  props.client.h.onClipboardData = undefined;
   props.client.h.onFileChannel = undefined;
+  props.client.h.onCodecFallback = undefined;
+  props.client.stopSession(true);
+  if (videoEl.value) {
+    videoEl.value.srcObject = null;
+  }
   if (document.pointerLockElement) {
     document.exitPointerLock();
   }
@@ -428,15 +502,40 @@ onBeforeUnmount(() => {
 <template>
   <div
     class="remote-root"
-    @dragover.prevent="dropActive = true"
-    @dragleave.self="dropActive = false"
+    @click="retryPendingClipboard"
+    @dragenter.prevent="onDragEnter"
+    @dragover.prevent
+    @dragleave="onDragLeave"
     @drop="onDropFile"
   >
     <video ref="videoEl" class="remote-video" autoplay playsinline :muted="audioMuted"></video>
     <div ref="cursorEl" class="virtual-cursor hidden"></div>
     <div ref="padOverlayEl" class="gamepad-overlay" :class="{ hidden: !gamepadOn, editing: padEditing }"></div>
+    <div ref="padEditorBarEl" class="pad-editor-bar" :class="{ hidden: !padEditing }">
+      <select id="pad-profile-select" class="select" style="width:120px;padding:3px 6px;"></select>
+      <button id="pad-profile-new" type="button" class="btn ghost sm">新建</button>
+      <button id="pad-profile-del" type="button" class="btn ghost sm">删方案</button>
+      <button id="pad-profile-reset" type="button" class="btn ghost sm">重置</button>
+      <button id="pad-add-btn" type="button" class="btn secondary sm">添加</button>
+      <span id="pad-selected-name" class="mono">点选控件可调整</span>
+      <label>缩放 <input id="pad-item-scale" type="range" min="0.6" max="1.8" step="0.05" disabled style="width:64px;" /></label>
+      <label>透明 <input id="pad-item-opacity" type="range" min="0.2" max="1" step="0.05" disabled style="width:64px;" /></label>
+      <label>视角 <input id="pad-cam-sens" type="range" min="0.5" max="3" step="0.1" style="width:64px;" /></label>
+      <button id="pad-item-del" type="button" class="btn ghost sm" disabled>删除</button>
+      <button id="pad-edit-done" type="button" class="btn primary sm">完成</button>
+      <div id="pad-add-form" class="hidden" style="display:flex;gap:4px;width:100%;align-items:center;">
+        <select id="pad-add-kind" class="select" style="width:84px;padding:2px 4px;">
+          <option value="key">按键</option>
+          <option value="mouse">鼠标</option>
+          <option value="macro">组合键</option>
+        </select>
+        <input id="pad-add-label" class="input" placeholder="标签" style="width:72px;padding:2px 6px;" />
+        <input id="pad-add-bind" class="input mono" placeholder="KeyG / 0 / Ctrl+C" style="width:130px;padding:2px 6px;" />
+        <button id="pad-add-confirm" type="button" class="btn primary sm">确定</button>
+      </div>
+    </div>
 
-    <div v-if="dropActive" class="drop-overlay">
+    <div v-if="dropActive" class="drop-overlay" style="pointer-events:none;">
       <div class="drop-box mono">DROP // 松手上传文件至远端电脑</div>
     </div>
 
@@ -511,7 +610,7 @@ onBeforeUnmount(() => {
           上传文件
           <input type="file" multiple hidden @change="onUploadFiles" />
         </label>
-        <button class="btn secondary sm" @click="openFileDir(fileParentPath)">上一级</button>
+        <button class="btn secondary sm" :disabled="!fileParentPath" @click="openFileDir(fileParentPath)">上一级</button>
         <button class="btn secondary sm" @click="openFileDir(fileCurPath)">刷新</button>
       </div>
       <div class="chip-group" style="margin-bottom:8px;">
@@ -535,9 +634,10 @@ onBeforeUnmount(() => {
       </div>
       <div v-if="fileTasks.length > 0" class="task-list">
         <div v-for="t in fileTasks" :key="t.id" class="task-item mono">
-          <div style="display:flex;justify-content:space-between;font-size:10.5px;">
-            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{{ t.dir === 'up' ? '↑' : '↓' }} {{ t.name }}</span>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:10.5px;">
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">{{ t.dir === 'up' ? '↑' : '↓' }} {{ t.name }}</span>
             <span>{{ t.status === 'done' ? 'OK' : t.status === 'error' ? 'ERR' : `${Math.round((t.done / Math.max(1, t.total)) * 100)}%` }}</span>
+            <button v-if="t.status === 'active'" class="icon-btn" type="button" title="取消" style="padding:0 4px;" @click="fileClient?.cancel(t.id)">×</button>
           </div>
         </div>
       </div>
@@ -620,7 +720,7 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <div style="display:flex;gap:6px;">
-            <input v-model="softText" class="input" placeholder="输入文字发送到远端..." @keyup.enter="sendText" />
+            <input v-model="softText" class="input" placeholder="输入文字发送到远端..." @keydown.enter="onTextKeydown" />
             <button class="btn secondary sm" @click="sendText">发送</button>
           </div>
         </div>

@@ -4,7 +4,7 @@ import { Copy, Sun, Moon, Minus, Square, X, ArrowLeft } from 'lucide-vue-next';
 import { state, activeServer, setServerToken, toggleTheme, toast } from '@/stores/app';
 import { changePassword, prepareTOTP, confirmTOTP } from '@/core/api';
 import { generateQRSvg } from '@/core/qrcode';
-import { minimizeWindow, toggleMaximizeWindow, quitApp } from '@/bridge/native';
+import { minimizeWindow, toggleMaximizeWindow, quitApp, copyToClipboard } from '@/bridge/native';
 
 const emit = defineEmits<{
   (e: 'done'): void;
@@ -21,9 +21,17 @@ const loading = ref(false);
 const totpSecret = ref('');
 const totpUri = ref('');
 const totpCode = ref('');
+const totpPrepError = ref('');
 const recoveryCodes = ref<string[]>([]);
 
-const qrSvg = computed(() => (totpUri.value ? generateQRSvg(totpUri.value) : ''));
+const qrSvg = computed(() => {
+  if (!totpUri.value) return '';
+  try {
+    return generateQRSvg(totpUri.value);
+  } catch {
+    return '';
+  }
+});
 
 const pwStrength = computed(() => {
   const v = newPw.value;
@@ -34,6 +42,17 @@ const pwStrength = computed(() => {
   if (/[^A-Za-z0-9]/.test(v)) s += 25;
   return s;
 });
+
+async function loadTotpSetup() {
+  totpPrepError.value = '';
+  try {
+    const prep = await prepareTOTP(activeServer.value.url, state.token);
+    totpSecret.value = prep.secret;
+    totpUri.value = prep.otpauth_uri;
+  } catch (e) {
+    totpPrepError.value = e instanceof Error ? e.message : '生成二次验证二维码失败，请重试';
+  }
+}
 
 async function submitPassword() {
   err.value = '';
@@ -58,26 +77,19 @@ async function submitPassword() {
     state.hostToken = res.host_token || state.hostToken;
     state.loginPasswordCache = '';
     setServerToken(activeServer.value.id, res.token);
-
-    // Automatically prepare 2FA QR code for step 2.
-    const prep = await prepareTOTP(activeServer.value.url, res.token);
-    totpSecret.value = prep.secret;
-    totpUri.value = prep.otpauth_uri;
     step.value = 2;
   } catch (e) {
     err.value = e instanceof Error ? e.message : '修改密码失败';
-  } finally {
     loading.value = false;
+    return;
   }
+  await loadTotpSetup();
+  loading.value = false;
 }
 
 async function copySecret() {
-  try {
-    await navigator.clipboard.writeText(totpSecret.value);
-    toast('已复制 Base32 密钥');
-  } catch {
-    toast('请手动复制密钥');
-  }
+  const ok = await copyToClipboard(totpSecret.value);
+  toast(ok ? '已复制 Base32 密钥' : '请手动复制密钥');
 }
 
 async function enable2FA() {
@@ -170,7 +182,11 @@ async function enable2FA() {
 
       <div v-else>
         <template v-if="recoveryCodes.length === 0">
-          <div class="qr-wrap">
+          <div v-if="totpPrepError" class="err-text" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <span>{{ totpPrepError }}</span>
+            <button class="btn ghost sm" type="button" @click="loadTotpSetup">重试</button>
+          </div>
+          <div v-else class="qr-wrap">
             <div class="qr-box" v-html="qrSvg"></div>
             <div class="qr-meta">
               <div style="font-size:12.5px;font-weight:700;">扫码绑定 TOTP 验证器</div>

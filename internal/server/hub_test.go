@@ -244,6 +244,22 @@ func TestHubCheckOriginCSWSH(t *testing.T) {
 		t.Fatalf("expected allowlisted origin ws allowed, got %v", err)
 	}
 	_ = cTrusted.Close()
+
+	// Android LocalAssetServer loopback origin allowed
+	hLoopback := http.Header{"Origin": []string{"http://127.0.0.1:18443"}}
+	cLoopback, _, err := websocket.DefaultDialer.Dial(wsURL, hLoopback)
+	if err != nil {
+		t.Fatalf("expected loopback origin ws allowed, got %v", err)
+	}
+	_ = cLoopback.Close()
+
+	// Wails PC client origin allowed
+	hWails := http.Header{"Origin": []string{"http://wails.localhost"}}
+	cWails, _, err := websocket.DefaultDialer.Dial(wsURL, hWails)
+	if err != nil {
+		t.Fatalf("expected wails origin ws allowed, got %v", err)
+	}
+	_ = cWails.Close()
 }
 
 func TestHubTOTPLockoutCannotBeResetByHostLoginAndReplayBlocked(t *testing.T) {

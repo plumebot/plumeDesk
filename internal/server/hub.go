@@ -30,6 +30,7 @@ type Config struct {
 	PasswordHash       string
 	MustChangePassword bool
 	SessionSecret      string
+	TokenGen           int64
 	HostToken          string
 	HostTokenHash      string
 	AllowedOrigins     []string
@@ -80,6 +81,7 @@ type session struct {
 // Hub coordinates WebSocket signaling between hosts and web/mobile clients.
 type Hub struct {
 	cfg            Config
+	customSTUN     bool
 	upgrader       websocket.Upgrader
 	trustedProxies []netip.Prefix
 	authSem        chan struct{}
@@ -113,13 +115,7 @@ type Hub struct {
 }
 
 func NewHub(cfg Config) *Hub {
-	if len(cfg.STUNURLs) == 0 {
-		if cfg.TURNIP != "" && cfg.TURNPort > 0 {
-			cfg.STUNURLs = []string{fmt.Sprintf("stun:%s:%d", cfg.TURNIP, cfg.TURNPort)}
-		} else {
-			cfg.STUNURLs = []string{"stun:stun.miwifi.com:3478", "stun:stun.l.google.com:19302"}
-		}
-	}
+	customSTUN := len(cfg.STUNURLs) > 0
 	if cfg.ServerName == "" {
 		cfg.ServerName = DefaultServerName
 	}
@@ -152,8 +148,13 @@ func NewHub(cfg Config) *Hub {
 		log.Printf("[signal] warning: invalid trusted_proxy_ips config: %v", err)
 	}
 	recCopy := append([]string(nil), cfg.TOTPRecoveryHashes...)
+	initGen := int64(1)
+	if cfg.TokenGen > 1 {
+		initGen = cfg.TokenGen
+	}
 	h := &Hub{
 		cfg:                cfg,
+		customSTUN:         customSTUN,
 		trustedProxies:     trusted,
 		authSem:            make(chan struct{}, semCap),
 		totpReplay:         NewTOTPReplayGuard(),
@@ -171,7 +172,7 @@ func NewHub(cfg Config) *Hub {
 		totpRecoveryHashes: recCopy,
 		sessionSecret:      sessSec,
 		turnIP:             strings.TrimSpace(cfg.TURNIP),
-		tokenGen:           1,
+		tokenGen:           initGen,
 		revokedTokens:      make(map[string]int64),
 		hosts:              make(map[string]*peer),
 		clients:            make(map[string]*peer),
@@ -201,6 +202,10 @@ func checkWSOrigin(r *http.Request, allowed []string) bool {
 		return true
 	}
 	if strings.EqualFold(u.Hostname(), "wails.localhost") || strings.EqualFold(u.Hostname(), "appassets.androidplatform.net") {
+		return true
+	}
+	if (strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")) &&
+		(u.Hostname() == "127.0.0.1" || strings.EqualFold(u.Hostname(), "localhost")) {
 		return true
 	}
 	for _, a := range allowed {
@@ -377,8 +382,12 @@ func (h *Hub) buildICEServers(userID string) []proto.ICEServer {
 	turnIP := h.turnIP
 	h.authMu.RUnlock()
 	var list []proto.ICEServer
-	if len(h.cfg.STUNURLs) > 0 {
+	if h.customSTUN {
 		list = append(list, proto.ICEServer{URLs: h.cfg.STUNURLs})
+	} else if turnIP != "" && h.cfg.TURNPort > 0 {
+		list = append(list, proto.ICEServer{URLs: []string{fmt.Sprintf("stun:%s:%d", turnIP, h.cfg.TURNPort)}})
+	} else {
+		list = append(list, proto.ICEServer{URLs: []string{"stun:stun.miwifi.com:3478", "stun:stun.l.google.com:19302"}})
 	}
 	if turnIP != "" && h.cfg.TURNPort > 0 && h.cfg.TURNSecret != "" {
 		user, cred := GenerateTURNCredentials(h.cfg.TURNSecret, userID, 2*time.Hour)

@@ -34,7 +34,7 @@ android {
                 storeFile = file(ksPath!!)
                 storePassword = ksPass
                 this.keyAlias = keyAlias
-                keyPassword = keyPass ?: ksPass
+                keyPassword = keyPass?.takeIf { it.isNotBlank() } ?: ksPass
             }
         }
     }

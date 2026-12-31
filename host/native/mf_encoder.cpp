@@ -4,6 +4,7 @@
 #include <mferror.h>
 #include <objbase.h>
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 static std::string WideToUTF8(const WCHAR* ws) {
@@ -63,6 +64,7 @@ bool MFH264Encoder::InitExact(int width, int height, int fps, int bitrate_kbps, 
     fps_ = std::clamp(fps, 1, 240);
     bitrate_kbps_ = std::clamp(bitrate_kbps, 300, 200000);
     need_idr_ = true;
+    pending_inputs_ = 0;
 
     HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
     if (FAILED(hr)) {
@@ -83,22 +85,27 @@ bool MFH264Encoder::InitExact(int width, int height, int fps, int bitrate_kbps, 
 }
 
 void MFH264Encoder::Shutdown() {
+    if (codec_api_) {
+        codec_api_->Release();
+        codec_api_ = nullptr;
+    }
+    if (event_gen_) {
+        event_gen_->Release();
+        event_gen_ = nullptr;
+    }
     if (mft_) {
         if (streaming_started_) {
             mft_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
             mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
             streaming_started_ = false;
         }
+        IMFShutdown* shutdown = nullptr;
+        if (SUCCEEDED(mft_->QueryInterface(__uuidof(IMFShutdown), reinterpret_cast<void**>(&shutdown))) && shutdown) {
+            shutdown->Shutdown();
+            shutdown->Release();
+        }
         mft_->Release();
         mft_ = nullptr;
-    }
-    if (event_gen_) {
-        event_gen_->Release();
-        event_gen_ = nullptr;
-    }
-    if (codec_api_) {
-        codec_api_->Release();
-        codec_api_ = nullptr;
     }
     if (mf_started_) {
         MFShutdown();
@@ -109,6 +116,7 @@ void MFH264Encoder::Shutdown() {
     cached_pps_.clear();
     is_async_ = false;
     is_hardware_ = false;
+    pending_inputs_ = 0;
     encoder_name_.clear();
 }
 
@@ -157,8 +165,17 @@ bool MFH264Encoder::TryCreateMFT(UINT32 flags, bool hardware, int codec) {
         if (is_async_) {
             mft_->QueryInterface(__uuidof(IMFMediaEventGenerator), reinterpret_cast<void**>(&event_gen_));
             if (!event_gen_) {
+                IMFShutdown* shutdown = nullptr;
+                if (SUCCEEDED(mft_->QueryInterface(__uuidof(IMFShutdown), reinterpret_cast<void**>(&shutdown))) && shutdown) {
+                    shutdown->Shutdown();
+                    shutdown->Release();
+                }
                 mft_->Release();
                 mft_ = nullptr;
+                activates[i]->ShutdownObject();
+                is_async_ = false;
+                is_hardware_ = false;
+                encoder_name_.clear();
                 continue;
             }
         }
@@ -179,8 +196,14 @@ bool MFH264Encoder::TryCreateMFT(UINT32 flags, bool hardware, int codec) {
         // Failed to configure this candidate; clean up and try next MFT.
         if (codec_api_) { codec_api_->Release(); codec_api_ = nullptr; }
         if (event_gen_) { event_gen_->Release(); event_gen_ = nullptr; }
+        IMFShutdown* shutdown = nullptr;
+        if (SUCCEEDED(mft_->QueryInterface(__uuidof(IMFShutdown), reinterpret_cast<void**>(&shutdown))) && shutdown) {
+            shutdown->Shutdown();
+            shutdown->Release();
+        }
         mft_->Release();
         mft_ = nullptr;
+        activates[i]->ShutdownObject();
         is_async_ = false;
         is_hardware_ = false;
         encoder_name_.clear();
@@ -409,6 +432,13 @@ void MFH264Encoder::SetBitrate(int bitrate_kbps) {
 
 void MFH264Encoder::SetFPS(int fps) {
     fps_ = std::clamp(fps, 1, 240);
+    if (!codec_api_) return;
+    VARIANT v;
+    VariantInit(&v);
+    v.vt = VT_UI4;
+    v.ulVal = static_cast<ULONG>(fps_ * 2);
+    codec_api_->SetValue(&PLUME_CODECAPI_AVEncMPVGOPSize, &v);
+    VariantClear(&v);
 }
 
 IMFSample* MFH264Encoder::CreateInputSample(const uint8_t* nv12, int nv12_size, int64_t pts_100ns, int64_t dur_100ns) {
@@ -538,9 +568,41 @@ bool MFH264Encoder::DrainAsyncUntilOutput(const uint8_t* nv12, int nv12_size, in
                                           bool force_idr, std::vector<uint8_t>& out_annexb, bool& out_keyframe) {
     if (!event_gen_) return false;
     bool input_sent = false;
-    for (int iter = 0; iter < 32; ++iter) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+
+    auto feed_input = [&]() -> bool {
+        if (force_idr && codec_api_) {
+            VARIANT v;
+            VariantInit(&v);
+            v.vt = VT_UI4;
+            v.ulVal = 1;
+            codec_api_->SetValue(&PLUME_CODECAPI_AVEncVideoForceKeyFrame, &v);
+            VariantClear(&v);
+        }
+        IMFSample* sample = CreateInputSample(nv12, nv12_size, pts_100ns, dur_100ns);
+        if (!sample) return false;
+        HRESULT phr = mft_->ProcessInput(input_id_, sample, 0);
+        sample->Release();
+        if (FAILED(phr)) return false;
+        pending_inputs_--;
+        input_sent = true;
+        return true;
+    };
+
+    // Consume a previously banked NeedInput credit immediately without dropping it.
+    if (pending_inputs_ > 0) {
+        if (!feed_input()) {
+            return false;
+        }
+    }
+
+    while (std::chrono::steady_clock::now() < deadline) {
         IMFMediaEvent* ev = nullptr;
-        HRESULT hr = event_gen_->GetEvent(0, &ev);
+        HRESULT hr = event_gen_->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev);
+        if (hr == MF_E_NO_EVENTS_AVAILABLE) {
+            Sleep(1);
+            continue;
+        }
         if (FAILED(hr) || !ev) {
             return false;
         }
@@ -548,21 +610,16 @@ bool MFH264Encoder::DrainAsyncUntilOutput(const uint8_t* nv12, int nv12_size, in
         ev->GetType(&met);
         ev->Release();
 
-        if (met == METransformNeedInput && !input_sent) {
-            if (force_idr && codec_api_) {
-                VARIANT v;
-                VariantInit(&v);
-                v.vt = VT_UI4;
-                v.ulVal = 1;
-                codec_api_->SetValue(&PLUME_CODECAPI_AVEncVideoForceKeyFrame, &v);
-                VariantClear(&v);
+        if (met == METransformNeedInput) {
+            pending_inputs_++;
+            if (!input_sent) {
+                if (!feed_input()) {
+                    return false;
+                }
+            } else {
+                // Keep the banked credit for the next call so pipelined MFTs never deadlock.
+                return false;
             }
-            IMFSample* sample = CreateInputSample(nv12, nv12_size, pts_100ns, dur_100ns);
-            if (!sample) return false;
-            hr = mft_->ProcessInput(input_id_, sample, 0);
-            sample->Release();
-            if (FAILED(hr)) return false;
-            input_sent = true;
         } else if (met == METransformHaveOutput) {
             if (PullOutput(out_annexb, out_keyframe)) {
                 return true;

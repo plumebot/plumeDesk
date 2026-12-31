@@ -27,6 +27,8 @@ public:
     const std::string& EncoderName() const { return encoder_name_; }
     bool IsHardware() const { return is_hardware_; }
     int ActiveCodec() const { return codec_; }
+    int Width() const { return width_; }
+    int Height() const { return height_; }
 
 private:
     bool InitExact(int width, int height, int fps, int bitrate_kbps, int codec);
@@ -45,6 +47,7 @@ private:
     bool is_hardware_ = false;
     bool streaming_started_ = false;
     bool need_idr_ = true;
+    int pending_inputs_ = 0;
 
     int codec_ = 0; // 0 = H.264, 1 = H.265/HEVC
     int width_ = 0;

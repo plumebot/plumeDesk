@@ -108,10 +108,12 @@ type DisplayMode struct {
 // PrivacyScreen creates a click-through black topmost window excluded from screen capture.
 // Requires Windows 10 2004+ (WDA_EXCLUDEFROMCAPTURE).
 type PrivacyScreen struct {
-	mu      sync.Mutex
-	enabled bool
-	hwnd    uintptr
-	done    chan struct{}
+	mu       sync.Mutex
+	enabled  bool
+	starting bool
+	closed   bool
+	hwnd     uintptr
+	done     chan struct{}
 }
 
 // NewPrivacyScreen constructs a disabled privacy screen controller.
@@ -139,19 +141,36 @@ func (p *PrivacyScreen) SetEnabled(enable bool) error {
 		return nil
 	}
 	p.mu.Lock()
-	if p.enabled {
+	if p.enabled || p.starting {
 		p.mu.Unlock()
 		return nil
 	}
+	p.closed = false
+	p.starting = true
 	p.mu.Unlock()
 
 	errCh := make(chan error, 1)
 	doneCh := make(chan struct{})
 	go p.runWindow(errCh, doneCh)
 	if err := <-errCh; err != nil {
+		p.mu.Lock()
+		p.starting = false
+		p.mu.Unlock()
 		return err
 	}
 	p.mu.Lock()
+	p.starting = false
+	if p.closed {
+		hwnd := p.hwnd
+		p.hwnd = 0
+		p.enabled = false
+		p.mu.Unlock()
+		if hwnd != 0 {
+			_, _, _ = procPostMessageW.Call(hwnd, wmClose, 0, 0)
+		}
+		<-doneCh
+		return nil
+	}
 	p.done = doneCh
 	p.enabled = true
 	p.mu.Unlock()
@@ -164,6 +183,7 @@ func (p *PrivacyScreen) Close() {
 		return
 	}
 	p.mu.Lock()
+	p.closed = true
 	hwnd := p.hwnd
 	done := p.done
 	p.hwnd = 0
@@ -239,10 +259,18 @@ func (p *PrivacyScreen) runWindow(errCh chan<- error, doneCh chan<- struct{}) {
 		return
 	}
 
-	_, _, _ = procShowWindow.Call(hwnd, swShowNA)
+	// Abort cleanly if Close() raced with window creation.
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		_, _, _ = procDestroyWindow.Call(hwnd)
+		errCh <- nil
+		return
+	}
 	p.hwnd = hwnd
 	p.mu.Unlock()
+
+	_, _, _ = procShowWindow.Call(hwnd, swShowNA)
 	errCh <- nil
 
 	var msg winMsg
@@ -254,7 +282,6 @@ func (p *PrivacyScreen) runWindow(errCh chan<- error, doneCh chan<- struct{}) {
 		_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
 		_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
 	}
-	_, _, _ = procShowWindow.Call(hwnd, swHide)
 }
 
 func privacyWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
@@ -301,13 +328,15 @@ func PickBestDisplayMode(modes []DisplayMode, reqW, reqH int) (DisplayMode, bool
 	targetRatio := float64(reqW) / float64(reqH)
 	targetArea := float64(reqW * reqH)
 
-	best := modes[0]
+	var best DisplayMode
+	foundAny := false
 	bestScore := math.MaxFloat64
 	foundExact := false
 	for _, m := range modes {
 		if m.Width <= 0 || m.Height <= 0 {
 			continue
 		}
+		foundAny = true
 		if m.Width == reqW && m.Height == reqH {
 			if !foundExact || m.Refresh > best.Refresh {
 				best = m
@@ -326,6 +355,9 @@ func PickBestDisplayMode(modes []DisplayMode, reqW, reqH int) (DisplayMode, bool
 			bestScore = score
 			best = m
 		}
+	}
+	if !foundAny {
+		return DisplayMode{}, false
 	}
 	return best, true
 }
@@ -374,7 +406,7 @@ func (d *DisplayController) MatchResolution(monitorName string, reqW, reqH int) 
 		if ok == 0 {
 			break
 		}
-		if dm.PelsWidth >= 640 && dm.PelsHeight >= 480 {
+		if dm.PelsWidth >= 640 && dm.PelsHeight >= 480 && (dm.BitsPerPel == 0 || dm.BitsPerPel == 32) {
 			modes = append(modes, DisplayMode{
 				Width:   int(dm.PelsWidth),
 				Height:  int(dm.PelsHeight),
@@ -401,7 +433,7 @@ func (d *DisplayController) MatchResolution(monitorName string, reqW, reqH int) 
 		uintptr(unsafe.Pointer(devPtr)),
 		uintptr(unsafe.Pointer(&next)),
 		0,
-		cdsUpdateRegistry,
+		0,
 		0,
 	)
 	if int32(r) != dispChangeSuccess {
@@ -425,13 +457,13 @@ func (d *DisplayController) Restore() error {
 		uintptr(unsafe.Pointer(devPtr)),
 		uintptr(unsafe.Pointer(d.savedMode)),
 		0,
-		cdsUpdateRegistry,
+		0,
 		0,
 	)
-	d.savedMode = nil
-	d.savedDevice = ""
 	if int32(r) != dispChangeSuccess {
 		return fmt.Errorf("restore ChangeDisplaySettingsExW failed with code %d", int32(r))
 	}
+	d.savedMode = nil
+	d.savedDevice = ""
 	return nil
 }

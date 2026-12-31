@@ -28,12 +28,14 @@ type PeerSession struct {
 	gamepad     *GamepadInjector
 	privacy     *PrivacyScreen
 	displayCtrl *DisplayController
-	cursorMon   *CursorMonitor
-	clipWatch *ClipboardWatcher
-	fileMgr   *FileManager
-	abr       *ABRController
-	hiResTimer *HighResTimer
-	sendSig   func(proto.SignalMsg) error
+	cursorMon      *CursorMonitor
+	clipMu         sync.Mutex
+	clipWatch      *ClipboardWatcher
+	fileMgr        *FileManager
+	abr            *ABRController
+	hiResTimer     *HighResTimer
+	virtualDisplay bool
+	sendSig        func(proto.SignalMsg) error
 
 	pc       *webrtc.PeerConnection
 	videoTrk *webrtc.TrackLocalStaticSample
@@ -198,20 +200,27 @@ func NewPeerSession(
 	}
 
 	ps := &PeerSession{
-		sessionID:   sessionID,
-		capturer:    capturer,
-		injector:    injector,
-		gamepad:     NewGamepadInjector(),
-		privacy:     NewPrivacyScreen(),
-		displayCtrl: NewDisplayController(),
-		cursorMon:   NewCursorMonitor(),
-		abr:         NewABRController(initBitrate),
-		hiResTimer:  NewHighResTimer(),
-		sendSig:     sendSig,
-		pc:          pc,
-		videoTrk:    videoTrack,
-		stopCh:      make(chan struct{}),
+		sessionID:      sessionID,
+		capturer:       capturer,
+		injector:       injector,
+		gamepad:        NewGamepadInjector(),
+		privacy:        NewPrivacyScreen(),
+		displayCtrl:    NewDisplayController(),
+		cursorMon:      NewCursorMonitor(),
+		abr:            NewABRController(initBitrate),
+		hiResTimer:     NewHighResTimer(),
+		virtualDisplay: DetectVirtualDisplay(),
+		sendSig:        sendSig,
+		pc:             pc,
+		videoTrk:       videoTrack,
+		stopCh:         make(chan struct{}),
 	}
+	initOK := false
+	defer func() {
+		if !initOK {
+			ps.Close()
+		}
+	}()
 	ps.mode.Store(initialCfg.OfficeMode)
 	ps.fps.Store(initialCfg.FPS)
 	ps.codec.Store(activeCodec)
@@ -232,11 +241,19 @@ func NewPeerSession(
 			"plumedesk",
 		)
 		if terr == nil {
-			if _, serr := pc.AddTrack(audioTrack); serr == nil {
+			if audioSender, serr := pc.AddTrack(audioTrack); serr == nil {
 				ps.audioCap = audioCap
 				ps.audioTrk = audioTrack
 				ps.audioAvailable.Store(true)
 				ps.audioEnabled.Store(true)
+				go func() {
+					rtcpBuf := make([]byte, 1500)
+					for {
+						if _, _, rerr := audioSender.Read(rtcpBuf); rerr != nil {
+							return
+						}
+					}
+				}()
 				ai := audioCap.Info()
 				log.Printf("[audio:%s] ready: %s (%dHz %dch %dbps)", sessionID, ai.DeviceName, ai.SampleRate, ai.Channels, ai.BitrateBps)
 			} else {
@@ -277,9 +294,12 @@ func NewPeerSession(
 	}
 	ps.ctrlDC = ctrlDC
 	ctrlDC.OnOpen(func() {
+		if ps.closed.Load() {
+			return
+		}
 		ps.sendStatusPong(0)
 		go ps.cursorLoop()
-		ps.clipWatch = NewClipboardWatcher(func(text string) {
+		cw := NewClipboardWatcher(func(text string) {
 			if ps.closed.Load() {
 				return
 			}
@@ -289,6 +309,18 @@ func NewPeerSession(
 				Auto: true,
 			})
 		})
+		ps.clipMu.Lock()
+		if ps.closed.Load() {
+			ps.clipMu.Unlock()
+			cw.Close()
+			return
+		}
+		prev := ps.clipWatch
+		ps.clipWatch = cw
+		ps.clipMu.Unlock()
+		if prev != nil {
+			prev.Close()
+		}
 	})
 	ctrlDC.OnMessage(func(msg webrtc.DataChannelMessage) {
 		ps.handleCtrlJSON(msg.Data)
@@ -303,15 +335,12 @@ func NewPeerSession(
 		return nil, err
 	}
 	ps.fileDC = fileDC
-	lowCh := make(chan struct{}, 1)
+	tr := &dcFileTransport{dc: fileDC, lowCh: make(chan struct{})}
 	fileDC.SetBufferedAmountLowThreshold(256 * 1024)
 	fileDC.OnBufferedAmountLow(func() {
-		select {
-		case lowCh <- struct{}{}:
-		default:
-		}
+		tr.signalLow()
 	})
-	ps.fileMgr = NewFileManagerWithOptions(&dcFileTransport{dc: fileDC, lowCh: lowCh}, fileOpts)
+	ps.fileMgr = NewFileManagerWithOptions(tr, fileOpts)
 	fileDC.OnMessage(func(msg webrtc.DataChannelMessage) {
 		if msg.IsString {
 			ps.fileMgr.HandleText(msg.Data)
@@ -409,6 +438,7 @@ func NewPeerSession(
 	if ps.mode.Load() == 0 {
 		ps.hiResTimer.Enable()
 	}
+	initOK = true
 	go ps.captureLoop()
 	if ps.audioCap != nil && ps.audioTrk != nil {
 		go ps.audioLoop()
@@ -448,7 +478,7 @@ func (ps *PeerSession) sendStatusPong(ts int64) {
 	padAvail := ps.gamepad != nil && ps.gamepad.Available()
 	padActive := ps.gamepad != nil && ps.gamepad.Active()
 	privOn := ps.privacy != nil && ps.privacy.Enabled()
-	vddAvail := DetectVirtualDisplay()
+	vddAvail := ps.virtualDisplay
 	resp := proto.CtrlMsg{
 		Type:             proto.CtrlPong,
 		Timestamp:        ts,
@@ -552,7 +582,8 @@ func (ps *PeerSession) AddICE(raw json.RawMessage) error {
 }
 
 func (ps *PeerSession) captureLoop() {
-	buf := make([]byte, 2*1024*1024) // 2 MB max single H.264 frame
+	buf := make([]byte, 2*1024*1024) // 2 MB initial max single encoded frame (auto-grows up to 8 MB)
+	const maxBufSize = 8 * 1024 * 1024
 	lastFrameAt := time.Now()
 	frames := 0
 	windowStart := time.Now()
@@ -564,6 +595,7 @@ func (ps *PeerSession) captureLoop() {
 		default:
 		}
 
+		frameStart := time.Now()
 		targetFPS := int(ps.fps.Load())
 		if targetFPS < 1 {
 			targetFPS = 60
@@ -578,6 +610,15 @@ func (ps *PeerSession) captureLoop() {
 
 		n, keyframe, err := ps.capturer.NextFrame(buf, timeoutMs)
 		if err != nil {
+			if len(buf) < maxBufSize && (err.Error() == "capture buffer too small" || containsStr(err.Error(), "buffer too small")) {
+				newSize := len(buf) * 2
+				if newSize > maxBufSize {
+					newSize = maxBufSize
+				}
+				buf = make([]byte, newSize)
+				ps.capturer.RequestIDR()
+				continue
+			}
 			log.Printf("[capture:%s] error: %v", ps.sessionID, err)
 			time.Sleep(50 * time.Millisecond)
 			continue
@@ -611,17 +652,39 @@ func (ps *PeerSession) captureLoop() {
 			windowStart = now
 		}
 
-		// Simple frame pacing in game mode
+		// Frame pacing in game mode (measures from before NextFrame so capture/encode time is accounted for).
 		if ps.mode.Load() == 0 {
 			targetDur := time.Second / time.Duration(targetFPS)
-			if elapsed := time.Since(now); elapsed < targetDur {
-				time.Sleep(targetDur - elapsed)
+			if elapsed := time.Since(frameStart); elapsed < targetDur {
+				t := time.NewTimer(targetDur - elapsed)
+				select {
+				case <-ps.stopCh:
+					t.Stop()
+					return
+				case <-t.C:
+				}
 			}
 		}
 	}
 }
 
+func containsStr(s, sub string) bool {
+	return len(s) >= len(sub) && (s == sub || indexSub(s, sub) >= 0)
+}
+
+func indexSub(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
+}
+
 func (ps *PeerSession) handleInputBinary(data []byte) {
+	if ps.closed.Load() {
+		return
+	}
 	pkt, err := proto.DecodeInputPacket(data)
 	if err != nil {
 		return
@@ -643,6 +706,9 @@ func (ps *PeerSession) handleInputBinary(data []byte) {
 }
 
 func (ps *PeerSession) handleCtrlJSON(data []byte) {
+	if ps.closed.Load() {
+		return
+	}
 	var msg proto.CtrlMsg
 	if err := json.Unmarshal(data, &msg); err != nil {
 		return
@@ -816,8 +882,11 @@ func (ps *PeerSession) handleCtrlJSON(data []byte) {
 		}()
 
 	case proto.CtrlClipboardSet:
-		if ps.clipWatch != nil {
-			ps.clipWatch.MarkRemoteSet(msg.Text)
+		ps.clipMu.Lock()
+		cw := ps.clipWatch
+		ps.clipMu.Unlock()
+		if cw != nil {
+			cw.MarkRemoteSet(msg.Text)
 		}
 		SetClipboardText(msg.Text)
 
@@ -883,6 +952,10 @@ func (ps *PeerSession) Close() {
 			ps.hiResTimer.Close()
 		}
 		close(ps.stopCh)
+		// Close PeerConnection first so no inbound DataChannel callbacks race with teardown.
+		if ps.pc != nil {
+			_ = ps.pc.Close()
+		}
 		ps.injector.ReleaseAllKeys()
 		if ps.privacy != nil {
 			ps.privacy.Close()
@@ -893,8 +966,12 @@ func (ps *PeerSession) Close() {
 		if ps.gamepad != nil {
 			ps.gamepad.Close()
 		}
-		if ps.clipWatch != nil {
-			ps.clipWatch.Close()
+		ps.clipMu.Lock()
+		cw := ps.clipWatch
+		ps.clipWatch = nil
+		ps.clipMu.Unlock()
+		if cw != nil {
+			cw.Close()
 		}
 		if ps.fileMgr != nil {
 			ps.fileMgr.Close()
@@ -902,16 +979,21 @@ func (ps *PeerSession) Close() {
 		if ps.audioCap != nil {
 			ps.audioCap.Close()
 		}
-		if ps.pc != nil {
-			_ = ps.pc.Close()
-		}
 		log.Printf("[rtc:%s] closed", ps.sessionID)
 	})
 }
 
 type dcFileTransport struct {
 	dc    *webrtc.DataChannel
-	lowCh <-chan struct{}
+	mu    sync.Mutex
+	lowCh chan struct{}
+}
+
+func (t *dcFileTransport) signalLow() {
+	t.mu.Lock()
+	close(t.lowCh)
+	t.lowCh = make(chan struct{})
+	t.mu.Unlock()
 }
 
 func (t *dcFileTransport) SendText(s string) error {
@@ -930,12 +1012,17 @@ func (t *dcFileTransport) WaitLowBuffer(cancel <-chan struct{}) bool {
 	if t.dc.BufferedAmount() <= 256*1024 {
 		return true
 	}
+	t.mu.Lock()
+	ch := t.lowCh
+	t.mu.Unlock()
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
 	select {
-	case <-t.lowCh:
+	case <-ch:
 		return true
 	case <-cancel:
 		return false
-	case <-time.After(2 * time.Second):
+	case <-timer.C:
 		return true
 	}
 }

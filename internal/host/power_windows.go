@@ -37,6 +37,7 @@ func ExecutePowerAction(action string) error {
 		return nil
 
 	case "sleep":
+		_ = enableShutdownPrivilege()
 		r, _, err := procSetSuspendState.Call(0, 0, 0)
 		if r == 0 {
 			return fmt.Errorf("SetSuspendState failed: %w", err)
@@ -119,7 +120,7 @@ func DetectPrimaryMAC() string {
 		}
 		hasIPv4 := false
 		for _, a := range addrs {
-			if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP.To4() != nil && !ipNet.IP.IsLoopback() {
+			if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP.To4() != nil && !ipNet.IP.IsLoopback() && !ipNet.IP.IsLinkLocalUnicast() {
 				hasIPv4 = true
 				break
 			}

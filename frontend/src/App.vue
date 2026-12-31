@@ -8,9 +8,9 @@ import {
   toast,
   type DeviceInfo,
 } from '@/stores/app';
-import { PlumeClient } from '@/core/rtc.js';
+import { PlumeClient, supportsWebRTCH265 } from '@/core/rtc.js';
 import { checkForUpdates } from '@/core/updater';
-import { getLocalHostStatus } from '@/bridge/native';
+import { getLocalHostStatus, onHostStatusEvent } from '@/bridge/native';
 import ServerConnectView from './components/ServerConnectView.vue';
 import OnboardingWizard from './components/OnboardingWizard.vue';
 import MainShell from './components/MainShell.vue';
@@ -50,8 +50,12 @@ const client = new PlumeClient({
     if (isBusy && state.activeDevice) {
       if (confirm('该设备正在被其他客户端控制，是否强制接管当前会话？')) {
         state.forceTakeover = true;
+        const reqCodec =
+          state.prefs.codec === 'h265' && state.activeDevice.hevc_supported && supportsWebRTCH265()
+            ? 'h265'
+            : 'h264';
         client.startSession(state.activeDevice.device_id, {
-          codec: state.prefs.codec,
+          codec: reqCodec,
           force: true,
         });
         return;
@@ -62,6 +66,11 @@ const client = new PlumeClient({
       return;
     }
     toast(msg);
+    if (state.view === 'remote' && !client.pc) {
+      client.stopSession(false);
+      state.view = 'main';
+      state.activeDevice = null;
+    }
   },
 });
 
@@ -115,6 +124,11 @@ function onExitRemote() {
 function onSwitchServer() {
   client.closeWS();
   state.devices = [];
+  state.token = '';
+  state.tokenScope = '';
+  state.hostToken = '';
+  state.loginPasswordCache = '';
+  state.suppressAutoLogin = true;
   state.view = 'login';
 }
 
@@ -122,7 +136,15 @@ function onLogout() {
   client.closeWS();
   setServerToken(activeServer.value.id, '');
   state.devices = [];
+  state.tokenScope = '';
+  state.hostToken = '';
+  state.loginPasswordCache = '';
+  state.suppressAutoLogin = true;
   state.view = 'login';
+}
+
+function onPasswordChanged(newToken: string) {
+  client.updateToken(newToken);
 }
 
 async function refreshHostStatus() {
@@ -132,7 +154,7 @@ async function refreshHostStatus() {
 }
 
 async function silentCheckUpdate() {
-  if (!state.updateSettings.autoCheck) return;
+  if (state.platform === 'web' || !state.updateSettings.autoCheck) return;
   try {
     state.updateResult = await checkForUpdates({
       repo: state.updateSettings.repo,
@@ -145,9 +167,16 @@ async function silentCheckUpdate() {
   } catch {}
 }
 
+let offHostStatus: (() => void) | null = null;
+
 onMounted(async () => {
   await initAppMeta();
   void refreshHostStatus();
+  if (state.platform === 'pc') {
+    offHostStatus = onHostStatusEvent((st) => {
+      state.hostStatus = st;
+    });
+  }
   void silentCheckUpdate();
   if ('serviceWorker' in navigator && state.platform === 'web') {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
@@ -155,6 +184,7 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  offHostStatus?.();
   client.closeWS();
 });
 </script>
@@ -179,6 +209,7 @@ onBeforeUnmount(() => {
     @wol-device="onWOLDevice"
     @switch-server="onSwitchServer"
     @logout="onLogout"
+    @password-changed="onPasswordChanged"
   />
 
   <div v-if="state.toastMessage" class="toast">{{ state.toastMessage }}</div>

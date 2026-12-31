@@ -48,6 +48,7 @@ export class PlumeClient {
     this.iceServers = [];
     this.statsTimer = null;
     this.pingTimer = null;
+    this.wsPingTimer = null;
     this.lastBytes = 0;
     this.lastStatsTime = 0;
     this.lastPacketsRecv = 0;
@@ -57,6 +58,9 @@ export class PlumeClient {
     this.remoteStream = null;
     this._manualClose = false;
     this._authenticated = false;
+    this._sessionRequested = false;
+    this._sessionEpoch = 0;
+    this._pendingIce = [];
     this._lastPassword = '';
     this._serverUrl = '';
     this._allowAutoReconnect = true;
@@ -77,6 +81,7 @@ export class PlumeClient {
       try { old.close(); } catch {}
     }
     this._manualClose = false;
+    this._authenticated = false;
     this._lastPassword = token;
     if (opts.serverUrl !== undefined) {
       this._serverUrl = opts.serverUrl;
@@ -107,7 +112,12 @@ export class PlumeClient {
     ws.onclose = () => {
       if (this.ws !== ws) return;
       this.ws = null;
+      this._stopWSPing();
+      const hadSession = Boolean(this.pc || this._sessionRequested || this.sessionID);
       this.stopSession(false);
+      if (hadSession) {
+        this.h.onSessionStopped?.('信令连接已断开');
+      }
       if (!this._manualClose && this._authenticated && this._allowAutoReconnect && this._lastPassword) {
         this.h.onWSState?.('reconnecting');
         const delay = this._reconnectDelayMs;
@@ -128,9 +138,28 @@ export class PlumeClient {
     };
   }
 
+  updateToken(token) {
+    this._lastPassword = token || '';
+  }
+
+  _startWSPing() {
+    this._stopWSPing();
+    this.wsPingTimer = setInterval(() => {
+      this.sendSignal({ type: 'ping' });
+    }, 25000);
+  }
+
+  _stopWSPing() {
+    if (this.wsPingTimer) {
+      clearInterval(this.wsPingTimer);
+      this.wsPingTimer = null;
+    }
+  }
+
   closeWS() {
     this._manualClose = true;
     this._authenticated = false;
+    this._stopWSPing();
     if (this._reconnectTimer) {
       clearTimeout(this._reconnectTimer);
       this._reconnectTimer = null;
@@ -156,11 +185,15 @@ export class PlumeClient {
         this._authenticated = true;
         this._reconnectDelayMs = 1500;
         this.iceServers = msg.ice_servers || [];
+        this._startWSPing();
         this.h.onAuthOK?.(msg);
+        break;
+      case 'pong':
         break;
       case 'auth_err':
         this._allowAutoReconnect = false;
         this._authenticated = false;
+        this._stopWSPing();
         if (this._reconnectTimer) {
           clearTimeout(this._reconnectTimer);
           this._reconnectTimer = null;
@@ -174,11 +207,15 @@ export class PlumeClient {
         await this._handleOffer(msg);
         break;
       case 'ice':
-        if (this.pc && msg.candidate) {
-          try {
-            await this.pc.addIceCandidate(msg.candidate);
-          } catch (e) {
-            console.warn('addIceCandidate failed', e);
+        if (msg.candidate) {
+          if (this.pc && this.pc.remoteDescription) {
+            try {
+              await this.pc.addIceCandidate(msg.candidate);
+            } catch (e) {
+              console.warn('addIceCandidate failed', e);
+            }
+          } else {
+            this._pendingIce.push(msg.candidate);
           }
         }
         break;
@@ -201,6 +238,8 @@ export class PlumeClient {
 
   startSession(deviceID, opts = {}) {
     this.stopSession(false);
+    this._sessionEpoch++;
+    this._sessionRequested = true;
     this.sessionID = '';
     this.currentDeviceID = deviceID;
     this.requestedCodec = opts.codec === 'h265' ? 'h265' : 'h264';
@@ -212,6 +251,10 @@ export class PlumeClient {
   }
 
   stopSession(notifyServer = true) {
+    const prevSID = this.sessionID;
+    const wasRequested = this._sessionRequested;
+    this._sessionRequested = false;
+    this._sessionEpoch++;
     if (this.statsTimer) {
       clearInterval(this.statsTimer);
       this.statsTimer = null;
@@ -220,27 +263,43 @@ export class PlumeClient {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
     }
-    if (notifyServer && this.sessionID) {
-      this.sendSignal({ type: 'session_stop', session_id: this.sessionID });
+    if (notifyServer && (prevSID || wasRequested)) {
+      this.sendSignal({ type: 'session_stop', session_id: prevSID || '' });
     }
     if (this.inputDC) {
+      this.inputDC.onopen = null;
+      this.inputDC.onclose = null;
+      this.inputDC.onmessage = null;
       try { this.inputDC.close(); } catch {}
       this.inputDC = null;
     }
     if (this.ctrlDC) {
+      this.ctrlDC.onopen = null;
+      this.ctrlDC.onclose = null;
+      this.ctrlDC.onmessage = null;
       try { this.ctrlDC.close(); } catch {}
       this.ctrlDC = null;
     }
     if (this.fileDC) {
+      this.fileDC.onopen = null;
+      this.fileDC.onclose = null;
+      this.fileDC.onmessage = null;
+      this.fileDC.onbufferedamountlow = null;
       try { this.fileDC.close(); } catch {}
       this.fileDC = null;
       this.h.onFileChannel?.(null);
     }
     if (this.pc) {
+      this.pc.onicecandidate = null;
+      this.pc.ontrack = null;
+      this.pc.ondatachannel = null;
+      this.pc.onconnectionstatechange = null;
       try { this.pc.close(); } catch {}
       this.pc = null;
     }
     this.sessionID = '';
+    this._pendingIce = [];
+    this.hostInfo = {};
     this.lastBytes = 0;
     this.lastStatsTime = 0;
     this.lastPacketsRecv = 0;
@@ -249,7 +308,21 @@ export class PlumeClient {
   }
 
   async _handleOffer(msg) {
+    if (!this._sessionRequested) {
+      if (msg.session_id) {
+        this.sendSignal({ type: 'session_stop', session_id: msg.session_id });
+      }
+      return;
+    }
+    const epoch = this._sessionEpoch;
+    const savedRequested = true;
+    const savedDevID = this.currentDeviceID;
+    const savedCodec = this.requestedCodec;
     this.stopSession(false);
+    this._sessionEpoch = epoch;
+    this._sessionRequested = savedRequested;
+    this.currentDeviceID = savedDevID;
+    this.requestedCodec = savedCodec;
     this.sessionID = msg.session_id || '';
     if (Array.isArray(msg.ice_servers) && msg.ice_servers.length > 0) {
       this.iceServers = msg.ice_servers;
@@ -270,6 +343,7 @@ export class PlumeClient {
     this.pc = pc;
 
     pc.onicecandidate = (ev) => {
+      if (this.pc !== pc) return;
       if (ev.candidate && this.sessionID) {
         this.sendSignal({
           type: 'ice',
@@ -281,6 +355,7 @@ export class PlumeClient {
 
     this.remoteStream = new MediaStream();
     pc.ontrack = (ev) => {
+      if (this.pc !== pc) return;
       if (ev.track.kind === 'video' || ev.track.kind === 'audio') {
         const exists = this.remoteStream.getTracks().some((t) => t.id === ev.track.id);
         if (!exists) {
@@ -291,6 +366,7 @@ export class PlumeClient {
     };
 
     pc.ondatachannel = (ev) => {
+      if (this.pc !== pc) return;
       const ch = ev.channel;
       if (ch.label === 'input') {
         this.inputDC = ch;
@@ -298,7 +374,9 @@ export class PlumeClient {
       } else if (ch.label === 'ctrl') {
         this.ctrlDC = ch;
         ch.onopen = () => {
+          if (this.ctrlDC !== ch) return;
           this.sendCtrl({ type: 'request_idr' });
+          this.h.onCtrlOpen?.();
           this._startPing();
         };
         ch.onmessage = (m) => {
@@ -314,17 +392,37 @@ export class PlumeClient {
     };
 
     pc.onconnectionstatechange = () => {
+      if (this.pc !== pc) return;
       const st = pc.connectionState;
       this.h.onRTCState?.(st);
       if (st === 'connected') {
         this._startStats();
-      } else if (st === 'failed' || st === 'closed') {
-        this.h.onSessionStopped?.(st === 'failed' ? 'P2P/中继连接失败' : '连接已关闭');
+      } else if (st === 'failed') {
+        this.stopSession(true);
+        this.h.onSessionStopped?.('P2P/中继连接失败');
+      } else if (st === 'closed') {
+        this.h.onSessionStopped?.('连接已关闭');
       }
     };
 
     await pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
+    if (!this._sessionRequested || this._sessionEpoch !== epoch || this.pc !== pc) {
+      return;
+    }
+    if (this._pendingIce.length > 0) {
+      const queued = this._pendingIce.splice(0);
+      for (const cand of queued) {
+        try {
+          await pc.addIceCandidate(cand);
+        } catch (e) {
+          console.warn('flush addIceCandidate failed', e);
+        }
+      }
+    }
     const answer = await pc.createAnswer();
+    if (!this._sessionRequested || this._sessionEpoch !== epoch || this.pc !== pc) {
+      return;
+    }
 
     if (this.requestedCodec === 'h265' && !/a=rtpmap:\d+\s+H265\/90000/i.test(answer.sdp)) {
       const devID = this.currentDeviceID;
@@ -337,6 +435,9 @@ export class PlumeClient {
     }
 
     await pc.setLocalDescription(answer);
+    if (!this._sessionRequested || this._sessionEpoch !== epoch || this.pc !== pc) {
+      return;
+    }
 
     this.sendSignal({
       type: 'answer',

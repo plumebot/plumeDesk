@@ -95,21 +95,21 @@ func (s *SessionSupervisor) Run(stopCh <-chan struct{}, sessionChangeCh <-chan s
 	ticker := time.NewTicker(1500 * time.Millisecond)
 	defer ticker.Stop()
 
-	s.ensureWorker()
+	s.ensureWorker(stopCh)
 
 	for {
 		select {
 		case <-stopCh:
 			return
 		case <-sessionChangeCh:
-			s.ensureWorker()
+			s.ensureWorker(stopCh)
 		case <-ticker.C:
-			s.ensureWorker()
+			s.ensureWorker(stopCh)
 		}
 	}
 }
 
-func (s *SessionSupervisor) ensureWorker() {
+func (s *SessionSupervisor) ensureWorker(stopCh <-chan struct{}) {
 	active := ActiveConsoleSessionID()
 	if active == noActiveSessionID {
 		return
@@ -130,7 +130,12 @@ func (s *SessionSupervisor) ensureWorker() {
 	h, err := spawnInSession(s.exePath, s.args, active)
 	if err != nil {
 		log.Printf("[service] spawn worker in session %d failed: %v", active, err)
-		time.Sleep(2 * time.Second)
+		t := time.NewTimer(2 * time.Second)
+		select {
+		case <-stopCh:
+			t.Stop()
+		case <-t.C:
+		}
 		return
 	}
 	s.mu.Lock()

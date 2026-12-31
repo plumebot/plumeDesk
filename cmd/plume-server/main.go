@@ -313,6 +313,7 @@ func main() {
 		PasswordHash:       *passwordHash,
 		MustChangePassword: fileCfg.MustChangePassword,
 		SessionSecret:      fileCfg.SessionSecret,
+		TokenGen:           fileCfg.TokenGen,
 		HostToken:          ht,
 		HostTokenHash:      *hostTokenHash,
 		AllowedOrigins:     fileCfg.AllowedOrigins,
@@ -350,7 +351,7 @@ func main() {
 			fileServer.ServeHTTP(w, r)
 			return
 		}
-		if _, statErr := fs.Stat(subFS, clean); statErr == nil {
+		if fi, statErr := fs.Stat(subFS, clean); statErr == nil && !fi.IsDir() {
 			fileServer.ServeHTTP(w, r)
 			return
 		}

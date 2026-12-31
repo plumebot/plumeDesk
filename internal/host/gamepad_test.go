@@ -5,6 +5,8 @@ package host
 import (
 	"testing"
 	"unsafe"
+
+	"plumedesk/proto"
 )
 
 func TestViGEmStructSizesAndIOCTLs(t *testing.T) {
@@ -53,4 +55,7 @@ func TestGamepadInjectorSafeInitClose(t *testing.T) {
 	}
 	gp.Disconnect(0)
 	gp.Close()
+	if err := gp.Update(proto.GamepadState{Index: 0}); err != nil {
+		t.Fatalf("expected Update after Close to be ignored cleanly, got %v", err)
+	}
 }

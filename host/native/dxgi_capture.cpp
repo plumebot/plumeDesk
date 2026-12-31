@@ -342,6 +342,7 @@ bool ScreenCapturer::RecreateDuplication() {
     }
 
     ComputeOutputSize(src_width_, src_height_, req_width_, req_height_, out_width_, out_height_);
+    nv12_.resize(static_cast<size_t>(out_width_) * out_height_ * 3 / 2);
 
     // Try GPU VideoProcessor for hardware scaling + BGRA->NV12 first.
     if (InitVideoProcessor()) {
@@ -542,7 +543,10 @@ bool ScreenCapturer::InitGDI(int target_width, int target_height) {
     ComputeOutputSize(src_width_, src_height_, target_width, target_height, out_width_, out_height_);
 
     mem_dc_ = CreateCompatibleDC(screen_dc_);
-    if (!mem_dc_) return false;
+    if (!mem_dc_) {
+        ReleaseGDI();
+        return false;
+    }
 
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -553,13 +557,21 @@ bool ScreenCapturer::InitGDI(int target_width, int target_height) {
     bmi.bmiHeader.biCompression = BI_RGB;
 
     dib_ = CreateDIBSection(screen_dc_, &bmi, DIB_RGB_COLORS, &dib_bits_, nullptr, 0);
-    if (!dib_ || !dib_bits_) return false;
+    if (!dib_ || !dib_bits_) {
+        ReleaseGDI();
+        return false;
+    }
 
-    SelectObject(mem_dc_, dib_);
+    old_bmp_ = SelectObject(mem_dc_, dib_);
+    nv12_.resize(static_cast<size_t>(out_width_) * out_height_ * 3 / 2);
     return true;
 }
 
 void ScreenCapturer::ReleaseGDI() {
+    if (mem_dc_ && old_bmp_) {
+        SelectObject(mem_dc_, old_bmp_);
+        old_bmp_ = nullptr;
+    }
     if (dib_) {
         DeleteObject(dib_);
         dib_ = nullptr;
@@ -581,11 +593,9 @@ int ScreenCapturer::Capture(int timeout_ms, bool force_initial) {
     }
     int r = CaptureDXGI(timeout_ms, force_initial);
     if (r == 0 && force_initial && !has_frame_) {
-        // Desktop is completely static on first frame; grab once via GDI so viewer never gets black screen.
-        if (!mem_dc_ && !InitGDI(req_width_, req_height_)) {
-            return 0;
-        }
-        return CaptureGDI();
+        // Desktop is completely static on first frame; grab once via temporary GDI DC/DIB
+        // without mutating DXGI dimensions or retaining a large DIB in memory.
+        return CaptureGDIOnce();
     }
     return r;
 }
@@ -718,6 +728,51 @@ int ScreenCapturer::CaptureGDI() {
     }
     has_frame_ = true;
     return 1;
+}
+
+int ScreenCapturer::CaptureGDIOnce() {
+    if (src_width_ <= 0 || src_height_ <= 0 || out_width_ <= 0 || out_height_ <= 0) {
+        return 0;
+    }
+    HDC sdc = GetDC(nullptr);
+    if (!sdc) return 0;
+    HDC mdc = CreateCompatibleDC(sdc);
+    if (!mdc) {
+        ReleaseDC(nullptr, sdc);
+        return 0;
+    }
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = src_width_;
+    bmi.bmiHeader.biHeight = -src_height_; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(sdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        DeleteDC(mdc);
+        ReleaseDC(nullptr, sdc);
+        return 0;
+    }
+    HGDIOBJ old = SelectObject(mdc, bmp);
+    int ret = 0;
+    if (BitBlt(mdc, 0, 0, src_width_, src_height_, sdc, monitor_left_, monitor_top_, SRCCOPY)) {
+        nv12_.resize(static_cast<size_t>(out_width_) * out_height_ * 3 / 2);
+        if (src_width_ == out_width_ && src_height_ == out_height_) {
+            ConvertBGRAtoNV12(static_cast<const uint8_t*>(bits), src_width_ * 4);
+        } else {
+            ConvertBGRAtoNV12Scaled(static_cast<const uint8_t*>(bits), src_width_ * 4);
+        }
+        has_frame_ = true;
+        ret = 1;
+    }
+    SelectObject(mdc, old);
+    DeleteObject(bmp);
+    DeleteDC(mdc);
+    ReleaseDC(nullptr, sdc);
+    return ret;
 }
 
 static inline uint8_t clamp_u8(int v) {

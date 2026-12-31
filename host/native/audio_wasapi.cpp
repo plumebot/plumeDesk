@@ -8,6 +8,7 @@
 #include <ksmedia.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -290,6 +291,7 @@ void AudioCapturer::PushStereoFloat(float l, float r) {
         prev_r_ = r;
         has_prev_ = true;
         resample_pos_ = 0.0;
+        return;
     }
     const double step = static_cast<double>(src_rate_) / static_cast<double>(kTargetRate);
     while (resample_pos_ < 1.0) {
@@ -310,26 +312,25 @@ void AudioCapturer::AppendConvertedFrame(const uint8_t* data, uint32_t frames, b
         for (uint32_t i = 0; i < frames; ++i) {
             PushStereoFloat(0.0f, 0.0f);
         }
-        return;
-    }
-
-    for (uint32_t i = 0; i < frames; ++i) {
-        float l = 0.0f, r = 0.0f;
-        const size_t base = static_cast<size_t>(i) * src_channels_;
-        if (src_is_float_ && src_bits_ == 32) {
-            const auto* p = reinterpret_cast<const float*>(data) + base;
-            l = p[0];
-            r = (src_channels_ >= 2) ? p[1] : p[0];
-        } else if (!src_is_float_ && src_bits_ == 16) {
-            const auto* p = reinterpret_cast<const int16_t*>(data) + base;
-            l = static_cast<float>(p[0]) / 32768.0f;
-            r = (src_channels_ >= 2) ? (static_cast<float>(p[1]) / 32768.0f) : l;
-        } else if (!src_is_float_ && src_bits_ == 32) {
-            const auto* p = reinterpret_cast<const int32_t*>(data) + base;
-            l = static_cast<float>(p[0]) / 2147483648.0f;
-            r = (src_channels_ >= 2) ? (static_cast<float>(p[1]) / 2147483648.0f) : l;
+    } else {
+        for (uint32_t i = 0; i < frames; ++i) {
+            float l = 0.0f, r = 0.0f;
+            const size_t base = static_cast<size_t>(i) * src_channels_;
+            if (src_is_float_ && src_bits_ == 32) {
+                const auto* p = reinterpret_cast<const float*>(data) + base;
+                l = p[0];
+                r = (src_channels_ >= 2) ? p[1] : p[0];
+            } else if (!src_is_float_ && src_bits_ == 16) {
+                const auto* p = reinterpret_cast<const int16_t*>(data) + base;
+                l = static_cast<float>(p[0]) / 32768.0f;
+                r = (src_channels_ >= 2) ? (static_cast<float>(p[1]) / 32768.0f) : l;
+            } else if (!src_is_float_ && src_bits_ == 32) {
+                const auto* p = reinterpret_cast<const int32_t*>(data) + base;
+                l = static_cast<float>(p[0]) / 2147483648.0f;
+                r = (src_channels_ >= 2) ? (static_cast<float>(p[1]) / 2147483648.0f) : l;
+            }
+            PushStereoFloat(l, r);
         }
-        PushStereoFloat(l, r);
     }
 
     // Drop oldest frames if FIFO grows beyond 100ms to prevent latency drift.
@@ -387,16 +388,14 @@ int AudioCapturer::NextPacket(uint8_t* out_buf, int max_len, int* out_duration_m
         }
     }
 
-    int waited = 0;
-    const int wait_limit = std::max(0, timeout_ms);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
     while (fifo_.size() < kFrameFloats) {
         DrainDeviceSamples();
         if (fifo_.size() >= kFrameFloats) break;
-        if (waited >= wait_limit) {
+        if (std::chrono::steady_clock::now() >= deadline) {
             return 0;
         }
-        Sleep(2);
-        waited += 2;
+        Sleep(1);
     }
 
     // Check if frame is essentially silent so we send 0 kbps during idle.
@@ -420,6 +419,9 @@ int AudioCapturer::NextPacket(uint8_t* out_buf, int max_len, int* out_duration_m
 
     opus_int32 n = opus_encode_float(encoder_, fifo_.data(), kFrameSamples, out_buf, max_len);
     fifo_.erase(fifo_.begin(), fifo_.begin() + static_cast<std::ptrdiff_t>(kFrameFloats));
+    if (n == OPUS_BUFFER_TOO_SMALL) {
+        return -2;
+    }
     if (n < 0) {
         return -1;
     }

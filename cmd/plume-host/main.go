@@ -178,7 +178,10 @@ func main() {
 		default:
 		}
 
-		err := runSignalingLoop(*serverURL, pw, name, info, hevcSupported, *insecure, capturer, injector, initCfg, fileOpts, stopCh)
+		onAuthOK := func() {
+			backoff = time.Second
+		}
+		err := runSignalingLoop(*serverURL, pw, name, info, hevcSupported, *insecure, capturer, injector, initCfg, fileOpts, stopCh, onAuthOK)
 		if err == nil {
 			return
 		}
@@ -297,6 +300,7 @@ func runSignalingLoop(
 	initCfg host.CaptureConfig,
 	fileOpts host.FileManagerOptions,
 	stopCh <-chan struct{},
+	onAuthOK func(),
 ) error {
 	dialer := websocket.Dialer{
 		HandshakeTimeout: 10 * time.Second,
@@ -339,8 +343,15 @@ func runSignalingLoop(
 	if authResp.Type != proto.MsgAuthOK {
 		return fmt.Errorf("auth rejected: %s", authResp.Message)
 	}
+	if onAuthOK != nil {
+		onAuthOK()
+	}
 	log.Printf("[host] authenticated as %s", authResp.DeviceID)
 
+	curInfo := capturer.Info()
+	if curInfo.Width > 0 && curInfo.Height > 0 {
+		info = curInfo
+	}
 	macAddr := host.DetectPrimaryMAC()
 	log.Printf("[host] primary MAC: %q", macAddr)
 	if err := sendSig(proto.SignalMsg{
@@ -357,6 +368,7 @@ func runSignalingLoop(
 
 	var sessMu sync.Mutex
 	var active *host.PeerSession
+	var pendingCloseSID string
 	closeActive := func(sid string) bool {
 		sessMu.Lock()
 		if active != nil && (sid == "" || active.SessionID() == sid) {
@@ -366,13 +378,21 @@ func runSignalingLoop(
 			a.Close()
 			return true
 		}
+		if sid != "" {
+			pendingCloseSID = sid
+		}
 		sessMu.Unlock()
 		return false
 	}
 	defer closeActive("")
 
 	// Heartbeat ping
+	loopDone := make(chan struct{})
 	pingDone := make(chan struct{})
+	defer func() {
+		close(loopDone)
+		<-pingDone
+	}()
 	go func() {
 		defer close(pingDone)
 		t := time.NewTicker(25 * time.Second)
@@ -381,6 +401,8 @@ func runSignalingLoop(
 			select {
 			case <-stopCh:
 				_ = conn.Close()
+				return
+			case <-loopDone:
 				return
 			case <-t.C:
 				if err := sendSig(proto.SignalMsg{Type: proto.MsgPing}); err != nil {
@@ -444,6 +466,17 @@ func runSignalingLoop(
 				continue
 			}
 			sessMu.Lock()
+			if pendingCloseSID == msg.SessionID {
+				pendingCloseSID = ""
+				sessMu.Unlock()
+				ps.Close()
+				_ = sendSig(proto.SignalMsg{
+					Type:      proto.MsgSessionStop,
+					SessionID: msg.SessionID,
+					Message:   "WebRTC 连接已断开",
+				})
+				continue
+			}
 			active = ps
 			sessMu.Unlock()
 			log.Printf("[host] session %s started", msg.SessionID)

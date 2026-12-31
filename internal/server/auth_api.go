@@ -386,8 +386,12 @@ func (h *Hub) RegisterAPI(mux *http.ServeMux, opts APIOptions) {
 		if req.All {
 			h.authMu.Lock()
 			h.tokenGen++
+			newGen := h.tokenGen
 			h.revokedTokens = make(map[string]int64)
 			h.authMu.Unlock()
+			h.persistConfig(func(fc *FileConfig) {
+				fc.TokenGen = newGen
+			})
 		} else {
 			h.revokeToken(claims.JTI, claims.Exp)
 		}
@@ -483,6 +487,7 @@ func (h *Hub) RegisterAPI(mux *http.ServeMux, opts APIOptions) {
 		h.passwordHash = newHash
 		h.mustChangePassword = false
 		h.tokenGen++
+		newGen := h.tokenGen
 		h.revokedTokens = make(map[string]int64)
 		h.authMu.Unlock()
 
@@ -490,6 +495,7 @@ func (h *Hub) RegisterAPI(mux *http.ServeMux, opts APIOptions) {
 			fc.Password = ""
 			fc.PasswordHash = newHash
 			fc.MustChangePassword = false
+			fc.TokenGen = newGen
 		})
 
 		ip := resolveClientIP(r, h.trustedProxies)

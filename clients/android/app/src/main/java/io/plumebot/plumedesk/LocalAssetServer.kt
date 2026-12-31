@@ -1,22 +1,27 @@
 package io.plumebot.plumedesk
 
 import android.content.res.AssetManager
+import android.net.Uri
 import java.io.BufferedReader
+import java.io.IOException
 import java.io.InputStreamReader
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.net.URLDecoder
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 /**
  * Serves embedded assets/www over http://127.0.0.1:<port>/ so WebView has a
- * Secure Context (WebRTC, Clipboard, Gamepad) while still being allowed to
- * connect to LAN http:// / ws:// servers without Mixed-Content blocks.
+ * Secure Context (WebRTC, Clipboard, Gamepad) with a stable origin (preserving
+ * localStorage across restarts) while still being allowed to connect to LAN
+ * http:// / ws:// servers without Mixed-Content blocks.
  */
 class LocalAssetServer(private val assets: AssetManager) {
     private var serverSocket: ServerSocket? = null
-    private val pool = Executors.newCachedThreadPool()
+    private var pool: ExecutorService? = null
 
     @Volatile
     private var running = false
@@ -26,16 +31,41 @@ class LocalAssetServer(private val assets: AssetManager) {
 
     fun start(): Int {
         if (running) return port
-        val ss = ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"))
+        val candidates = intArrayOf(18443, 18444, 18445, 28443, 0)
+        var bound: ServerSocket? = null
+        var lastErr: IOException? = null
+        for (p in candidates) {
+            try {
+                val ss = ServerSocket()
+                ss.reuseAddress = true
+                ss.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), p), 32)
+                bound = ss
+                break
+            } catch (e: IOException) {
+                lastErr = e
+            }
+        }
+        val ss = bound ?: throw (lastErr ?: IOException("Failed to bind LocalAssetServer"))
         serverSocket = ss
+        val exec = Executors.newFixedThreadPool(8)
+        pool = exec
         running = true
         Thread({
             while (running) {
-                try {
-                    val sock = ss.accept()
-                    pool.execute { handleClient(sock) }
+                val sock = try {
+                    ss.accept()
                 } catch (_: Exception) {
                     if (!running) break
+                    continue
+                }
+                try {
+                    exec.execute { handleClient(sock) }
+                } catch (_: RejectedExecutionException) {
+                    try {
+                        sock.close()
+                    } catch (_: Exception) {
+                    }
+                    break
                 }
             }
         }, "plume-local-assets").apply { isDaemon = true; start() }
@@ -48,47 +78,89 @@ class LocalAssetServer(private val assets: AssetManager) {
             serverSocket?.close()
         } catch (_: Exception) {
         }
-        pool.shutdownNow()
+        serverSocket = null
+        pool?.shutdownNow()
+        pool = null
     }
 
     private fun handleClient(sock: Socket) {
-        sock.use { s ->
-            s.soTimeout = 5000
-            val reader = BufferedReader(InputStreamReader(s.getInputStream()))
-            val reqLine = reader.readLine() ?: return
-            val parts = reqLine.split(" ")
-            if (parts.size < 2) return
-            val rawPath = parts[1].substringBefore("?")
-            val decoded = try {
-                URLDecoder.decode(rawPath, "UTF-8")
-            } catch (_: Exception) {
-                rawPath
-            }
-            var rel = decoded.trimStart('/')
-            if (rel.isEmpty() || rel.contains("..")) rel = "index.html"
+        try {
+            sock.use { s ->
+                s.soTimeout = 5000
+                val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+                val reqLine = reader.readLine() ?: return
+                // Drain remaining request headers before responding so close() never triggers TCP RST.
+                var headerLines = 0
+                while (headerLines < 100) {
+                    val line = reader.readLine() ?: break
+                    if (line.isEmpty()) break
+                    headerLines++
+                }
 
-            val (bytes, contentType) = readAssetOrFallback(rel)
-            val out = s.getOutputStream()
-            if (bytes == null) {
-                val resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                out.write(resp.toByteArray(Charsets.US_ASCII))
-            } else {
-                val header = "HTTP/1.1 200 OK\r\n" +
-                    "Content-Type: $contentType\r\n" +
-                    "Content-Length: ${bytes.size}\r\n" +
-                    "Cache-Control: no-cache\r\n" +
-                    "Connection: close\r\n\r\n"
-                out.write(header.toByteArray(Charsets.US_ASCII))
-                out.write(bytes)
+                val parts = reqLine.split(" ")
+                if (parts.size < 2) return
+                val method = parts[0].uppercase()
+                val out = s.getOutputStream()
+                if (method != "GET" && method != "HEAD") {
+                    val resp = "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    out.write(resp.toByteArray(Charsets.US_ASCII))
+                    out.flush()
+                    try { s.shutdownOutput() } catch (_: Exception) {}
+                    return
+                }
+
+                val rawPath = parts[1].substringBefore("?").substringBefore("#")
+                val decoded = try {
+                    Uri.decode(rawPath) ?: rawPath
+                } catch (_: Exception) {
+                    rawPath
+                }
+                val rel = normalizeAssetPath(decoded)
+
+                val (bytes, contentType) = readAssetOrFallback(rel)
+                if (bytes == null) {
+                    val resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    out.write(resp.toByteArray(Charsets.US_ASCII))
+                } else {
+                    val header = "HTTP/1.1 200 OK\r\n" +
+                        "Content-Type: $contentType\r\n" +
+                        "Content-Length: ${bytes.size}\r\n" +
+                        "Cache-Control: no-cache\r\n" +
+                        "Connection: close\r\n\r\n"
+                    out.write(header.toByteArray(Charsets.US_ASCII))
+                    if (method == "GET") {
+                        out.write(bytes)
+                    }
+                }
+                out.flush()
+                try { s.shutdownOutput() } catch (_: Exception) {}
             }
-            out.flush()
+        } catch (_: IOException) {
         }
+    }
+
+    private fun normalizeAssetPath(decoded: String): String {
+        if (decoded.contains('\u0000') || decoded.contains('\\')) {
+            return "index.html"
+        }
+        val cleanParts = mutableListOf<String>()
+        for (seg in decoded.split('/')) {
+            if (seg.isEmpty() || seg == ".") continue
+            if (seg == "..") return "index.html"
+            cleanParts.add(seg)
+        }
+        return if (cleanParts.isEmpty()) "index.html" else cleanParts.joinToString("/")
     }
 
     private fun readAssetOrFallback(rel: String): Pair<ByteArray?, String> {
         try {
             assets.open("www/$rel").use { return it.readBytes() to guessMime(rel) }
         } catch (_: Exception) {
+        }
+        // Only fall back to index.html for extension-less SPA routes; return 404 for missing static assets.
+        val lastSeg = rel.substringAfterLast('/')
+        if (lastSeg.contains('.')) {
+            return null to "text/plain"
         }
         return try {
             assets.open("www/index.html").use { it.readBytes() to "text/html; charset=utf-8" }
@@ -102,10 +174,18 @@ class LocalAssetServer(private val assets: AssetManager) {
         path.endsWith(".js", true) || path.endsWith(".mjs", true) -> "application/javascript; charset=utf-8"
         path.endsWith(".css", true) -> "text/css; charset=utf-8"
         path.endsWith(".json", true) -> "application/json; charset=utf-8"
+        path.endsWith(".webmanifest", true) -> "application/manifest+json; charset=utf-8"
         path.endsWith(".svg", true) -> "image/svg+xml"
         path.endsWith(".png", true) -> "image/png"
+        path.endsWith(".jpg", true) || path.endsWith(".jpeg", true) -> "image/jpeg"
+        path.endsWith(".webp", true) -> "image/webp"
+        path.endsWith(".gif", true) -> "image/gif"
+        path.endsWith(".ico", true) -> "image/x-icon"
+        path.endsWith(".wasm", true) -> "application/wasm"
         path.endsWith(".woff2", true) -> "font/woff2"
         path.endsWith(".woff", true) -> "font/woff"
+        path.endsWith(".ttf", true) -> "font/ttf"
+        path.endsWith(".otf", true) -> "font/otf"
         else -> "application/octet-stream"
     }
 }

@@ -272,11 +272,10 @@ func listShortcuts(defaultDir, allowedRoot string) []proto.FileShortcut {
 	add("默认", defaultDir)
 
 	if runtime.GOOS == "windows" {
-		for c := 'A'; c <= 'Z'; c++ {
-			root := fmt.Sprintf("%c:\\", c)
-			if fi, err := os.Stat(root); err == nil && fi.IsDir() && !seen[root] {
+		for _, root := range listPlatformDrives() {
+			if !seen[root] {
 				seen[root] = true
-				out = append(out, proto.FileShortcut{Name: fmt.Sprintf("%c:", c), Path: root})
+				out = append(out, proto.FileShortcut{Name: strings.TrimSuffix(root, "\\"), Path: root})
 			}
 		}
 	} else {
@@ -545,7 +544,12 @@ func (m *FileManager) handleUploadMeta(msg proto.FileMsg) {
 		m.mu.Unlock()
 		return
 	}
-	if _, exists := m.uploads[msg.ID]; !exists && len(m.uploads) >= m.maxConcurrent {
+	if prev, ok := m.uploads[msg.ID]; ok {
+		delete(m.uploads, msg.ID)
+		_ = prev.file.Close()
+		_ = os.Remove(prev.tempPath)
+	}
+	if len(m.uploads) >= m.maxConcurrent {
 		m.mu.Unlock()
 		m.sendJSON(proto.FileMsg{Type: proto.FileResult, ID: msg.ID, OK: false, Error: "并发上传任务已达上限"})
 		return
@@ -566,8 +570,18 @@ func (m *FileManager) handleUploadMeta(msg proto.FileMsg) {
 		return
 	}
 	if prev, ok := m.uploads[msg.ID]; ok {
-		_ = prev.file.Close()
-		_ = os.Remove(prev.tempPath)
+		if prev.tempPath != tempPath {
+			_ = prev.file.Close()
+			_ = os.Remove(prev.tempPath)
+		} else {
+			_ = prev.file.Close()
+		}
+	} else if len(m.uploads) >= m.maxConcurrent {
+		m.mu.Unlock()
+		_ = f.Close()
+		_ = os.Remove(tempPath)
+		m.sendJSON(proto.FileMsg{Type: proto.FileResult, ID: msg.ID, OK: false, Error: "并发上传任务已达上限"})
+		return
 	}
 	m.uploads[msg.ID] = &uploadState{
 		id:       msg.ID,
@@ -599,7 +613,16 @@ func (m *FileManager) handleUploadDone(msg proto.FileMsg) {
 		return
 	}
 
-	_ = up.file.Close()
+	if err := up.file.Close(); err != nil {
+		_ = os.Remove(up.tempPath)
+		m.sendJSON(proto.FileMsg{
+			Type:  proto.FileResult,
+			ID:    msg.ID,
+			OK:    false,
+			Error: "关闭上传临时文件失败: " + err.Error(),
+		})
+		return
+	}
 	if up.expected >= 0 && up.received != up.expected {
 		_ = os.Remove(up.tempPath)
 		m.sendJSON(proto.FileMsg{
@@ -694,6 +717,12 @@ func (m *FileManager) handleDownloadReq(msg proto.FileMsg) {
 	}
 	if prev, ok := m.downloads[msg.ID]; ok {
 		close(prev.cancel)
+		delete(m.downloads, msg.ID)
+	} else if len(m.downloads) >= m.maxConcurrent {
+		m.mu.Unlock()
+		_ = f.Close()
+		m.sendJSON(proto.FileMsg{Type: proto.FileResult, ID: msg.ID, OK: false, Error: "并发下载任务已达上限"})
+		return
 	}
 	m.downloads[msg.ID] = dl
 	m.mu.Unlock()

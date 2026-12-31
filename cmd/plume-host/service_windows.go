@@ -27,9 +27,13 @@ func (s *plumeService) Execute(svcArgs []string, req <-chan svc.ChangeRequest, s
 	status <- svc.Status{State: svc.StartPending}
 
 	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
 	sessionCh := make(chan struct{}, 4)
 	sup := host.NewSessionSupervisor(s.exePath, s.args)
-	go sup.Run(stopCh, sessionCh)
+	go func() {
+		defer close(doneCh)
+		sup.Run(stopCh, sessionCh)
+	}()
 
 	status <- svc.Status{State: svc.Running, Accepts: accepted}
 
@@ -45,11 +49,15 @@ func (s *plumeService) Execute(svcArgs []string, req <-chan svc.ChangeRequest, s
 		case svc.Stop, svc.Shutdown:
 			status <- svc.Status{State: svc.StopPending}
 			close(stopCh)
-			time.Sleep(300 * time.Millisecond)
+			select {
+			case <-doneCh:
+			case <-time.After(5 * time.Second):
+			}
 			return false, 0
 		}
 	}
 	close(stopCh)
+	<-doneCh
 	return false, 0
 }
 
@@ -99,6 +107,12 @@ func installService(extraArgs []string) error {
 		{Type: mgr.ServiceRestart, Delay: 10 * time.Second},
 		{Type: mgr.ServiceRestart, Delay: 30 * time.Second},
 	}, 86400)
+
+	if err := s.Start(); err != nil {
+		log.Printf("[service] 警告: 服务已安装但立即启动失败: %v", err)
+	} else {
+		log.Printf("[service] 服务 %s 已启动", serviceName)
+	}
 
 	log.Printf("[service] 已安装 Windows 服务 %s (%s)", serviceName, exePath)
 	return nil

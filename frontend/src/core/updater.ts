@@ -59,19 +59,26 @@ export function buildCandidateUrls(
 }
 
 export function compareVersions(a: string, b: string): number {
-  const norm = (v: string) =>
-    v
-      .replace(/^v/i, '')
-      .split('-')[0]
-      .split('.')
-      .map((n) => parseInt(n, 10) || 0);
-  const pa = norm(a);
-  const pb = norm(b);
-  const len = Math.max(pa.length, pb.length);
+  const parse = (v: string) => {
+    const cleaned = v.replace(/^v/i, '');
+    const dash = cleaned.indexOf('-');
+    const core = (dash >= 0 ? cleaned.slice(0, dash) : cleaned).split('.').map((n) => parseInt(n, 10) || 0);
+    const pre = dash >= 0 ? cleaned.slice(dash + 1) : '';
+    return { core, pre };
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.core.length, pb.core.length);
   for (let i = 0; i < len; i++) {
-    const da = pa[i] || 0;
-    const db = pb[i] || 0;
+    const da = pa.core[i] || 0;
+    const db = pb.core[i] || 0;
     if (da !== db) return da < db ? -1 : 1;
+  }
+  // SemVer: release without prerelease > prerelease with same core version.
+  if (pa.pre && !pb.pre) return -1;
+  if (!pa.pre && pb.pre) return 1;
+  if (pa.pre && pb.pre && pa.pre !== pb.pre) {
+    return pa.pre < pb.pre ? -1 : 1;
   }
   return 0;
 }
@@ -107,13 +114,21 @@ export async function checkForUpdates(opts: {
       const asset =
         opts.platform === 'android'
           ? manifest.assets?.android_apk || null
-          : manifest.assets?.windows_pc || null;
+          : opts.platform === 'pc'
+            ? manifest.assets?.windows_pc || null
+            : null;
 
       let resolvedUrl = '';
       if (asset?.url) {
+        if (!/^[a-fA-F0-9]{64}$/.test((asset.sha256 || '').trim())) {
+          throw new Error('更新清单缺少合法的 SHA-256 校验值');
+        }
         const fullAssetUrl = asset.url.startsWith('http')
           ? asset.url
           : `https://github.com/${repo}/releases/download/${opts.channel === 'main' ? 'main-latest' : `v${manifest.version.replace(/^v/i, '')}`}/${asset.url}`;
+        if (!/^https:\/\//i.test(fullAssetUrl)) {
+          throw new Error('更新包下载地址必须使用 HTTPS 协议');
+        }
         const assetCandidates = buildCandidateUrls(fullAssetUrl, opts.cnAccel, opts.customMirror);
         resolvedUrl =
           cand.mirror !== 'direct'

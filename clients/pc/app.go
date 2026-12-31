@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"net/url"
+	"strings"
 	"sync"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
@@ -26,6 +28,7 @@ type App struct {
 	host       *hostManager
 	tray       *trayController
 	hotkeys    *hotkeyController
+	quitting   bool
 	mu         sync.RWMutex
 	trustedTLS map[string]bool
 }
@@ -40,19 +43,44 @@ func NewApp() *App {
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	a.host.SetStatusHandler(func(st LocalHostStatus) {
+		if a.ctx != nil {
+			runtime.EventsEmit(a.ctx, "host:status", st)
+		}
+	})
+	a.hotkeys.SetKeyHandler(func(code string, down bool) {
+		if a.ctx != nil {
+			runtime.EventsEmit(a.ctx, "hotkey:key", map[string]any{
+				"code": code,
+				"down": down,
+			})
+		}
+	})
 	a.tray = startTrayIcon("PlumeDesk", func() {
 		runtime.WindowShow(a.ctx)
 		runtime.WindowUnminimise(a.ctx)
 	}, func() {
-		a.hotkeys.SetEnabled(false)
-		_, _ = a.host.Stop()
-		runtime.Quit(a.ctx)
+		a.WindowQuit()
 	})
+}
+
+func (a *App) beforeClose(ctx context.Context) bool {
+	a.mu.RLock()
+	q := a.quitting
+	a.mu.RUnlock()
+	if q {
+		return false
+	}
+	if a.host != nil && a.host.Status().Running {
+		runtime.WindowHide(ctx)
+		return true
+	}
+	return false
 }
 
 func (a *App) shutdown(ctx context.Context) {
 	if a.hotkeys != nil {
-		a.hotkeys.SetEnabled(false)
+		a.hotkeys.Close()
 	}
 	if a.host != nil {
 		_, _ = a.host.Stop()
@@ -85,8 +113,11 @@ func (a *App) WindowHideToTray() {
 }
 
 func (a *App) WindowQuit() {
+	a.mu.Lock()
+	a.quitting = true
+	a.mu.Unlock()
 	if a.hotkeys != nil {
-		a.hotkeys.SetEnabled(false)
+		a.hotkeys.Close()
 	}
 	if a.host != nil {
 		_, _ = a.host.Stop()
@@ -142,8 +173,17 @@ func (a *App) TrustCertHost(host string, allow bool) {
 	}
 }
 
-func (a *App) OpenExternal(url string) {
-	if a.ctx != nil && url != "" {
-		runtime.BrowserOpenURL(a.ctx, url)
+func (a *App) OpenExternal(rawURL string) {
+	if a.ctx == nil {
+		return
 	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return
+	}
+	runtime.BrowserOpenURL(a.ctx, u.String())
 }

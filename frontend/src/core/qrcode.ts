@@ -1,4 +1,4 @@
-// Pure offline ISO/IEC 18004 QR Code SVG generator (Byte mode, ECC Level L, V1-V6).
+// Pure offline ISO/IEC 18004 QR Code SVG generator (Byte mode, ECC Level L, V1-V10).
 // Zero external network dependencies.
 
 const EXP = new Array<number>(512);
@@ -45,22 +45,32 @@ function rsEncode(data: number[], ecLen: number): number[] {
   return res.slice(data.length);
 }
 
+interface QRBlockGroup {
+  count: number;
+  dataLen: number;
+}
+
 interface QRSpec {
   size: number;
-  cap: number;
-  ec: number;
-  blocks: number;
+  cap: number; // total data codewords
+  ec: number; // EC codewords per block
+  groups: QRBlockGroup[];
   align: number[];
 }
 
+// ISO/IEC 18004 Table 9 — ECC Level L, versions 1–10.
 const SPECS: Array<QRSpec | null> = [
   null,
-  { size: 21, cap: 19, ec: 7, blocks: 1, align: [] },
-  { size: 25, cap: 34, ec: 10, blocks: 1, align: [6, 18] },
-  { size: 29, cap: 55, ec: 15, blocks: 1, align: [6, 22] },
-  { size: 33, cap: 80, ec: 20, blocks: 1, align: [6, 26] },
-  { size: 37, cap: 108, ec: 26, blocks: 1, align: [6, 30] },
-  { size: 41, cap: 136, ec: 18, blocks: 2, align: [6, 34] },
+  { size: 21, cap: 19, ec: 7, groups: [{ count: 1, dataLen: 19 }], align: [] },
+  { size: 25, cap: 34, ec: 10, groups: [{ count: 1, dataLen: 34 }], align: [6, 18] },
+  { size: 29, cap: 55, ec: 15, groups: [{ count: 1, dataLen: 55 }], align: [6, 22] },
+  { size: 33, cap: 80, ec: 20, groups: [{ count: 1, dataLen: 80 }], align: [6, 26] },
+  { size: 37, cap: 108, ec: 26, groups: [{ count: 1, dataLen: 108 }], align: [6, 30] },
+  { size: 41, cap: 136, ec: 18, groups: [{ count: 2, dataLen: 68 }], align: [6, 34] },
+  { size: 45, cap: 156, ec: 20, groups: [{ count: 2, dataLen: 78 }], align: [6, 22, 38] },
+  { size: 49, cap: 194, ec: 24, groups: [{ count: 2, dataLen: 97 }], align: [6, 24, 42] },
+  { size: 53, cap: 232, ec: 30, groups: [{ count: 2, dataLen: 116 }], align: [6, 26, 46] },
+  { size: 57, cap: 274, ec: 18, groups: [{ count: 2, dataLen: 68 }, { count: 2, dataLen: 69 }], align: [6, 28, 50] },
 ];
 
 function bchFormat(fmt: number): number {
@@ -72,22 +82,38 @@ function bchFormat(fmt: number): number {
   return ((fmt << 10) | d) ^ 0x5412;
 }
 
-function encodeMatrix(text: string): number[][] {
+function bchVersion(ver: number): number {
+  let d = ver << 12;
+  const g = 0x1f25;
+  for (let i = 17; i >= 12; i--) {
+    if ((d >> i) & 1) d ^= g << (i - 12);
+  }
+  return (ver << 12) | d;
+}
+
+export function encodeMatrix(text: string): number[][] {
   const bytes = Array.from(new TextEncoder().encode(text));
   let v = 1;
-  while (v <= 6 && bytes.length + 2 > (SPECS[v] as QRSpec).cap) v++;
-  if (v > 6) v = 6;
+  while (v <= 10) {
+    const countBits = v <= 9 ? 8 : 16;
+    const overheadBytes = Math.ceil((4 + countBits) / 8);
+    if (bytes.length + overheadBytes <= (SPECS[v] as QRSpec).cap) break;
+    v++;
+  }
+  if (v > 10) {
+    throw new Error(`QR data too long (${bytes.length} bytes, max 271 bytes)`);
+  }
   const spec = SPECS[v] as QRSpec;
   const N = spec.size;
-  const raw = bytes.slice(0, spec.cap - 2);
+  const countBits = v <= 9 ? 8 : 16;
   const bits: number[] = [];
   const push = (val: number, len: number) => {
     for (let i = len - 1; i >= 0; i--) bits.push((val >> i) & 1);
   };
 
   push(0b0100, 4);
-  push(raw.length, 8);
-  raw.forEach((b) => push(b, 8));
+  push(bytes.length, countBits);
+  bytes.forEach((b) => push(b, 8));
   for (let i = 0; i < 4 && bits.length < spec.cap * 8; i++) bits.push(0);
   while (bits.length % 8 !== 0) bits.push(0);
 
@@ -98,20 +124,36 @@ function encodeMatrix(text: string): number[][] {
     data.push(b);
   }
   const pads = [0xec, 0x11];
-  while (data.length < spec.cap) data.push(pads[data.length % 2]);
+  let padIdx = 0;
+  while (data.length < spec.cap) {
+    data.push(pads[padIdx % 2]);
+    padIdx++;
+  }
 
-  let codewords: number[];
-  if (spec.blocks === 1) {
-    codewords = data.concat(rsEncode(data, spec.ec));
-  } else {
-    const half = data.length / 2;
-    const b1 = data.slice(0, half);
-    const b2 = data.slice(half);
-    const e1 = rsEncode(b1, spec.ec);
-    const e2 = rsEncode(b2, spec.ec);
-    codewords = [];
-    for (let i = 0; i < half; i++) codewords.push(b1[i], b2[i]);
-    for (let i = 0; i < spec.ec; i++) codewords.push(e1[i], e2[i]);
+  // Split data codewords into RS blocks and interleave (supports multi-group specs like V10).
+  const dataBlocks: number[][] = [];
+  const ecBlocks: number[][] = [];
+  let offset = 0;
+  let maxDataLen = 0;
+  for (const grp of spec.groups) {
+    for (let i = 0; i < grp.count; i++) {
+      const blk = data.slice(offset, offset + grp.dataLen);
+      offset += grp.dataLen;
+      dataBlocks.push(blk);
+      ecBlocks.push(rsEncode(blk, spec.ec));
+      if (blk.length > maxDataLen) maxDataLen = blk.length;
+    }
+  }
+  const codewords: number[] = [];
+  for (let i = 0; i < maxDataLen; i++) {
+    for (const blk of dataBlocks) {
+      if (i < blk.length) codewords.push(blk[i]);
+    }
+  }
+  for (let i = 0; i < spec.ec; i++) {
+    for (const ec of ecBlocks) {
+      codewords.push(ec[i]);
+    }
   }
 
   const mat: number[][] = Array.from({ length: N }, () => new Array<number>(N).fill(0));
@@ -141,6 +183,7 @@ function encodeMatrix(text: string): number[][] {
     setM(6, i, i % 2 === 0);
     setM(i, 6, i % 2 === 0);
   }
+  // Fixed dark module (ISO/IEC 18004 Section 7.9).
   setM(N - 8, 8, 1);
 
   for (const ar of spec.align) {
@@ -154,13 +197,28 @@ function encodeMatrix(text: string): number[][] {
     }
   }
 
+  // Reserve format info areas.
   for (let i = 0; i < 9; i++) {
     if (!fixed[8][i]) setM(8, i, 0);
     if (!fixed[i][8]) setM(i, 8, 0);
   }
   for (let i = 0; i < 8; i++) {
     setM(8, N - 1 - i, 0);
+  }
+  for (let i = 0; i < 7; i++) {
     setM(N - 1 - i, 8, 0);
+  }
+
+  // Reserve and place version info for V7+.
+  if (v >= 7) {
+    const vBits = bchVersion(v);
+    for (let i = 0; i < 18; i++) {
+      const bit = (vBits >> i) & 1;
+      const a = Math.floor(i / 3);
+      const b = i % 3;
+      setM(N - 11 + b, a, bit);
+      setM(a, N - 11 + b, bit);
+    }
   }
 
   const cwBits: number[] = [];
@@ -184,14 +242,22 @@ function encodeMatrix(text: string): number[][] {
     up = !up;
   }
 
+  // Format information: ECC Level L (01) | Mask 0 (000) -> 0b01000.
+  // ISO/IEC 18004 Section 7.9 places MSB (bit 14) first.
   const fmt = bchFormat(0b01000);
-  for (let i = 0; i < 6; i++) setM(8, i, (fmt >> i) & 1);
-  setM(8, 7, (fmt >> 6) & 1);
-  setM(8, 8, (fmt >> 7) & 1);
-  setM(7, 8, (fmt >> 8) & 1);
-  for (let i = 9; i < 15; i++) setM(14 - i, 8, (fmt >> i) & 1);
-  for (let i = 0; i < 8; i++) setM(N - 1 - i, 8, (fmt >> i) & 1);
-  for (let i = 8; i < 15; i++) setM(8, N - 15 + i, (fmt >> i) & 1);
+  const fbit = (msbIdx: number) => (fmt >> msbIdx) & 1;
+
+  // Copy 1 (top-left finder): (8,0..5) = bit 14..9, (8,7) = 8, (8,8) = 7, (7,8) = 6, (5..0,8) = 5..0
+  for (let i = 0; i < 6; i++) setM(8, i, fbit(14 - i));
+  setM(8, 7, fbit(8));
+  setM(8, 8, fbit(7));
+  setM(7, 8, fbit(6));
+  for (let i = 0; i < 6; i++) setM(5 - i, 8, fbit(5 - i));
+
+  // Copy 2 (bottom-left 7 bits = bit 14..8; preserves fixed dark module at (N-8, 8))
+  for (let i = 0; i < 7; i++) setM(N - 1 - i, 8, fbit(14 - i));
+  // Copy 2 (top-right 8 bits = bit 7..0 at (8, N-8..N-1))
+  for (let i = 0; i < 8; i++) setM(8, N - 8 + i, fbit(7 - i));
 
   return mat;
 }

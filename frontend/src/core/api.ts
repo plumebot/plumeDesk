@@ -64,7 +64,11 @@ export function normalizeBaseUrl(raw?: string): string {
     }
     return '';
   }
-  const withScheme = /^https?:\/\//i.test(s) ? s : `http://${s}`;
+  const wsConverted = s
+    .replace(/^wss:\/\//i, 'https://')
+    .replace(/^ws:\/\//i, 'http://')
+    .replace(/\/ws\/?$/i, '');
+  const withScheme = /^https?:\/\//i.test(wsConverted) ? wsConverted : `http://${wsConverted}`;
   return withScheme.replace(/\/+$/, '');
 }
 

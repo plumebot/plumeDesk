@@ -5,9 +5,14 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=plume
+Group=plume
 ExecStart=/usr/local/bin/plume-server -config /etc/plumedesk/config.json
 Restart=always
 RestartSec=3
+ConfigurationDirectory=plumedesk
+StateDirectory=plumedesk
+LogsDirectory=plumedesk
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
@@ -20,7 +25,6 @@ ProtectKernelModules=true
 ProtectControlGroups=true
 LockPersonality=true
 RestrictSUIDSGID=true
-ReadWritePaths=/etc/plumedesk /var/lib/plumedesk /var/log/plumedesk
 LimitNOFILE=65536
 
 [Install]

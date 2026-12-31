@@ -60,6 +60,7 @@ private:
     void ReleaseGDI();
     int CaptureDXGI(int timeout_ms, bool force_initial);
     int CaptureGDI();
+    int CaptureGDIOnce();
     void ConvertBGRAtoNV12(const uint8_t* bgra, int stride);
     void ConvertBGRAtoNV12Scaled(const uint8_t* bgra, int stride);
 
@@ -102,6 +103,7 @@ private:
     HDC screen_dc_ = nullptr;
     HDC mem_dc_ = nullptr;
     HBITMAP dib_ = nullptr;
+    HGDIOBJ old_bmp_ = nullptr;
     void* dib_bits_ = nullptr;
 
     std::vector<uint8_t> nv12_;

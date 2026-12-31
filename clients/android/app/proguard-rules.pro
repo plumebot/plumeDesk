@@ -1,5 +1,5 @@
-# Keep JavascriptInterface methods
+# Keep JavascriptInterface class and methods
 -keepattributes *Annotation*
--keepclassmembers class io.plumebot.plumedesk.PlumeBridge {
+-keep class io.plumebot.plumedesk.PlumeBridge {
     @android.webkit.JavascriptInterface <methods>;
 }

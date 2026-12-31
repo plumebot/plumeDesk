@@ -22,14 +22,21 @@ if (-not $SkipFrontend) {
     Write-Host "[0/4] Building shared frontend (web/dist) ..."
     Push-Location (Join-Path $Root "frontend")
     try {
+        node node_modules\vue-tsc\bin\vue-tsc.js --noEmit
+        if ($LASTEXITCODE -ne 0) { throw "frontend typecheck failed" }
         node node_modules\vite\bin\vite.js build
         if ($LASTEXITCODE -ne 0) { throw "frontend build failed" }
     } finally {
         Pop-Location
     }
-    $pcAssets = Join-Path $Root "clients\pc\assets"
-    New-Item -ItemType Directory -Force -Path $pcAssets | Out-Null
-    Copy-Item -Recurse -Force (Join-Path $Root "web\dist\*") $pcAssets
+    foreach ($assetDest in @(
+        (Join-Path $Root "clients\pc\assets"),
+        (Join-Path $Root "clients\android\app\src\main\assets\www")
+    )) {
+        New-Item -ItemType Directory -Force -Path $assetDest | Out-Null
+        Get-ChildItem -Path $assetDest -Force | Where-Object { $_.Name -ne ".gitkeep" } | Remove-Item -Recurse -Force
+        Copy-Item -Recurse -Force (Join-Path $Root "web\dist\*") $assetDest
+    }
 }
 
 # 1. Native capture DLL
@@ -117,19 +124,16 @@ if (-not $NoZip) {
     $archives += New-StageZip -Name "plumedesk-server-windows-amd64-$Version" -Files @{
         "plume-server.exe"    = Join-Path $BuildDir "plume-server.exe"
         "config.example.json" = Join-Path $DeployDir "config.example.json"
-        "docker-compose.yml"  = Join-Path $Root "docker-compose.yml"
     }
     $archives += New-StageZip -Name "plumedesk-server-linux-amd64-$Version" -Files @{
         "plume-server"         = Join-Path $BuildDir "plume-server-linux-amd64"
         "plume-server.service" = Join-Path $DeployDir "plume-server.service"
         "config.example.json"  = Join-Path $DeployDir "config.example.json"
-        "docker-compose.yml"   = Join-Path $Root "docker-compose.yml"
     }
     $archives += New-StageZip -Name "plumedesk-server-linux-arm64-$Version" -Files @{
         "plume-server"         = Join-Path $BuildDir "plume-server-linux-arm64"
         "plume-server.service" = Join-Path $DeployDir "plume-server.service"
         "config.example.json"  = Join-Path $DeployDir "config.example.json"
-        "docker-compose.yml"   = Join-Path $Root "docker-compose.yml"
     }
 
     $sumLines = @()
@@ -141,6 +145,6 @@ if (-not $NoZip) {
         Write-Host ("  - {0} ({1} MB)" -f $fname, $sizeMB)
     }
     $sumFile = Join-Path $ReleaseDir "SHA256SUMS.txt"
-    Set-Content -Path $sumFile -Value ($sumLines -join "`n") -Encoding ascii
+    [System.IO.File]::WriteAllText($sumFile, ($sumLines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
     Write-Host "[4/4] Done. Wrote $sumFile"
 }

@@ -335,6 +335,24 @@ button {
   pointer-events: auto;
   background: rgba(0, 0, 0, 0.25);
 }
+.pad-camera-zone {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 55%;
+  pointer-events: auto;
+  touch-action: none;
+}
+.gamepad-overlay.editing .pad-camera-zone {
+  pointer-events: none;
+}
+.pad-items-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.pad-item,
 .pad-joystick,
 .pad-btn {
   position: absolute;
@@ -343,16 +361,24 @@ button {
   user-select: none;
   display: grid;
   place-items: center;
-  border: 1px solid rgba(255, 255, 255, 0.55);
-  background: rgba(16, 16, 19, 0.58);
   color: #f4f4f5;
   transform: translate(-50%, -50%);
 }
+.pad-joystick-item {
+  width: 112px;
+  height: 112px;
+}
+.pad-ring,
 .pad-joystick {
   width: 112px;
   height: 112px;
   border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.55);
+  background: rgba(16, 16, 19, 0.52);
+  display: grid;
+  place-items: center;
 }
+.pad-stick,
 .pad-knob {
   width: 42px;
   height: 42px;
@@ -360,21 +386,60 @@ button {
   border: 1px solid #f4f4f5;
   background: rgba(244, 244, 245, 0.22);
 }
+.pad-label {
+  position: absolute;
+  bottom: -16px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: rgba(255, 255, 255, 0.72);
+  pointer-events: none;
+}
+.pad-btn-float,
 .pad-btn {
   min-width: 48px;
   min-height: 48px;
   border-radius: 2px;
+  border: 1px solid rgba(255, 255, 255, 0.55);
+  background: rgba(16, 16, 19, 0.58);
   font-size: 12px;
   font-weight: 700;
   padding: 0 10px;
 }
+.pad-btn-float.accent {
+  border-color: #f4f4f5;
+  background: rgba(24, 24, 28, 0.78);
+}
+.pad-btn-float.macro {
+  border-style: dashed;
+}
+.pad-btn-float.active,
 .pad-btn.pressed {
   background: #f4f4f5;
   color: #09090b;
 }
+.pad-item.selected,
 .pad-selected {
   outline: 2px dashed #f4f4f5;
   outline-offset: 2px;
+}
+.pad-editor-bar {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 29;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  background: rgba(16, 16, 19, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  color: #f4f4f5;
+  border-radius: 2px;
+  max-width: 92vw;
+  font-size: 11px;
 }
 
 .virtual-cursor {

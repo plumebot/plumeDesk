@@ -38,4 +38,8 @@ func TestPickBestDisplayMode(t *testing.T) {
 	if _, ok := PickBestDisplayMode(nil, 1920, 1080); ok {
 		t.Fatalf("expected false for empty mode list")
 	}
+
+	if _, ok := PickBestDisplayMode([]DisplayMode{{Width: 0, Height: 0}, {Width: -1, Height: 720}}, 1920, 1080); ok {
+		t.Fatalf("expected false when all display modes are invalid")
+	}
 }

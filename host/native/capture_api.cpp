@@ -11,28 +11,26 @@
 #include <string>
 #include <vector>
 
-struct ThreadCOMGuard {
-    bool inited = false;
-    ThreadCOMGuard() {
+struct ScopedCOM {
+    bool should_uninit = false;
+    ScopedCOM() {
         HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        inited = SUCCEEDED(hr);
+        should_uninit = (hr == S_OK || hr == S_FALSE);
     }
-    ~ThreadCOMGuard() {
-        if (inited) {
+    ~ScopedCOM() {
+        if (should_uninit) {
             CoUninitialize();
         }
     }
 };
 
-static void EnsureThreadCOM() {
-    thread_local ThreadCOMGuard guard;
-    (void)guard;
-}
-
 struct CaptureCtx {
     ScreenCapturer capturer;
     MFH264Encoder encoder;
     std::mutex mu;
+    std::mutex info_mu;
+    CaptureInfo cached_info{};
+    std::vector<MonitorEntry> cached_monitors;
     std::atomic<bool> force_idr{true};
     std::atomic<int32_t> fps{60};
     std::atomic<int32_t> bitrate_kbps{4000};
@@ -61,10 +59,30 @@ static std::string BuildEncoderLabel(const ScreenCapturer& cap, const MFH264Enco
     return label;
 }
 
+static void RefreshCachedInfo(CaptureCtx* ctx) {
+    CaptureInfo info{};
+    info.width = ctx->capturer.Width();
+    info.height = ctx->capturer.Height();
+    info.src_width = ctx->capturer.SrcWidth();
+    info.src_height = ctx->capturer.SrcHeight();
+    info.monitor_index = ctx->capturer.MonitorIndex();
+    info.monitor_left = ctx->capturer.MonitorLeft();
+    info.monitor_top = ctx->capturer.MonitorTop();
+    info.monitor_count = static_cast<int32_t>(ctx->capturer.Monitors().size());
+    info.codec = ctx->encoder.ActiveCodec();
+    std::string label = BuildEncoderLabel(ctx->capturer, ctx->encoder);
+    std::memcpy(info.encoder_name, label.data(), label.size());
+    auto mons = ctx->capturer.Monitors();
+
+    std::lock_guard<std::mutex> ilock(ctx->info_mu);
+    ctx->cached_info = info;
+    ctx->cached_monitors = std::move(mons);
+}
+
 extern "C" {
 
 PLUME_API void* CaptureCreate(const CaptureConfig* cfg) {
-    EnsureThreadCOM();
+    ScopedCOM com;
     auto* ctx = new CaptureCtx();
 
     if (cfg) {
@@ -88,6 +106,8 @@ PLUME_API void* CaptureCreate(const CaptureConfig* cfg) {
         delete ctx;
         return nullptr;
     }
+    ctx->req_codec = ctx->encoder.ActiveCodec();
+    RefreshCachedInfo(ctx);
 
     ctx->start_time = std::chrono::steady_clock::now();
     ctx->last_encode_time = ctx->start_time - std::chrono::seconds(1);
@@ -97,13 +117,13 @@ PLUME_API void* CaptureCreate(const CaptureConfig* cfg) {
 
 PLUME_API int32_t CaptureNextFrame(void* raw_ctx, uint8_t* out_buf, int32_t max_len, int32_t* is_keyframe, int32_t timeout_ms) {
     if (!raw_ctx || !out_buf || max_len <= 0) return -1;
-    EnsureThreadCOM();
+    ScopedCOM com;
     auto* ctx = static_cast<CaptureCtx*>(raw_ctx);
 
     std::lock_guard<std::mutex> lock(ctx->mu);
 
     const bool office = (ctx->office_mode.load() != 0);
-    const bool want_idr = ctx->force_idr.exchange(false);
+    bool want_idr = ctx->force_idr.exchange(false);
     const int target_fps = std::max(1, ctx->fps.load());
     const int64_t frame_dur_ms = std::max<int64_t>(1, 1000 / target_fps);
 
@@ -117,6 +137,17 @@ PLUME_API int32_t CaptureNextFrame(void* raw_ctx, uint8_t* out_buf, int32_t max_
     if (cap_ret < 0) {
         if (want_idr) ctx->force_idr.store(true);
         return -1;
+    }
+
+    if (ctx->capturer.Width() > 0 && ctx->capturer.Height() > 0 &&
+        (ctx->capturer.Width() != ctx->encoder.Width() || ctx->capturer.Height() != ctx->encoder.Height())) {
+        if (!ctx->encoder.Init(ctx->capturer.Width(), ctx->capturer.Height(), target_fps, ctx->bitrate_kbps.load(), ctx->req_codec)) {
+            if (want_idr) ctx->force_idr.store(true);
+            return -1;
+        }
+        ctx->req_codec = ctx->encoder.ActiveCodec();
+        RefreshCachedInfo(ctx);
+        want_idr = true;
     }
 
     bool should_encode = false;
@@ -152,6 +183,7 @@ PLUME_API int32_t CaptureNextFrame(void* raw_ctx, uint8_t* out_buf, int32_t max_
 
     ctx->last_encode_time = now;
     if (static_cast<int32_t>(ctx->encoded.size()) > max_len) {
+        if (key || want_idr) ctx->force_idr.store(true);
         return -2;
     }
 
@@ -164,15 +196,15 @@ PLUME_API int32_t CaptureRequestIDR(void* raw_ctx) {
     if (!raw_ctx) return -1;
     auto* ctx = static_cast<CaptureCtx*>(raw_ctx);
     ctx->force_idr.store(true);
-    std::lock_guard<std::mutex> lock(ctx->mu);
-    ctx->encoder.RequestIDR();
     return 0;
 }
 
 PLUME_API int32_t CaptureUpdateConfig(void* raw_ctx, const CaptureConfig* cfg) {
     if (!raw_ctx || !cfg) return -1;
-    EnsureThreadCOM();
+    ScopedCOM com;
     auto* ctx = static_cast<CaptureCtx*>(raw_ctx);
+    std::lock_guard<std::mutex> lock(ctx->mu);
+
     if (cfg->fps > 0) {
         ctx->fps.store(std::max(1, cfg->fps));
     }
@@ -180,8 +212,6 @@ PLUME_API int32_t CaptureUpdateConfig(void* raw_ctx, const CaptureConfig* cfg) {
         ctx->bitrate_kbps.store(std::max(300, cfg->bitrate_kbps));
     }
     ctx->office_mode.store(cfg->office_mode ? 1 : 0);
-
-    std::lock_guard<std::mutex> lock(ctx->mu);
 
     int32_t new_mon = std::max(0, cfg->monitor_index);
     int32_t new_w = std::max(0, cfg->width);
@@ -200,6 +230,7 @@ PLUME_API int32_t CaptureUpdateConfig(void* raw_ctx, const CaptureConfig* cfg) {
         if (!ctx->capturer.Init(new_mon, new_w, new_h)) {
             // Try restoring previous display configuration on failure.
             ctx->capturer.Init(old_mon, old_rw, old_rh);
+            RefreshCachedInfo(ctx);
             return -1;
         }
         ctx->monitor_index = ctx->capturer.MonitorIndex();
@@ -208,19 +239,26 @@ PLUME_API int32_t CaptureUpdateConfig(void* raw_ctx, const CaptureConfig* cfg) {
 
         if (ctx->capturer.Width() != old_w || ctx->capturer.Height() != old_h || codec_changed) {
             if (!ctx->encoder.Init(ctx->capturer.Width(), ctx->capturer.Height(), ctx->fps.load(), ctx->bitrate_kbps.load(), new_codec)) {
+                RefreshCachedInfo(ctx);
                 return -2;
             }
-            ctx->req_codec = new_codec;
+            ctx->req_codec = ctx->encoder.ActiveCodec();
+        } else {
+            ctx->encoder.SetFPS(ctx->fps.load());
+            ctx->encoder.SetBitrate(ctx->bitrate_kbps.load());
         }
         ctx->force_idr.store(true);
         ctx->encoder.RequestIDR();
+        RefreshCachedInfo(ctx);
     } else if (codec_changed) {
         if (!ctx->encoder.Init(ctx->capturer.Width(), ctx->capturer.Height(), ctx->fps.load(), ctx->bitrate_kbps.load(), new_codec)) {
+            RefreshCachedInfo(ctx);
             return -2;
         }
-        ctx->req_codec = new_codec;
+        ctx->req_codec = ctx->encoder.ActiveCodec();
         ctx->force_idr.store(true);
         ctx->encoder.RequestIDR();
+        RefreshCachedInfo(ctx);
     } else {
         ctx->encoder.SetFPS(ctx->fps.load());
         ctx->encoder.SetBitrate(ctx->bitrate_kbps.load());
@@ -231,30 +269,19 @@ PLUME_API int32_t CaptureUpdateConfig(void* raw_ctx, const CaptureConfig* cfg) {
 PLUME_API int32_t CaptureGetInfo(void* raw_ctx, CaptureInfo* out_info) {
     if (!raw_ctx || !out_info) return -1;
     auto* ctx = static_cast<CaptureCtx*>(raw_ctx);
-    std::lock_guard<std::mutex> lock(ctx->mu);
-    std::memset(out_info, 0, sizeof(*out_info));
-    out_info->width = ctx->capturer.Width();
-    out_info->height = ctx->capturer.Height();
-    out_info->src_width = ctx->capturer.SrcWidth();
-    out_info->src_height = ctx->capturer.SrcHeight();
-    out_info->monitor_index = ctx->capturer.MonitorIndex();
-    out_info->monitor_left = ctx->capturer.MonitorLeft();
-    out_info->monitor_top = ctx->capturer.MonitorTop();
-    out_info->monitor_count = static_cast<int32_t>(ctx->capturer.Monitors().size());
-    out_info->codec = ctx->encoder.ActiveCodec();
-    std::string label = BuildEncoderLabel(ctx->capturer, ctx->encoder);
-    std::memcpy(out_info->encoder_name, label.data(), label.size());
+    std::lock_guard<std::mutex> ilock(ctx->info_mu);
+    *out_info = ctx->cached_info;
     return 0;
 }
 
 PLUME_API int32_t CaptureGetMonitors(void* raw_ctx, MonitorInfo* out_list, int32_t max_count) {
-    EnsureThreadCOM();
     std::vector<MonitorEntry> list;
     if (raw_ctx) {
         auto* ctx = static_cast<CaptureCtx*>(raw_ctx);
-        std::lock_guard<std::mutex> lock(ctx->mu);
-        list = ctx->capturer.Monitors();
+        std::lock_guard<std::mutex> ilock(ctx->info_mu);
+        list = ctx->cached_monitors;
     } else {
+        ScopedCOM com;
         list = ScreenCapturer::EnumerateMonitors();
     }
     if (!out_list || max_count <= 0) {
@@ -276,12 +303,13 @@ PLUME_API int32_t CaptureGetMonitors(void* raw_ctx, MonitorInfo* out_list, int32
 }
 
 PLUME_API int32_t CaptureProbeCodec(int32_t codec) {
-    EnsureThreadCOM();
+    ScopedCOM com;
     return MFH264Encoder::ProbeCodec(codec == PLUME_CODEC_H265 ? 1 : 0) ? 1 : 0;
 }
 
 PLUME_API void CaptureDestroy(void* raw_ctx) {
     if (!raw_ctx) return;
+    ScopedCOM com;
     auto* ctx = static_cast<CaptureCtx*>(raw_ctx);
     {
         std::lock_guard<std::mutex> lock(ctx->mu);
@@ -297,7 +325,7 @@ struct AudioCtx {
 };
 
 PLUME_API void* AudioCreate(int32_t bitrate_bps) {
-    EnsureThreadCOM();
+    ScopedCOM com;
     auto* ctx = new AudioCtx();
     if (!ctx->capturer.Init(bitrate_bps)) {
         delete ctx;
@@ -308,7 +336,7 @@ PLUME_API void* AudioCreate(int32_t bitrate_bps) {
 
 PLUME_API int32_t AudioNextPacket(void* raw_ctx, uint8_t* out_buf, int32_t max_len, int32_t* duration_ms, int32_t timeout_ms) {
     if (!raw_ctx || !out_buf || max_len <= 0) return -1;
-    EnsureThreadCOM();
+    ScopedCOM com;
     auto* ctx = static_cast<AudioCtx*>(raw_ctx);
     std::lock_guard<std::mutex> lock(ctx->mu);
     int dur = 20;
@@ -333,6 +361,7 @@ PLUME_API int32_t AudioGetInfo(void* raw_ctx, AudioInfo* out_info) {
 
 PLUME_API void AudioDestroy(void* raw_ctx) {
     if (!raw_ctx) return;
+    ScopedCOM com;
     auto* ctx = static_cast<AudioCtx*>(raw_ctx);
     {
         std::lock_guard<std::mutex> lock(ctx->mu);

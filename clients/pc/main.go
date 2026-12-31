@@ -23,13 +23,14 @@ func main() {
 		MinWidth:          920,
 		MinHeight:         620,
 		Frameless:         true,
-		HideWindowOnClose: true,
+		HideWindowOnClose: false,
 		BackgroundColour:  &options.RGBA{R: 9, G: 9, B: 11, A: 255},
 		AssetServer: &assetserver.Options{
 			Assets: loadAssetsFS(),
 		},
-		OnStartup:  app.startup,
-		OnShutdown: app.shutdown,
+		OnStartup:     app.startup,
+		OnBeforeClose: app.beforeClose,
+		OnShutdown:    app.shutdown,
 		Bind: []interface{}{
 			app,
 		},

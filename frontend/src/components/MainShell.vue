@@ -20,6 +20,7 @@ const emit = defineEmits<{
   (e: 'wol-device', device: DeviceInfo): void;
   (e: 'switch-server'): void;
   (e: 'logout'): void;
+  (e: 'password-changed', newToken: string): void;
 }>();
 </script>
 
@@ -98,7 +99,11 @@ const emit = defineEmits<{
             <button class="btn primary sm" @click="state.mainPane = 'devices'">前往设备列表</button>
           </div>
         </div>
-        <SecuritySettingsView v-else-if="state.mainPane === 'security'" @logged-out="emit('logout')" />
+        <SecuritySettingsView
+          v-else-if="state.mainPane === 'security'"
+          @logged-out="emit('logout')"
+          @password-changed="(t) => emit('password-changed', t)"
+        />
         <AppSettingsView v-else @switch-server="emit('switch-server')" />
       </main>
     </div>

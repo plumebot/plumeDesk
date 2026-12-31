@@ -140,17 +140,35 @@ export class PhysicalGamepadController {
   }
 
   _pollOnce() {
-    if (!this.enabled || !this.isActiveFn()) return;
+    if (!this.enabled || !this.isActiveFn()) {
+      if (this.lastState.size > 0) this.resetAll();
+      return;
+    }
+    if (!this.client.inputDC || this.client.inputDC.readyState !== 'open') {
+      return;
+    }
     const pads = navigator.getGamepads?.();
     if (!pads) return;
 
     const seenSlots = new Set();
-    let slot = 0;
-    for (let i = 0; i < pads.length && slot < MAX_SLOTS; i++) {
+    const usedSlots = new Set(this.slotByPadIdx.values());
+
+    for (let i = 0; i < pads.length; i++) {
       const gp = pads[i];
       if (!gp || !gp.connected) continue;
 
-      this.slotByPadIdx.set(gp.index, slot);
+      let slot = this.slotByPadIdx.get(gp.index);
+      if (slot === undefined) {
+        for (let cand = 0; cand < MAX_SLOTS; cand++) {
+          if (!usedSlots.has(cand)) {
+            slot = cand;
+            usedSlots.add(cand);
+            this.slotByPadIdx.set(gp.index, slot);
+            break;
+          }
+        }
+      }
+      if (slot === undefined) continue;
       seenSlots.add(slot);
 
       let buttons = 0;
@@ -172,7 +190,6 @@ export class PhysicalGamepadController {
         this.lastState.set(slot, sig);
         this.client.sendGamepadState(slot, buttons, lt, rt, lx, ly, rx, ry);
       }
-      slot++;
     }
 
     for (const activeSlot of [...this.lastState.keys()]) {

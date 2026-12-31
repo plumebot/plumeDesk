@@ -2,7 +2,7 @@
   "name": "PlumeDesk",
   "short_name": "PlumeDesk",
   "description": "轻量低延迟自建远程控制",
-  "start_url": "/",
+  "start_url": "./",
   "display": "standalone",
   "orientation": "any",
   "background_color": "#09090b",

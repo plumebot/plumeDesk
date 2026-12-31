@@ -121,6 +121,7 @@ var ErrViGEmUnavailable = errors.New("ViGEmBus driver not detected")
 type GamepadInjector struct {
 	mu         sync.Mutex
 	available  bool
+	closed     bool
 	devicePath string
 	handle     syscall.Handle
 	slots      map[uint8]uint32 // gamepad index (0..3) -> ViGEmBus SerialNo
@@ -160,6 +161,9 @@ func (g *GamepadInjector) Update(state proto.GamepadState) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
+	if g.closed {
+		return nil
+	}
 	if !g.available {
 		return ErrViGEmUnavailable
 	}
@@ -200,6 +204,7 @@ func (g *GamepadInjector) Disconnect(index uint8) {
 func (g *GamepadInjector) Close() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.closed = true
 	for idx := range g.slots {
 		g.unplugSlotLocked(idx)
 	}
