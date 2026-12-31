@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue';
 import { Copy, RotateCw, LogOut } from 'lucide-vue-next';
-import { state, activeServer, toast } from '@/stores/app';
+import { state, activeServer, setServerToken, toast } from '@/stores/app';
 import {
   changePassword,
   prepareTOTP,
@@ -49,6 +49,7 @@ async function handleChangePassword() {
     const res = await changePassword(activeServer.value.url, state.token, curPw.value, newPw.value);
     state.token = res.token;
     state.hostToken = res.host_token || state.hostToken;
+    setServerToken(activeServer.value.id, res.token);
     curPw.value = '';
     newPw.value = '';
     newPw2.value = '';

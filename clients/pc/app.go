@@ -84,6 +84,18 @@ func (a *App) WindowHideToTray() {
 	}
 }
 
+func (a *App) WindowQuit() {
+	if a.hotkeys != nil {
+		a.hotkeys.SetEnabled(false)
+	}
+	if a.host != nil {
+		_, _ = a.host.Stop()
+	}
+	if a.ctx != nil {
+		runtime.Quit(a.ctx)
+	}
+}
+
 func (a *App) GetHostStatus() LocalHostStatus {
 	return a.host.Status()
 }

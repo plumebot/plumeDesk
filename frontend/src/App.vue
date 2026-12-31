@@ -89,6 +89,13 @@ function onOnboardingDone() {
   void refreshHostStatus();
 }
 
+function onOnboardingBack() {
+  state.token = '';
+  state.tokenScope = '';
+  state.loginPasswordCache = '';
+  state.view = 'login';
+}
+
 function onConnectDevice(d: DeviceInfo, force = false) {
   state.activeDevice = d;
   state.forceTakeover = force;
@@ -154,7 +161,11 @@ onBeforeUnmount(() => {
 
 <template>
   <ServerConnectView v-if="state.view === 'login'" @authenticated="onAuthenticated" />
-  <OnboardingWizard v-else-if="state.view === 'onboarding'" @done="onOnboardingDone" />
+  <OnboardingWizard
+    v-else-if="state.view === 'onboarding'"
+    @done="onOnboardingDone"
+    @back-to-login="onOnboardingBack"
+  />
   <RemoteSessionView
     v-else-if="state.view === 'remote' && state.activeDevice"
     :client="client"

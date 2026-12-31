@@ -189,8 +189,15 @@ export function persistServers(): void {
   } catch {}
 }
 
+export function clearSavedToken(serverId: string): void {
+  delete state.tokenMap[serverId];
+  saveJSON(STORAGE_KEYS.tokenMap, state.tokenMap);
+}
+
 export function setServerToken(serverId: string, token: string): void {
-  state.token = token;
+  if (serverId === state.activeServerId) {
+    state.token = token;
+  }
   if (token) {
     state.tokenMap[serverId] = token;
   } else {

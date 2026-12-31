@@ -21,6 +21,7 @@ interface WailsAppBinding {
   WindowMinimize?: () => Promise<void>;
   WindowToggleMaximize?: () => Promise<void>;
   WindowHideToTray?: () => Promise<void>;
+  WindowQuit?: () => Promise<void>;
   GetHostStatus?: () => Promise<LocalHostStatus>;
   StartLocalHost?: (serverUrl: string, hostToken: string, deviceName: string, insecure: boolean) => Promise<LocalHostStatus>;
   StopLocalHost?: () => Promise<LocalHostStatus>;
@@ -102,6 +103,14 @@ export function toggleMaximizeWindow(): void {
 export function hideToTray(): void {
   if (window.go?.main?.App?.WindowHideToTray) {
     void window.go.main.App.WindowHideToTray();
+  } else {
+    window.runtime?.Hide?.();
+  }
+}
+
+export function quitApp(): void {
+  if (window.go?.main?.App?.WindowQuit) {
+    void window.go.main.App.WindowQuit();
   } else {
     window.runtime?.Hide?.();
   }

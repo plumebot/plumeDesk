@@ -1,7 +1,16 @@
 <script setup lang="ts">
 import { Monitor, FolderOpen, Shield, Settings, Sun, Moon, Minus, Square, X } from 'lucide-vue-next';
-import { state, activeServer, toggleTheme, type DeviceInfo } from '@/stores/app';
-import { minimizeWindow, toggleMaximizeWindow, hideToTray } from '@/bridge/native';
+import { state, activeServer, toggleTheme, toast, type DeviceInfo } from '@/stores/app';
+import { minimizeWindow, toggleMaximizeWindow, hideToTray, quitApp } from '@/bridge/native';
+
+function handleCloseClick() {
+  if (state.hostStatus?.running) {
+    hideToTray();
+    toast('已最小化到系统托盘，本机被控保持运行');
+  } else {
+    quitApp();
+  }
+}
 import DeviceGrid from './DeviceGrid.vue';
 import SecuritySettingsView from './SecuritySettingsView.vue';
 import AppSettingsView from './AppSettingsView.vue';
@@ -49,7 +58,7 @@ const emit = defineEmits<{
         <div v-if="state.platform === 'pc'" class="win-btns">
           <button class="icon-btn" type="button" title="最小化" @click="minimizeWindow"><Minus :size="14" /></button>
           <button class="icon-btn" type="button" title="最大化" @click="toggleMaximizeWindow"><Square :size="12" /></button>
-          <button class="icon-btn" type="button" title="隐藏到托盘" @click="hideToTray"><X :size="14" /></button>
+          <button class="icon-btn" type="button" :title="state.hostStatus?.running ? '隐藏到托盘（保持被控运行）' : '关闭'" @click="handleCloseClick"><X :size="14" /></button>
         </div>
       </div>
     </header>

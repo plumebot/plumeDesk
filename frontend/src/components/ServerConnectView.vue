@@ -1,17 +1,23 @@
 <script setup lang="ts">
 import { ref, watch, onMounted } from 'vue';
-import { Sun, Moon, Plus, Trash2, RefreshCw } from 'lucide-vue-next';
+import { Sun, Moon, Plus, Trash2, RefreshCw, Minus, Square, X } from 'lucide-vue-next';
 import {
   state,
   activeServer,
   toggleTheme,
   persistServers,
   setServerToken,
+  clearSavedToken,
   getSavedToken,
   toast,
 } from '@/stores/app';
 import { pingServer, login, getProfile, type APIError } from '@/core/api';
-import { trustCertHost } from '@/bridge/native';
+import {
+  trustCertHost,
+  minimizeWindow,
+  toggleMaximizeWindow,
+  quitApp,
+} from '@/bridge/native';
 
 const emit = defineEmits<{
   (e: 'authenticated', scope: 'onboarding' | 'full'): void;
@@ -73,7 +79,7 @@ async function probeCurrent() {
           return;
         }
       } catch {
-        setServerToken(srv.id, '');
+        clearSavedToken(srv.id);
       }
     }
   } catch (e) {
@@ -115,7 +121,7 @@ async function handleLogin() {
         state.recoveryRemaining = prof.recovery_remaining;
       } catch {}
     } else {
-      setServerToken(srv.id, '');
+      clearSavedToken(srv.id);
     }
     emit('authenticated', res.scope);
   } catch (e) {
@@ -163,7 +169,7 @@ function removeServer(id: string) {
   if (state.activeServerId === id) {
     state.activeServerId = state.servers[0].id;
   }
-  setServerToken(id, '');
+  clearSavedToken(id);
   persistServers();
 }
 
@@ -181,18 +187,25 @@ onMounted(() => {
 
 <template>
   <div class="login-root cad-bg">
-    <header class="login-topbar">
-      <div class="brand mono">
+    <header class="login-topbar" :style="state.platform === 'pc' ? '--wails-draggable:drag' : ''">
+      <div class="brand mono" style="--wails-draggable:no-drag">
         <svg class="logo-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
           <polygon points="4,4 16,4 12,12 20,12 16,20 4,20 8,12" />
         </svg>
         <span>PLUMEDESK</span>
       </div>
-      <button class="btn ghost sm mono" type="button" @click="toggleTheme">
-        <Sun v-if="state.theme === 'dark'" :size="14" />
-        <Moon v-else :size="14" />
-        <span>{{ state.theme === 'dark' ? 'DARK // VOID' : 'LIGHT // SEALED' }}</span>
-      </button>
+      <div class="tb-right" style="--wails-draggable:no-drag">
+        <button class="btn ghost sm mono" type="button" @click="toggleTheme">
+          <Sun v-if="state.theme === 'dark'" :size="14" />
+          <Moon v-else :size="14" />
+          <span>{{ state.theme === 'dark' ? 'DARK // VOID' : 'LIGHT // SEALED' }}</span>
+        </button>
+        <div v-if="state.platform === 'pc'" class="win-btns">
+          <button class="icon-btn" type="button" title="最小化" @click="minimizeWindow"><Minus :size="14" /></button>
+          <button class="icon-btn" type="button" title="最大化" @click="toggleMaximizeWindow"><Square :size="12" /></button>
+          <button class="icon-btn close-btn" type="button" title="关闭" @click="quitApp"><X :size="14" /></button>
+        </div>
+      </div>
     </header>
 
     <div class="login-center">
@@ -345,6 +358,9 @@ onMounted(() => {
 }
 .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 13px; letter-spacing: 0.18em; }
 .logo-svg { width: 20px; height: 20px; }
+.tb-right { display: flex; align-items: center; gap: 8px; }
+.win-btns { display: flex; gap: 2px; margin-left: 4px; }
+.close-btn:hover { background: var(--primary-bg); color: var(--primary-fg); }
 .login-center {
   flex: 1;
   display: flex;

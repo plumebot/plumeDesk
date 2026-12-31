@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue';
-import { Copy } from 'lucide-vue-next';
-import { state, activeServer, setServerToken, toast } from '@/stores/app';
+import { Copy, Sun, Moon, Minus, Square, X, ArrowLeft } from 'lucide-vue-next';
+import { state, activeServer, setServerToken, toggleTheme, toast } from '@/stores/app';
 import { changePassword, prepareTOTP, confirmTOTP } from '@/core/api';
 import { generateQRSvg } from '@/core/qrcode';
+import { minimizeWindow, toggleMaximizeWindow, quitApp } from '@/bridge/native';
 
 const emit = defineEmits<{
   (e: 'done'): void;
+  (e: 'back-to-login'): void;
 }>();
 
 const step = ref<1 | 2>(1);
@@ -102,7 +104,29 @@ async function enable2FA() {
 
 <template>
   <div class="onboard-root cad-bg">
-    <div class="onboard-card mech-box">
+    <header class="onboard-topbar" :style="state.platform === 'pc' ? '--wails-draggable:drag' : ''">
+      <div class="brand mono" style="--wails-draggable:no-drag">
+        <svg class="logo-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <polygon points="4,4 16,4 12,12 20,12 16,20 4,20 8,12" />
+        </svg>
+        <span>PLUMEDESK</span>
+      </div>
+      <div class="tb-right" style="--wails-draggable:no-drag">
+        <button class="btn ghost sm mono" type="button" @click="toggleTheme">
+          <Sun v-if="state.theme === 'dark'" :size="14" />
+          <Moon v-else :size="14" />
+          <span>{{ state.theme === 'dark' ? 'DARK // VOID' : 'LIGHT // SEALED' }}</span>
+        </button>
+        <div v-if="state.platform === 'pc'" class="win-btns">
+          <button class="icon-btn" type="button" title="最小化" @click="minimizeWindow"><Minus :size="14" /></button>
+          <button class="icon-btn" type="button" title="最大化" @click="toggleMaximizeWindow"><Square :size="12" /></button>
+          <button class="icon-btn close-btn" type="button" title="关闭" @click="quitApp"><X :size="14" /></button>
+        </div>
+      </div>
+    </header>
+
+    <div class="onboard-center">
+      <div class="onboard-card mech-box">
       <div class="sec-head">
         <span class="num">INIT</span>
         <span>// SECURITY ONBOARDING</span>
@@ -138,6 +162,9 @@ async function enable2FA() {
         <p v-if="err" class="err-text">{{ err }}</p>
         <button class="btn primary full" type="submit" :disabled="loading">
           {{ loading ? '保存中...' : '确认修改并进入下一步' }}
+        </button>
+        <button class="btn ghost sm full" style="margin-top:8px;" type="button" @click="emit('back-to-login')">
+          <ArrowLeft :size="13" /> 返回登录 / 切换服务器
         </button>
       </form>
 
@@ -178,6 +205,7 @@ async function enable2FA() {
           <button class="btn primary full" type="button" @click="emit('done')">我已保存恢复码，进入控制台</button>
         </template>
       </div>
+      </div>
     </div>
   </div>
 </template>
@@ -186,6 +214,26 @@ async function enable2FA() {
 .onboard-root {
   height: 100%;
   width: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.onboard-topbar {
+  height: 48px;
+  padding: 0 20px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-1);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+}
+.brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 13px; letter-spacing: 0.18em; }
+.logo-svg { width: 20px; height: 20px; }
+.tb-right { display: flex; align-items: center; gap: 8px; }
+.win-btns { display: flex; gap: 2px; margin-left: 4px; }
+.close-btn:hover { background: var(--primary-bg); color: var(--primary-fg); }
+.onboard-center {
+  flex: 1;
   display: flex;
   align-items: center;
   justify-content: center;
