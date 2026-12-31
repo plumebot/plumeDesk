@@ -1,0 +1,18 @@
+{
+  "name": "PlumeDesk 远程控制",
+  "short_name": "PlumeDesk",
+  "description": "轻量低延迟自建远程控制 (WebRTC)",
+  "start_url": "/",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#0d1117",
+  "theme_color": "#0d1117",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+[Unit]
+Description=PlumeDesk Signaling & Embedded TURN Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/plume-server -config /etc/plumedesk/config.json
+Restart=always
+RestartSec=3
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictSUIDSGID=true
+ReadWritePaths=/etc/plumedesk /var/lib/plumedesk /var/log/plumedesk
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

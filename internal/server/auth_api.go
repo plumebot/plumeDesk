@@ -1,0 +1,810 @@
+package server
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+)
+
+const (
+	sessionTokenPrefix = "pd1."
+	tokenScopeOnboard  = "onboarding"
+	tokenScopeFull     = "full"
+	onboardingTokenTTL = 15 * time.Minute
+	fullTokenTTL       = 30 * 24 * time.Hour
+	maxAPIRequestBytes = 16 * 1024
+)
+
+type sessionClaims struct {
+	Sub   string `json:"sub"`
+	Scope string `json:"scope"`
+	Exp   int64  `json:"exp"`
+	Gen   int64  `json:"gen"`
+	JTI   string `json:"jti"`
+}
+
+// APIOptions supplies optional runtime callbacks for REST management endpoints.
+type APIOptions struct {
+	OnTURNUpdate func(publicIP string) error
+}
+
+func (h *Hub) issueSessionToken(sub, scope string, ttl time.Duration) (string, int64, error) {
+	var jtiBuf [12]byte
+	if _, err := rand.Read(jtiBuf[:]); err != nil {
+		return "", 0, err
+	}
+	exp := time.Now().Add(ttl).Unix()
+	h.authMu.RLock()
+	sec := h.sessionSecret
+	gen := h.tokenGen
+	h.authMu.RUnlock()
+
+	claims := sessionClaims{
+		Sub:   sub,
+		Scope: scope,
+		Exp:   exp,
+		Gen:   gen,
+		JTI:   hex.EncodeToString(jtiBuf[:]),
+	}
+	payload, err := json.Marshal(claims)
+	if err != nil {
+		return "", 0, err
+	}
+	p64 := base64.RawURLEncoding.EncodeToString(payload)
+	mac := hmac.New(sha256.New, []byte(sec))
+	mac.Write([]byte(sessionTokenPrefix + p64))
+	sig64 := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return sessionTokenPrefix + p64 + "." + sig64, exp, nil
+}
+
+func (h *Hub) verifySessionToken(tok string) (sessionClaims, bool) {
+	if !strings.HasPrefix(tok, sessionTokenPrefix) {
+		return sessionClaims{}, false
+	}
+	rest := strings.TrimPrefix(tok, sessionTokenPrefix)
+	parts := strings.Split(rest, ".")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return sessionClaims{}, false
+	}
+	p64, sig64 := parts[0], parts[1]
+	sig, err := base64.RawURLEncoding.DecodeString(sig64)
+	if err != nil {
+		return sessionClaims{}, false
+	}
+
+	now := time.Now().Unix()
+	h.authMu.RLock()
+	sec := h.sessionSecret
+	gen := h.tokenGen
+	h.authMu.RUnlock()
+
+	mac := hmac.New(sha256.New, []byte(sec))
+	mac.Write([]byte(sessionTokenPrefix + p64))
+	expected := mac.Sum(nil)
+	if !hmac.Equal(expected, sig) {
+		return sessionClaims{}, false
+	}
+
+	payload, err := base64.RawURLEncoding.DecodeString(p64)
+	if err != nil {
+		return sessionClaims{}, false
+	}
+	var claims sessionClaims
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return sessionClaims{}, false
+	}
+	if claims.Exp <= now || claims.Gen != gen || claims.JTI == "" {
+		return sessionClaims{}, false
+	}
+	if claims.Scope != tokenScopeFull && claims.Scope != tokenScopeOnboard {
+		return sessionClaims{}, false
+	}
+
+	h.authMu.RLock()
+	_, revoked := h.revokedTokens[claims.JTI]
+	h.authMu.RUnlock()
+	if revoked {
+		return sessionClaims{}, false
+	}
+	return claims, true
+}
+
+func (h *Hub) revokeToken(jti string, exp int64) {
+	if jti == "" {
+		return
+	}
+	now := time.Now().Unix()
+	h.authMu.Lock()
+	for k, e := range h.revokedTokens {
+		if e < now {
+			delete(h.revokedTokens, k)
+		}
+	}
+	h.revokedTokens[jti] = exp
+	h.authMu.Unlock()
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeAPIErr(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]any{
+		"ok":      false,
+		"code":    code,
+		"message": msg,
+	})
+}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxAPIRequestBytes)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		writeAPIErr(w, http.StatusBadRequest, "bad_json", "请求参数格式无效")
+		return false
+	}
+	return true
+}
+
+func withAPICORS(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		if origin != "" {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+		} else {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+		}
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		w.Header().Set("Access-Control-Max-Age", "600")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func extractBearerToken(r *http.Request) string {
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		return strings.TrimSpace(auth[7:])
+	}
+	return ""
+}
+
+func (h *Hub) requireAuth(w http.ResponseWriter, r *http.Request, requireFull bool) (sessionClaims, bool) {
+	tok := extractBearerToken(r)
+	if tok == "" {
+		writeAPIErr(w, http.StatusUnauthorized, "unauthorized", "请先登录")
+		return sessionClaims{}, false
+	}
+	claims, ok := h.verifySessionToken(tok)
+	if !ok {
+		writeAPIErr(w, http.StatusUnauthorized, "token_invalid", "会话已过期，请重新登录")
+		return sessionClaims{}, false
+	}
+	if requireFull && (claims.Scope != tokenScopeFull || h.MustChangePassword()) {
+		writeAPIErr(w, http.StatusForbidden, "must_change_password", "首次登录请先修改默认密码")
+		return sessionClaims{}, false
+	}
+	return claims, true
+}
+
+func (h *Hub) persistConfig(mutator func(*FileConfig)) {
+	if h.cfg.OnConfigChange != nil {
+		h.cfg.OnConfigChange(mutator)
+	}
+}
+
+func (h *Hub) verifySecondFactorLocked(totpSecret string, recHashes []string, totpCode, recoveryCode string) (consumedRecovery bool, remaining []string, ok bool) {
+	if totpSecret == "" {
+		return false, recHashes, true
+	}
+	if strings.TrimSpace(totpCode) != "" {
+		if h.totpReplay.Consume(totpSecret, totpCode, time.Now()) {
+			return false, recHashes, true
+		}
+	}
+	if strings.TrimSpace(recoveryCode) != "" {
+		rem, matched := VerifyAndConsumeRecoveryCode(recHashes, recoveryCode)
+		if matched {
+			return true, rem, true
+		}
+	}
+	return false, recHashes, false
+}
+
+// RegisterAPI mounts the REST account, 2FA, server-settings, and device-meta endpoints.
+func (h *Hub) RegisterAPI(mux *http.ServeMux, opts APIOptions) {
+	mux.HandleFunc("/api/server-info", withAPICORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeAPIErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+			return
+		}
+		h.authMu.RLock()
+		info := map[string]any{
+			"version":              h.version,
+			"server_name":          h.serverName,
+			"account_name":         h.accountName,
+			"totp_required":        strings.TrimSpace(h.totpSecret) != "",
+			"must_change_password": h.mustChangePassword,
+			"turn_enabled":         strings.TrimSpace(h.turnIP) != "",
+			"turn_public_ip":       h.turnIP,
+			"turn_port":            h.cfg.TURNPort,
+			"tls_mode":             h.tlsMode,
+		}
+		h.authMu.RUnlock()
+		writeJSON(w, http.StatusOK, info)
+	}))
+
+	mux.HandleFunc("/api/auth/login", withAPICORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeAPIErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+			return
+		}
+		var req struct {
+			Password     string `json:"password"`
+			TOTP         string `json:"totp"`
+			RecoveryCode string `json:"recovery_code"`
+		}
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		ip := resolveClientIP(r, h.trustedProxies)
+		now := time.Now()
+		if h.cfg.RateLimiter != nil {
+			if ok, retry := h.cfg.RateLimiter.Allow(ip, now); !ok {
+				secs := int(retry.Seconds())
+				if secs < 1 {
+					secs = 1
+				}
+				h.cfg.Audit.Log(AuditEvent{Event: "auth_banned", IP: ip, Role: protoRoleClientLabel, Detail: fmt.Sprintf("api_login retry_after=%ds", secs)})
+				writeAPIErr(w, http.StatusTooManyRequests, "rate_limited", fmt.Sprintf("尝试次数过多，请 %d 秒后再试", secs))
+				return
+			}
+		}
+
+		h.authMu.RLock()
+		plainPW, hashPW := h.password, h.passwordHash
+		totpSecret := h.totpSecret
+		recHashes := append([]string(nil), h.totpRecoveryHashes...)
+		mustChange := h.mustChangePassword
+		accountName := h.accountName
+		serverName := h.serverName
+		h.authMu.RUnlock()
+
+		if totpSecret != "" {
+			if ok, retry := h.totpLimiter.Allow("__global_totp__", now); !ok {
+				secs := int(retry.Seconds())
+				if secs < 1 {
+					secs = 1
+				}
+				writeAPIErr(w, http.StatusTooManyRequests, "totp_rate_limited", fmt.Sprintf("全局动态验证码错误次数过多，请 %d 秒后再试", secs))
+				return
+			}
+		}
+
+		h.authSem <- struct{}{}
+		pwOK := VerifyPassword(plainPW, hashPW, req.Password)
+		<-h.authSem
+		if !pwOK {
+			banned, retry := false, time.Duration(0)
+			if h.cfg.RateLimiter != nil {
+				banned, retry = h.cfg.RateLimiter.RecordFailure(ip, time.Now())
+			}
+			h.cfg.Audit.Log(AuditEvent{Event: "auth_fail", IP: ip, Role: protoRoleClientLabel, Detail: "api_bad_password"})
+			msg := "密码错误"
+			if banned {
+				msg = fmt.Sprintf("密码错误次数过多，已临时封禁 %d 秒", int(retry.Seconds()))
+			}
+			writeAPIErr(w, http.StatusUnauthorized, "bad_password", msg)
+			return
+		}
+
+		if totpSecret != "" {
+			consumed, remaining, ok := h.verifySecondFactorLocked(totpSecret, recHashes, req.TOTP, req.RecoveryCode)
+			if !ok {
+				banned, retry := false, time.Duration(0)
+				if h.cfg.RateLimiter != nil {
+					banned, retry = h.cfg.RateLimiter.RecordFailure(ip, time.Now())
+				}
+				_, _ = h.totpLimiter.RecordFailure("__global_totp__", time.Now())
+				h.cfg.Audit.Log(AuditEvent{Event: "auth_fail", IP: ip, Role: protoRoleClientLabel, Detail: "api_bad_totp"})
+				msg := "动态验证码 (TOTP) 或恢复码错误"
+				if banned {
+					msg = fmt.Sprintf("验证失败次数过多，已临时封禁 %d 秒", int(retry.Seconds()))
+				}
+				writeAPIErr(w, http.StatusUnauthorized, "bad_totp", msg)
+				return
+			}
+			h.totpLimiter.RecordSuccess("__global_totp__")
+			if consumed {
+				h.authMu.Lock()
+				h.totpRecoveryHashes = remaining
+				h.authMu.Unlock()
+				remCopy := append([]string(nil), remaining...)
+				h.persistConfig(func(fc *FileConfig) {
+					fc.TOTPRecoveryHashes = remCopy
+				})
+				h.cfg.Audit.Log(AuditEvent{Event: "totp_recovery_used", IP: ip, Role: protoRoleClientLabel})
+			}
+		}
+
+		if h.cfg.RateLimiter != nil {
+			h.cfg.RateLimiter.RecordSuccess(ip)
+		}
+
+		scope := tokenScopeFull
+		ttl := fullTokenTTL
+		if mustChange {
+			scope = tokenScopeOnboard
+			ttl = onboardingTokenTTL
+		}
+		tok, exp, err := h.issueSessionToken(accountName, scope, ttl)
+		if err != nil {
+			writeAPIErr(w, http.StatusInternalServerError, "token_error", "签发会话令牌失败")
+			return
+		}
+		h.cfg.Audit.Log(AuditEvent{Event: "api_login_ok", IP: ip, Role: protoRoleClientLabel, Detail: "scope=" + scope})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":                   true,
+			"token":                tok,
+			"scope":                scope,
+			"expires_at":           exp,
+			"must_change_password": mustChange,
+			"totp_enabled":         totpSecret != "",
+			"account_name":         accountName,
+			"server_name":          serverName,
+		})
+	}))
+
+	mux.HandleFunc("/api/auth/logout", withAPICORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeAPIErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+			return
+		}
+		claims, ok := h.requireAuth(w, r, false)
+		if !ok {
+			return
+		}
+		var req struct {
+			All bool `json:"all"`
+		}
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, maxAPIRequestBytes)).Decode(&req)
+		if req.All {
+			h.authMu.Lock()
+			h.tokenGen++
+			h.revokedTokens = make(map[string]int64)
+			h.authMu.Unlock()
+		} else {
+			h.revokeToken(claims.JTI, claims.Exp)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
+
+	mux.HandleFunc("/api/account/profile", withAPICORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeAPIErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+			return
+		}
+		claims, ok := h.requireAuth(w, r, false)
+		if !ok {
+			return
+		}
+		h.authMu.RLock()
+		resp := map[string]any{
+			"ok":                   true,
+			"scope":                claims.Scope,
+			"version":              h.version,
+			"server_name":          h.serverName,
+			"account_name":         h.accountName,
+			"must_change_password": h.mustChangePassword,
+			"totp_enabled":         strings.TrimSpace(h.totpSecret) != "",
+			"turn_public_ip":       h.turnIP,
+			"turn_port":            h.cfg.TURNPort,
+			"tls_mode":             h.tlsMode,
+			"recovery_remaining":   len(h.totpRecoveryHashes),
+		}
+		if claims.Scope == tokenScopeFull && !h.mustChangePassword {
+			resp["host_token"] = h.hostToken
+			resp["host_token_hashed"] = h.hostToken == "" && h.hostTokenHash != ""
+		}
+		h.authMu.RUnlock()
+		writeJSON(w, http.StatusOK, resp)
+	}))
+
+	mux.HandleFunc("/api/account/change-password", withAPICORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeAPIErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+			return
+		}
+		_, ok := h.requireAuth(w, r, false)
+		if !ok {
+			return
+		}
+		var req struct {
+			CurrentPassword string `json:"current_password"`
+			NewPassword     string `json:"new_password"`
+		}
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		h.authMu.RLock()
+		plainPW, hashPW := h.password, h.passwordHash
+		accountName := h.accountName
+		totpEnabled := strings.TrimSpace(h.totpSecret) != ""
+		hostTok := h.hostToken
+		h.authMu.RUnlock()
+
+		h.authSem <- struct{}{}
+		curOK := VerifyPassword(plainPW, hashPW, req.CurrentPassword)
+		<-h.authSem
+		if !curOK {
+			writeAPIErr(w, http.StatusBadRequest, "bad_current_password", "当前密码错误")
+			return
+		}
+		if len(req.NewPassword) < 8 {
+			writeAPIErr(w, http.StatusBadRequest, "password_too_short", "新密码长度至少为 8 位")
+			return
+		}
+		if len(req.NewPassword) > 72 {
+			writeAPIErr(w, http.StatusBadRequest, "password_too_long", "新密码长度不能超过 72 字节")
+			return
+		}
+		if req.NewPassword == DefaultInitialPassword {
+			writeAPIErr(w, http.StatusBadRequest, "default_password_forbidden", "禁止继续使用默认密码 mypassword")
+			return
+		}
+		if req.NewPassword == req.CurrentPassword {
+			writeAPIErr(w, http.StatusBadRequest, "password_unchanged", "新密码不能与当前密码相同")
+			return
+		}
+
+		newHash, err := HashPassword(req.NewPassword)
+		if err != nil {
+			writeAPIErr(w, http.StatusInternalServerError, "hash_error", "生成密码哈希失败")
+			return
+		}
+
+		h.authMu.Lock()
+		h.password = ""
+		h.passwordHash = newHash
+		h.mustChangePassword = false
+		h.tokenGen++
+		h.revokedTokens = make(map[string]int64)
+		h.authMu.Unlock()
+
+		h.persistConfig(func(fc *FileConfig) {
+			fc.Password = ""
+			fc.PasswordHash = newHash
+			fc.MustChangePassword = false
+		})
+
+		ip := resolveClientIP(r, h.trustedProxies)
+		h.cfg.Audit.Log(AuditEvent{Event: "password_changed", IP: ip, Role: protoRoleClientLabel})
+
+		tok, exp, err := h.issueSessionToken(accountName, tokenScopeFull, fullTokenTTL)
+		if err != nil {
+			writeAPIErr(w, http.StatusInternalServerError, "token_error", "签发新会话令牌失败")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":                   true,
+			"token":                tok,
+			"scope":                tokenScopeFull,
+			"expires_at":           exp,
+			"must_change_password": false,
+			"totp_enabled":         totpEnabled,
+			"host_token":           hostTok,
+		})
+	}))
+
+	mux.HandleFunc("/api/account/totp/prepare", withAPICORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeAPIErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+			return
+		}
+		if _, ok := h.requireAuth(w, r, true); !ok {
+			return
+		}
+		sec, err := GenerateTOTPSecret()
+		if err != nil {
+			writeAPIErr(w, http.StatusInternalServerError, "totp_error", "生成 TOTP 密钥失败")
+			return
+		}
+		h.authMu.Lock()
+		h.pendingTOTPSecret = sec
+		account := h.accountName
+		h.authMu.Unlock()
+
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":          true,
+			"secret":      sec,
+			"otpauth_uri": BuildTOTPAuthURI("PlumeDesk", account, sec),
+			"issuer":      "PlumeDesk",
+			"account":     account,
+		})
+	}))
+
+	mux.HandleFunc("/api/account/totp/confirm", withAPICORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeAPIErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+			return
+		}
+		if _, ok := h.requireAuth(w, r, true); !ok {
+			return
+		}
+		var req struct {
+			Code string `json:"code"`
+		}
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		h.authMu.RLock()
+		pending := h.pendingTOTPSecret
+		h.authMu.RUnlock()
+		if pending == "" {
+			writeAPIErr(w, http.StatusBadRequest, "no_pending_totp", "请先生成二次验证二维码")
+			return
+		}
+		if !VerifyTOTP(pending, req.Code, time.Now()) {
+			writeAPIErr(w, http.StatusBadRequest, "bad_totp", "验证码不正确，请核对手机时间并重试")
+			return
+		}
+		plainCodes, codeHashes, err := GenerateRecoveryCodes(8)
+		if err != nil {
+			writeAPIErr(w, http.StatusInternalServerError, "recovery_error", "生成恢复码失败")
+			return
+		}
+
+		h.authMu.Lock()
+		h.totpSecret = pending
+		h.pendingTOTPSecret = ""
+		h.totpRecoveryHashes = codeHashes
+		h.authMu.Unlock()
+
+		hashesCopy := append([]string(nil), codeHashes...)
+		h.persistConfig(func(fc *FileConfig) {
+			fc.TOTPSecret = pending
+			fc.TOTPRecoveryHashes = hashesCopy
+		})
+
+		ip := resolveClientIP(r, h.trustedProxies)
+		h.cfg.Audit.Log(AuditEvent{Event: "totp_enabled", IP: ip, Role: protoRoleClientLabel})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":             true,
+			"totp_enabled":   true,
+			"recovery_codes": plainCodes,
+		})
+	}))
+
+	mux.HandleFunc("/api/account/totp/disable", withAPICORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeAPIErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+			return
+		}
+		if _, ok := h.requireAuth(w, r, true); !ok {
+			return
+		}
+		var req struct {
+			Password     string `json:"password"`
+			Code         string `json:"code"`
+			RecoveryCode string `json:"recovery_code"`
+		}
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		h.authMu.RLock()
+		plainPW, hashPW := h.password, h.passwordHash
+		totpSecret := h.totpSecret
+		recHashes := append([]string(nil), h.totpRecoveryHashes...)
+		h.authMu.RUnlock()
+
+		h.authSem <- struct{}{}
+		pwOK := VerifyPassword(plainPW, hashPW, req.Password)
+		<-h.authSem
+		if !pwOK {
+			writeAPIErr(w, http.StatusUnauthorized, "bad_password", "密码错误")
+			return
+		}
+		if totpSecret != "" {
+			_, _, ok := h.verifySecondFactorLocked(totpSecret, recHashes, req.Code, req.RecoveryCode)
+			if !ok {
+				writeAPIErr(w, http.StatusUnauthorized, "bad_totp", "动态验证码或恢复码错误")
+				return
+			}
+		}
+
+		h.authMu.Lock()
+		h.totpSecret = ""
+		h.pendingTOTPSecret = ""
+		h.totpRecoveryHashes = nil
+		h.authMu.Unlock()
+
+		h.persistConfig(func(fc *FileConfig) {
+			fc.TOTPSecret = ""
+			fc.TOTPRecoveryHashes = nil
+		})
+
+		ip := resolveClientIP(r, h.trustedProxies)
+		h.cfg.Audit.Log(AuditEvent{Event: "totp_disabled", IP: ip, Role: protoRoleClientLabel})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           true,
+			"totp_enabled": false,
+		})
+	}))
+
+	mux.HandleFunc("/api/account/host-token/rotate", withAPICORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeAPIErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+			return
+		}
+		if _, ok := h.requireAuth(w, r, true); !ok {
+			return
+		}
+		newTok, err := GenerateRandomPassword(24)
+		if err != nil {
+			writeAPIErr(w, http.StatusInternalServerError, "token_error", "生成被控端凭证失败")
+			return
+		}
+		h.authMu.Lock()
+		h.hostToken = newTok
+		h.hostTokenHash = ""
+		h.authMu.Unlock()
+
+		h.persistConfig(func(fc *FileConfig) {
+			fc.HostToken = newTok
+			fc.HostTokenHash = ""
+		})
+
+		ip := resolveClientIP(r, h.trustedProxies)
+		h.cfg.Audit.Log(AuditEvent{Event: "host_token_rotated", IP: ip, Role: protoRoleClientLabel})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":         true,
+			"host_token": newTok,
+		})
+	}))
+
+	mux.HandleFunc("/api/server/settings", withAPICORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			writeAPIErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+			return
+		}
+		if _, ok := h.requireAuth(w, r, true); !ok {
+			return
+		}
+		var req struct {
+			ServerName   *string `json:"server_name"`
+			AccountName  *string `json:"account_name"`
+			TURNPublicIP *string `json:"turn_public_ip"`
+		}
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+
+		h.authMu.Lock()
+		prevTurnIP := h.turnIP
+		newServerName := h.serverName
+		newAccountName := h.accountName
+		newTurnIP := h.turnIP
+		if req.ServerName != nil {
+			if s := sanitizeLabel(*req.ServerName, 64); s != "" {
+				newServerName = s
+			}
+		}
+		if req.AccountName != nil {
+			if s := sanitizeLabel(*req.AccountName, 32); s != "" {
+				newAccountName = s
+			}
+		}
+		if req.TURNPublicIP != nil {
+			trimmed := strings.TrimSpace(*req.TURNPublicIP)
+			if trimmed != "" && net.ParseIP(trimmed) == nil {
+				h.authMu.Unlock()
+				writeAPIErr(w, http.StatusBadRequest, "bad_turn_ip", "TURN 公网 IP 格式无效")
+				return
+			}
+			newTurnIP = trimmed
+		}
+		h.serverName = newServerName
+		h.accountName = newAccountName
+		h.turnIP = newTurnIP
+		h.authMu.Unlock()
+
+		if opts.OnTURNUpdate != nil && newTurnIP != prevTurnIP {
+			if err := opts.OnTURNUpdate(newTurnIP); err != nil {
+				h.authMu.Lock()
+				h.turnIP = prevTurnIP
+				h.authMu.Unlock()
+				writeAPIErr(w, http.StatusInternalServerError, "turn_reload_failed", "热更新 TURN 服务失败: "+err.Error())
+				return
+			}
+		}
+
+		h.persistConfig(func(fc *FileConfig) {
+			fc.ServerName = newServerName
+			fc.AccountName = newAccountName
+			fc.TURNPublicIP = newTurnIP
+		})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":             true,
+			"server_name":    newServerName,
+			"account_name":   newAccountName,
+			"turn_public_ip": newTurnIP,
+			"turn_enabled":   newTurnIP != "",
+		})
+	}))
+
+	mux.HandleFunc("/api/devices/meta", withAPICORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			writeAPIErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+			return
+		}
+		if _, ok := h.requireAuth(w, r, true); !ok {
+			return
+		}
+		var req struct {
+			DeviceID   string `json:"device_id"`
+			MACAddress string `json:"mac_address"`
+			DeviceName string `json:"device_name"`
+			Note       string `json:"note"`
+			Group      string `json:"group"`
+		}
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		if !h.UpdateDeviceMeta(req.DeviceID, req.MACAddress, req.DeviceName, req.Note, req.Group) {
+			writeAPIErr(w, http.StatusNotFound, "device_not_found", "未找到对应设备")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
+
+	mux.HandleFunc("/api/devices", withAPICORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete {
+			writeAPIErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+			return
+		}
+		if _, ok := h.requireAuth(w, r, true); !ok {
+			return
+		}
+		var req struct {
+			DeviceID   string `json:"device_id"`
+			MACAddress string `json:"mac_address"`
+			DeviceName string `json:"device_name"`
+		}
+		if r.Body != nil && r.ContentLength != 0 {
+			if !decodeJSONBody(w, r, &req) {
+				return
+			}
+		} else {
+			req.DeviceID = r.URL.Query().Get("device_id")
+			req.MACAddress = r.URL.Query().Get("mac_address")
+			req.DeviceName = r.URL.Query().Get("device_name")
+		}
+		deleted, online := h.DeleteOfflineDevice(req.DeviceID, req.MACAddress, req.DeviceName)
+		if online {
+			writeAPIErr(w, http.StatusConflict, "device_online", "在线设备不可移除，请先停止被控端")
+			return
+		}
+		if !deleted {
+			writeAPIErr(w, http.StatusNotFound, "device_not_found", "未找到对应离线设备")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
+}
+
+const protoRoleClientLabel = "client"

@@ -1,0 +1,17 @@
+build/
+*.exe
+*.dll
+*.log
+*.pem
+*.key
+*.crt
+certs/
+data/
+frontend/node_modules/
+clients/pc/build/bin/
+clients/pc/frontend/dist/
+clients/android/.gradle/
+clients/android/app/build/
+clients/android/local.properties
+*.keystore
+*.jks

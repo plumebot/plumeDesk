@@ -1,0 +1,13 @@
+# 公网 Linux VPS 部署模板（host 网络模式，最大化适配 TURN UDP 中继性能）
+# 通用跨平台零配置部署请使用仓库根目录的 docker-compose.yml
+services:
+  plume-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: plume-server
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ./data:/data
+      - ./logs:/var/log/plumedesk

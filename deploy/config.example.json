@@ -1,0 +1,21 @@
+{
+  "listen": ":443",
+  "password": "",
+  "password_hash": "",
+  "totp_secret": "",
+  "tls_mode": "autocert",
+  "domain": "remote.example.com",
+  "cert_dir": "/var/lib/plumedesk/certs",
+  "turn_port": 3478,
+  "turn_min_port": 49160,
+  "turn_max_port": 49259,
+  "turn_public_ip": "YOUR_VPS_PUBLIC_IP",
+  "turn_secret": "CHANGE_ME_TO_RANDOM_SECRET",
+  "trusted_proxy_ips": ["127.0.0.1"],
+  "audit_log": "/var/log/plumedesk/audit.jsonl",
+  "rate_limit": {
+    "max_failures": 5,
+    "ban_seconds": 300
+  },
+  "devices": []
+}

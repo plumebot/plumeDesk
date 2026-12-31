@@ -1,0 +1,21 @@
+services:
+  plume-server:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile
+    container_name: plume-server
+    restart: unless-stopped
+    ports:
+      - "8443:8443"
+      - "3478:3478/tcp"
+      - "3478:3478/udp"
+      - "49160-49259:49160-49259/udp"
+    volumes:
+      # 零配置目录挂载：首次启动自动生成 ./data/config.json（默认密码 mypassword，登录后强制改密）
+      - ./data:/data
+    # 可选环境变量（全部无需手动配置即可直接 docker compose up -d 启动）
+    # environment:
+    #   PLUME_SERVER_NAME: "My PlumeDesk"
+    #   PLUME_TURN_PUBLIC_IP: "YOUR_VPS_PUBLIC_IP"
+    #   PLUME_TLS_MODE: "selfsigned"   # off | selfsigned | autocert
+    #   PLUME_DOMAIN: "remote.example.com"

@@ -1,0 +1,369 @@
+package server
+
+import (
+	"crypto/hmac"
+	"crypto/sha1"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/pion/turn/v4"
+)
+
+const (
+	// DefaultTURNMinPort is the default inclusive lower bound for TURN UDP relay allocations.
+	DefaultTURNMinPort = 49160
+	// DefaultTURNMaxPort is the default inclusive upper bound for TURN UDP relay allocations.
+	DefaultTURNMaxPort = 49259
+)
+
+// ErrTURNRelayPeerPortBlocked is returned when a relay allocation tries to send
+// to the relay's own IP on a port that is not an active local TURN allocation.
+var ErrTURNRelayPeerPortBlocked = errors.New("turn relay peer port is not an active allocation")
+
+// ValidateTURNPortRange ensures 0 < minPort <= maxPort <= 65535.
+func ValidateTURNPortRange(minPort, maxPort int) error {
+	if minPort <= 0 || maxPort <= 0 || minPort > maxPort || maxPort > 65535 {
+		return fmt.Errorf("invalid turn port range: min=%d max=%d (require 0 < min <= max <= 65535)", minPort, maxPort)
+	}
+	return nil
+}
+
+// relayPortRegistry tracks currently active local TURN UDP relay ports.
+type relayPortRegistry struct {
+	mu    sync.RWMutex
+	ports map[int]struct{}
+}
+
+func newRelayPortRegistry() *relayPortRegistry {
+	return &relayPortRegistry{
+		ports: make(map[int]struct{}),
+	}
+}
+
+func (r *relayPortRegistry) Add(port int) {
+	if r == nil || port <= 0 {
+		return
+	}
+	r.mu.Lock()
+	r.ports[port] = struct{}{}
+	r.mu.Unlock()
+}
+
+func (r *relayPortRegistry) Remove(port int) {
+	if r == nil || port <= 0 {
+		return
+	}
+	r.mu.Lock()
+	delete(r.ports, port)
+	r.mu.Unlock()
+}
+
+func (r *relayPortRegistry) Has(port int) bool {
+	if r == nil || port <= 0 {
+		return false
+	}
+	r.mu.RLock()
+	_, ok := r.ports[port]
+	r.mu.RUnlock()
+	return ok
+}
+
+type scopedRelayPacketConn struct {
+	net.PacketConn
+	relayIP   net.IP
+	port      int
+	registry  *relayPortRegistry
+	closeOnce sync.Once
+}
+
+func normalizeIP(ip net.IP) net.IP {
+	if ip == nil {
+		return nil
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4
+	}
+	return ip
+}
+
+func (c *scopedRelayPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if udpAddr, ok := addr.(*net.UDPAddr); ok && udpAddr != nil {
+		dstIP := normalizeIP(udpAddr.IP)
+		if c.relayIP != nil && dstIP != nil && dstIP.Equal(c.relayIP) {
+			if !c.registry.Has(udpAddr.Port) {
+				return 0, ErrTURNRelayPeerPortBlocked
+			}
+			loopbackIP := net.IPv4(127, 0, 0, 1)
+			if c.relayIP.To4() == nil {
+				loopbackIP = net.IPv6loopback
+			}
+			addr = &net.UDPAddr{
+				IP:   loopbackIP,
+				Port: udpAddr.Port,
+				Zone: udpAddr.Zone,
+			}
+		}
+	}
+	return c.PacketConn.WriteTo(p, addr)
+}
+
+func (c *scopedRelayPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, addr, err := c.PacketConn.ReadFrom(p)
+	if err == nil && c.relayIP != nil {
+		if udpAddr, ok := addr.(*net.UDPAddr); ok && udpAddr != nil {
+			srcIP := normalizeIP(udpAddr.IP)
+			if srcIP != nil && srcIP.IsLoopback() && c.registry.Has(udpAddr.Port) {
+				relayCopy := make(net.IP, len(c.relayIP))
+				copy(relayCopy, c.relayIP)
+				addr = &net.UDPAddr{
+					IP:   relayCopy,
+					Port: udpAddr.Port,
+				}
+			}
+		}
+	}
+	return n, addr, err
+}
+
+func (c *scopedRelayPacketConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.registry.Remove(c.port)
+	})
+	return c.PacketConn.Close()
+}
+
+type scopedRelayGenerator struct {
+	inner    *turn.RelayAddressGeneratorPortRange
+	relayIP  net.IP
+	registry *relayPortRegistry
+}
+
+func newScopedRelayGenerator(relayIP net.IP, minPort, maxPort uint16) *scopedRelayGenerator {
+	normIP := normalizeIP(relayIP)
+	ipCopy := make(net.IP, len(normIP))
+	copy(ipCopy, normIP)
+	return &scopedRelayGenerator{
+		inner: &turn.RelayAddressGeneratorPortRange{
+			RelayAddress: ipCopy,
+			Address:      "0.0.0.0",
+			MinPort:      minPort,
+			MaxPort:      maxPort,
+		},
+		relayIP:  ipCopy,
+		registry: newRelayPortRegistry(),
+	}
+}
+
+func (g *scopedRelayGenerator) Validate() error {
+	return g.inner.Validate()
+}
+
+func (g *scopedRelayGenerator) AllocatePacketConn(network string, requestedPort int) (net.PacketConn, net.Addr, error) {
+	conn, relayAddr, err := g.inner.AllocatePacketConn(network, requestedPort)
+	if err != nil {
+		return nil, nil, err
+	}
+	port := 0
+	if u, ok := relayAddr.(*net.UDPAddr); ok && u != nil {
+		port = u.Port
+	}
+	if port == 0 {
+		if u, ok := conn.LocalAddr().(*net.UDPAddr); ok && u != nil {
+			port = u.Port
+		}
+	}
+	g.registry.Add(port)
+	wrapped := &scopedRelayPacketConn{
+		PacketConn: conn,
+		relayIP:    g.relayIP,
+		port:       port,
+		registry:   g.registry,
+	}
+	return wrapped, relayAddr, nil
+}
+
+func (g *scopedRelayGenerator) AllocateConn(network string, requestedPort int) (net.Conn, net.Addr, error) {
+	return g.inner.AllocateConn(network, requestedPort)
+}
+
+// TURNServer wraps an embedded pion/turn/v4 server using time-limited HMAC-SHA1 credentials.
+type TURNServer struct {
+	server *turn.Server
+	secret string
+	realm  string
+	pubIP  string
+	port   int
+}
+
+// GenerateTURNCredentials builds coturn-compatible REST API time-limited credentials.
+func GenerateTURNCredentials(secret, user string, ttl time.Duration) (username, credential string) {
+	expiry := time.Now().Add(ttl).Unix()
+	username = fmt.Sprintf("%d:%s", expiry, user)
+	mac := hmac.New(sha1.New, []byte(secret))
+	mac.Write([]byte(username))
+	credential = base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	return username, credential
+}
+
+// IsAllowedTURNPeerIP blocks SSRF targets (loopback, link-local/cloud metadata,
+// unspecified, multicast, broadcast, reserved, and private/CGNAT ranges when the
+// TURN relay itself uses a public IP). The relay's own IP is permitted at the
+// permission layer so same-instance relay-to-relay pairs can negotiate; actual
+// destination port restriction and loopback rewrite are enforced in scopedRelayPacketConn.
+func IsAllowedTURNPeerIP(relayIP, peerIP net.IP) bool {
+	if peerIP == nil {
+		return false
+	}
+	peerIP = normalizeIP(peerIP)
+	relayIP = normalizeIP(relayIP)
+
+	if peerIP.IsUnspecified() ||
+		peerIP.IsLoopback() ||
+		peerIP.IsLinkLocalUnicast() ||
+		peerIP.IsLinkLocalMulticast() ||
+		peerIP.IsMulticast() {
+		return false
+	}
+	if len(peerIP) == net.IPv4len {
+		// Broadcast (255.255.255.255) and reserved Class E (240.0.0.0/4).
+		if peerIP[0] >= 240 {
+			return false
+		}
+	}
+	if relayIP != nil && peerIP.Equal(relayIP) {
+		return true
+	}
+
+	isPublicRelay := relayIP == nil || (!relayIP.IsPrivate() && !relayIP.IsLoopback())
+	if isPublicRelay {
+		if peerIP.IsPrivate() {
+			return false
+		}
+		if len(peerIP) == net.IPv4len {
+			// RFC 6598 CGNAT: 100.64.0.0/10
+			if peerIP[0] == 100 && peerIP[1]&0xC0 == 64 {
+				return false
+			}
+			// RFC 2544 benchmark/test net: 198.18.0.0/15
+			if peerIP[0] == 198 && (peerIP[1] == 18 || peerIP[1] == 19) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// NewTURNPermissionHandler builds a TURN PermissionHandler that enforces IsAllowedTURNPeerIP.
+func NewTURNPermissionHandler(relayIP net.IP) turn.PermissionHandler {
+	return func(clientAddr net.Addr, peerIP net.IP) bool {
+		return IsAllowedTURNPeerIP(relayIP, peerIP)
+	}
+}
+
+func deriveTURNPassword(secret, username string) (string, bool) {
+	parts := strings.SplitN(username, ":", 2)
+	if len(parts) != 2 {
+		return "", false
+	}
+	expiry, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || time.Now().Unix() > expiry {
+		return "", false
+	}
+	mac := hmac.New(sha1.New, []byte(secret))
+	mac.Write([]byte(username))
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil)), true
+}
+
+// ValidateTURNCredential verifies expiry and HMAC-SHA1 signature and returns the derived auth key.
+func ValidateTURNCredential(secret, realm, username, password string) (string, bool) {
+	expected, ok := deriveTURNPassword(secret, username)
+	if !ok {
+		return "", false
+	}
+	if !hmac.Equal([]byte(expected), []byte(password)) {
+		return "", false
+	}
+	return expected, true
+}
+
+// StartTURN starts an embedded UDP + TCP STUN/TURN relay server using a fixed
+// UDP relay port range [minPort, maxPort].
+func StartTURN(publicIP string, port, minPort, maxPort int, realm, secret string) (*TURNServer, error) {
+	relayIP := net.ParseIP(publicIP)
+	if relayIP == nil {
+		return nil, fmt.Errorf("invalid turn public ip: %q", publicIP)
+	}
+	if err := ValidateTURNPortRange(minPort, maxPort); err != nil {
+		return nil, err
+	}
+
+	udpConn, err := net.ListenPacket("udp4", fmt.Sprintf("0.0.0.0:%d", port))
+	if err != nil {
+		return nil, fmt.Errorf("listen turn udp: %w", err)
+	}
+
+	tcpListener, err := net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", port))
+	if err != nil {
+		_ = udpConn.Close()
+		return nil, fmt.Errorf("listen turn tcp: %w", err)
+	}
+
+	relayGen := newScopedRelayGenerator(relayIP, uint16(minPort), uint16(maxPort))
+	permHandler := NewTURNPermissionHandler(relayIP)
+
+	authHandler := func(username, r string, srcAddr net.Addr) ([]byte, bool) {
+		password, ok := deriveTURNPassword(secret, username)
+		if !ok {
+			return nil, false
+		}
+		return turn.GenerateAuthKey(username, r, password), true
+	}
+
+	srv, err := turn.NewServer(turn.ServerConfig{
+		Realm:       realm,
+		AuthHandler: authHandler,
+		PacketConnConfigs: []turn.PacketConnConfig{
+			{
+				PacketConn:            udpConn,
+				RelayAddressGenerator: relayGen,
+				PermissionHandler:     permHandler,
+			},
+		},
+		ListenerConfigs: []turn.ListenerConfig{
+			{
+				Listener:              tcpListener,
+				RelayAddressGenerator: relayGen,
+				PermissionHandler:     permHandler,
+			},
+		},
+	})
+	if err != nil {
+		_ = udpConn.Close()
+		_ = tcpListener.Close()
+		return nil, fmt.Errorf("start turn server: %w", err)
+	}
+
+	log.Printf("[turn] listening on 0.0.0.0:%d (udp+tcp), relay public ip=%s, udp relay range=%d-%d", port, publicIP, minPort, maxPort)
+	return &TURNServer{
+		server: srv,
+		secret: secret,
+		realm:  realm,
+		pubIP:  publicIP,
+		port:   port,
+	}, nil
+}
+
+// Close stops the embedded TURN server.
+func (t *TURNServer) Close() error {
+	if t == nil || t.server == nil {
+		return nil
+	}
+	return t.server.Close()
+}

@@ -1,0 +1,818 @@
+#include "dxgi_capture.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+
+static std::string WideToUTF8(const WCHAR* ws) {
+    if (!ws || !*ws) return "";
+    int needed = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+    if (needed <= 1) return "";
+    std::string s(static_cast<size_t>(needed - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws, -1, s.data(), needed, nullptr, nullptr);
+    return s;
+}
+
+struct EnumMonCtx {
+    std::vector<MonitorEntry> entries;
+};
+
+static BOOL CALLBACK Win32MonitorEnumProc(HMONITOR hmon, HDC, LPRECT, LPARAM data) {
+    auto* ctx = reinterpret_cast<EnumMonCtx*>(data);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hmon, &mi)) {
+        return TRUE;
+    }
+    MonitorEntry e;
+    e.adapter_index = -1;
+    e.output_index = -1;
+    e.left = mi.rcMonitor.left;
+    e.top = mi.rcMonitor.top;
+    e.width = (mi.rcMonitor.right - mi.rcMonitor.left);
+    e.height = (mi.rcMonitor.bottom - mi.rcMonitor.top);
+    e.is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+    e.name = WideToUTF8(mi.szDevice);
+    ctx->entries.push_back(e);
+    return TRUE;
+}
+
+static void SortAndLabelMonitors(std::vector<MonitorEntry>& entries) {
+    std::sort(entries.begin(), entries.end(), [](const MonitorEntry& a, const MonitorEntry& b) {
+        if (a.is_primary != b.is_primary) return a.is_primary > b.is_primary;
+        if (a.left != b.left) return a.left < b.left;
+        return a.top < b.top;
+    });
+    for (size_t i = 0; i < entries.size(); ++i) {
+        entries[i].index = static_cast<int>(i);
+        char label[64];
+        if (entries[i].is_primary) {
+            std::snprintf(label, sizeof(label), "显示器 %d (主屏)", static_cast<int>(i + 1));
+        } else {
+            std::snprintf(label, sizeof(label), "显示器 %d", static_cast<int>(i + 1));
+        }
+        entries[i].name = label;
+    }
+}
+
+std::vector<MonitorEntry> ScreenCapturer::EnumerateMonitors() {
+    std::vector<MonitorEntry> hw_entries;
+    std::vector<MonitorEntry> sw_entries;
+
+    IDXGIFactory1* factory = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) && factory) {
+        IDXGIAdapter1* adapter = nullptr;
+        for (UINT ai = 0; factory->EnumAdapters1(ai, &adapter) != DXGI_ERROR_NOT_FOUND; ++ai) {
+            DXGI_ADAPTER_DESC1 adesc{};
+            adapter->GetDesc1(&adesc);
+            bool is_sw = (adesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+
+            IDXGIOutput* output = nullptr;
+            for (UINT oi = 0; adapter->EnumOutputs(oi, &output) != DXGI_ERROR_NOT_FOUND; ++oi) {
+                DXGI_OUTPUT_DESC odesc{};
+                if (SUCCEEDED(output->GetDesc(&odesc)) && odesc.AttachedToDesktop) {
+                    MonitorEntry e;
+                    e.adapter_index = static_cast<int>(ai);
+                    e.output_index = static_cast<int>(oi);
+                    e.left = odesc.DesktopCoordinates.left;
+                    e.top = odesc.DesktopCoordinates.top;
+                    e.width = odesc.DesktopCoordinates.right - odesc.DesktopCoordinates.left;
+                    e.height = odesc.DesktopCoordinates.bottom - odesc.DesktopCoordinates.top;
+                    e.is_primary = (e.left == 0 && e.top == 0);
+                    e.name = WideToUTF8(odesc.DeviceName);
+                    if (e.width > 0 && e.height > 0) {
+                        if (is_sw) {
+                            sw_entries.push_back(e);
+                        } else {
+                            hw_entries.push_back(e);
+                        }
+                    }
+                }
+                output->Release();
+            }
+            adapter->Release();
+        }
+        factory->Release();
+    }
+
+    std::vector<MonitorEntry> result = !hw_entries.empty() ? std::move(hw_entries) : std::move(sw_entries);
+    if (result.empty()) {
+        EnumMonCtx ctx;
+        EnumDisplayMonitors(nullptr, nullptr, Win32MonitorEnumProc, reinterpret_cast<LPARAM>(&ctx));
+        result = std::move(ctx.entries);
+    }
+
+    if (result.empty()) {
+        MonitorEntry fallback;
+        fallback.left = 0;
+        fallback.top = 0;
+        fallback.width = GetSystemMetrics(SM_CXSCREEN);
+        fallback.height = GetSystemMetrics(SM_CYSCREEN);
+        fallback.is_primary = true;
+        result.push_back(fallback);
+    }
+
+    SortAndLabelMonitors(result);
+    return result;
+}
+
+void ScreenCapturer::ComputeOutputSize(int src_w, int src_h, int req_w, int req_h, int& out_w, int& out_h) {
+    src_w = std::clamp(src_w & ~1, 2, 16384);
+    src_h = std::clamp(src_h & ~1, 2, 16384);
+    if (req_w > 16384) req_w = 16384;
+    if (req_h > 16384) req_h = 16384;
+
+    if (req_w <= 0 && req_h <= 0) {
+        out_w = src_w;
+        out_h = src_h;
+        return;
+    }
+
+    if (req_h > 0 && req_w <= 0) {
+        if (req_h >= src_h) {
+            out_w = src_w;
+            out_h = src_h;
+            return;
+        }
+        out_h = std::max(64, req_h & ~1);
+        int64_t scaled_w = (static_cast<int64_t>(src_w) * out_h) / src_h;
+        out_w = std::max(64, static_cast<int>(scaled_w) & ~1);
+        return;
+    }
+
+    if (req_w > 0 && req_h <= 0) {
+        if (req_w >= src_w) {
+            out_w = src_w;
+            out_h = src_h;
+            return;
+        }
+        out_w = std::max(64, req_w & ~1);
+        int64_t scaled_h = (static_cast<int64_t>(src_h) * out_w) / src_w;
+        out_h = std::max(64, static_cast<int>(scaled_h) & ~1);
+        return;
+    }
+
+    out_w = std::max(64, req_w & ~1);
+    out_h = std::max(64, req_h & ~1);
+}
+
+ScreenCapturer::ScreenCapturer() = default;
+
+ScreenCapturer::~ScreenCapturer() {
+    Shutdown();
+}
+
+bool ScreenCapturer::Init(int monitor_index, int target_width, int target_height) {
+    Shutdown();
+
+    monitors_ = EnumerateMonitors();
+    if (monitor_index < 0 || monitor_index >= static_cast<int>(monitors_.size())) {
+        monitor_index = 0;
+    }
+    const MonitorEntry& mon = monitors_[monitor_index];
+    monitor_index_ = mon.index;
+    adapter_index_ = mon.adapter_index;
+    output_index_ = mon.output_index;
+    monitor_left_ = mon.left;
+    monitor_top_ = mon.top;
+    req_width_ = target_width;
+    req_height_ = target_height;
+
+    if (InitDXGI(target_width, target_height)) {
+        use_gdi_ = false;
+        nv12_.resize(static_cast<size_t>(out_width_) * out_height_ * 3 / 2);
+        return true;
+    }
+    ReleaseDXGI();
+
+    if (InitGDI(target_width, target_height)) {
+        use_gdi_ = true;
+        use_vp_ = false;
+        nv12_.resize(static_cast<size_t>(out_width_) * out_height_ * 3 / 2);
+        return true;
+    }
+    ReleaseGDI();
+    return false;
+}
+
+void ScreenCapturer::Shutdown() {
+    ReleaseDXGI();
+    ReleaseGDI();
+    nv12_.clear();
+    src_width_ = 0;
+    src_height_ = 0;
+    out_width_ = 0;
+    out_height_ = 0;
+    has_frame_ = false;
+    use_gdi_ = false;
+    use_vp_ = false;
+}
+
+bool ScreenCapturer::InitDXGI(int target_width, int target_height) {
+    if (adapter_index_ < 0 || output_index_ < 0) {
+        std::fprintf(stderr, "[dxgi] no DXGI adapter/output matched for monitor %d\n", monitor_index_);
+        return false;
+    }
+
+    IDXGIFactory1* factory = nullptr;
+    HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory));
+    if (FAILED(hr) || !factory) {
+        std::fprintf(stderr, "[dxgi] CreateDXGIFactory1 failed: 0x%08lx\n", static_cast<unsigned long>(hr));
+        return false;
+    }
+
+    IDXGIAdapter1* adapter = nullptr;
+    hr = factory->EnumAdapters1(static_cast<UINT>(adapter_index_), &adapter);
+    factory->Release();
+    if (FAILED(hr) || !adapter) {
+        std::fprintf(stderr, "[dxgi] EnumAdapters1(%d) failed: 0x%08lx\n", adapter_index_, static_cast<unsigned long>(hr));
+        return false;
+    }
+
+    DXGI_ADAPTER_DESC1 adesc{};
+    adapter->GetDesc1(&adesc);
+    std::string adapter_name = WideToUTF8(adesc.Description);
+
+    D3D_FEATURE_LEVEL feature_levels[] = {
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0,
+    };
+    D3D_FEATURE_LEVEL selected = D3D_FEATURE_LEVEL_11_0;
+
+    // pAdapter != nullptr requires D3D_DRIVER_TYPE_UNKNOWN.
+    hr = D3D11CreateDevice(
+        adapter,
+        D3D_DRIVER_TYPE_UNKNOWN,
+        nullptr,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        feature_levels,
+        sizeof(feature_levels) / sizeof(feature_levels[0]),
+        D3D11_SDK_VERSION,
+        &device_,
+        &selected,
+        &context_);
+    if (FAILED(hr) || !device_ || !context_) {
+        std::fprintf(stderr, "[dxgi] D3D11CreateDevice(VIDEO_SUPPORT) on %s (adapter=%d) failed: 0x%08lx, retrying\n",
+                     adapter_name.c_str(), adapter_index_, static_cast<unsigned long>(hr));
+        hr = D3D11CreateDevice(
+            adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            feature_levels,
+            sizeof(feature_levels) / sizeof(feature_levels[0]),
+            D3D11_SDK_VERSION,
+            &device_,
+            &selected,
+            &context_);
+    }
+    adapter->Release();
+
+    if (FAILED(hr) || !device_ || !context_) {
+        std::fprintf(stderr, "[dxgi] D3D11CreateDevice on %s (adapter=%d) failed: 0x%08lx\n",
+                     adapter_name.c_str(), adapter_index_, static_cast<unsigned long>(hr));
+        return false;
+    }
+
+    std::fprintf(stderr, "[dxgi] selected adapter=%d (%s) output=%d\n",
+                 adapter_index_, adapter_name.c_str(), output_index_);
+    req_width_ = target_width;
+    req_height_ = target_height;
+    return RecreateDuplication();
+}
+
+bool ScreenCapturer::RecreateDuplication() {
+    ReleaseVideoProcessor();
+    if (dupl_) {
+        dupl_->Release();
+        dupl_ = nullptr;
+    }
+    if (staging_) {
+        staging_->Release();
+        staging_ = nullptr;
+    }
+    if (!device_ || output_index_ < 0) {
+        return false;
+    }
+
+    IDXGIDevice* dxgi_device = nullptr;
+    HRESULT hr = device_->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_device));
+    if (FAILED(hr) || !dxgi_device) return false;
+
+    IDXGIAdapter* adapter = nullptr;
+    hr = dxgi_device->GetAdapter(&adapter);
+    dxgi_device->Release();
+    if (FAILED(hr) || !adapter) return false;
+
+    IDXGIOutput* output = nullptr;
+    hr = adapter->EnumOutputs(static_cast<UINT>(output_index_), &output);
+    adapter->Release();
+    if (FAILED(hr) || !output) return false;
+
+    DXGI_OUTPUT_DESC odesc{};
+    if (SUCCEEDED(output->GetDesc(&odesc))) {
+        monitor_left_ = odesc.DesktopCoordinates.left;
+        monitor_top_ = odesc.DesktopCoordinates.top;
+    }
+
+    IDXGIOutput1* output1 = nullptr;
+    hr = output->QueryInterface(__uuidof(IDXGIOutput1), reinterpret_cast<void**>(&output1));
+    output->Release();
+    if (FAILED(hr) || !output1) return false;
+
+    hr = output1->DuplicateOutput(device_, &dupl_);
+    output1->Release();
+    if (FAILED(hr) || !dupl_) {
+        std::fprintf(stderr, "[dxgi] DuplicateOutput(adapter=%d, output=%d) failed: 0x%08lx\n",
+                     adapter_index_, output_index_, static_cast<unsigned long>(hr));
+        return false;
+    }
+
+    DXGI_OUTDUPL_DESC desc{};
+    dupl_->GetDesc(&desc);
+    dupl_format_ = desc.ModeDesc.Format != DXGI_FORMAT_UNKNOWN
+                       ? desc.ModeDesc.Format
+                       : DXGI_FORMAT_B8G8R8A8_UNORM;
+    src_width_ = static_cast<int>(desc.ModeDesc.Width) & ~1;
+    src_height_ = static_cast<int>(desc.ModeDesc.Height) & ~1;
+    if (src_width_ <= 0 || src_height_ <= 0) {
+        std::fprintf(stderr, "[dxgi] invalid output dimensions: %dx%d\n", src_width_, src_height_);
+        return false;
+    }
+
+    ComputeOutputSize(src_width_, src_height_, req_width_, req_height_, out_width_, out_height_);
+
+    // Try GPU VideoProcessor for hardware scaling + BGRA->NV12 first.
+    if (InitVideoProcessor()) {
+        use_vp_ = true;
+        return true;
+    }
+    ReleaseVideoProcessor();
+    use_vp_ = false;
+
+    // Fallback: BGRA staging texture + CPU conversion/scaling.
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = static_cast<UINT>(desc.ModeDesc.Width);
+    td.Height = static_cast<UINT>(desc.ModeDesc.Height);
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = desc.ModeDesc.Format;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_STAGING;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    hr = device_->CreateTexture2D(&td, nullptr, &staging_);
+    if (FAILED(hr) || !staging_) {
+        return false;
+    }
+    return true;
+}
+
+bool ScreenCapturer::InitVideoProcessor() {
+    if (!device_ || !context_) return false;
+
+    HRESULT hr = device_->QueryInterface(__uuidof(ID3D11VideoDevice), reinterpret_cast<void**>(&video_device_));
+    if (FAILED(hr) || !video_device_) {
+        std::fprintf(stderr, "[dxgi-vp] QueryInterface(ID3D11VideoDevice) failed: 0x%08lx\n", static_cast<unsigned long>(hr));
+        return false;
+    }
+
+    hr = context_->QueryInterface(__uuidof(ID3D11VideoContext), reinterpret_cast<void**>(&video_context_));
+    if (FAILED(hr) || !video_context_) {
+        std::fprintf(stderr, "[dxgi-vp] QueryInterface(ID3D11VideoContext) failed: 0x%08lx\n", static_cast<unsigned long>(hr));
+        return false;
+    }
+
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC cdesc{};
+    cdesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+    cdesc.InputWidth = static_cast<UINT>(src_width_);
+    cdesc.InputHeight = static_cast<UINT>(src_height_);
+    cdesc.OutputWidth = static_cast<UINT>(out_width_);
+    cdesc.OutputHeight = static_cast<UINT>(out_height_);
+    cdesc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
+
+    hr = video_device_->CreateVideoProcessorEnumerator(&cdesc, &vp_enum_);
+    if (FAILED(hr) || !vp_enum_) {
+        std::fprintf(stderr, "[dxgi-vp] CreateVideoProcessorEnumerator failed: 0x%08lx\n", static_cast<unsigned long>(hr));
+        return false;
+    }
+
+    UINT in_flags = 0;
+    UINT out_flags = 0;
+    DXGI_FORMAT vp_in_fmt = dupl_format_;
+    if (FAILED(vp_enum_->CheckVideoProcessorFormat(vp_in_fmt, &in_flags)) ||
+        !(in_flags & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT)) {
+        std::fprintf(stderr, "[dxgi-vp] unsupported input format=%u flags=0x%x\n",
+                     static_cast<unsigned>(vp_in_fmt), in_flags);
+        return false;
+    }
+    if (FAILED(vp_enum_->CheckVideoProcessorFormat(DXGI_FORMAT_NV12, &out_flags)) ||
+        !(out_flags & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT)) {
+        std::fprintf(stderr, "[dxgi-vp] unsupported NV12 output flags=0x%x\n", out_flags);
+        return false;
+    }
+
+    hr = video_device_->CreateVideoProcessor(vp_enum_, 0, &vp_);
+    if (FAILED(hr) || !vp_) {
+        std::fprintf(stderr, "[dxgi-vp] CreateVideoProcessor failed: 0x%08lx\n", static_cast<unsigned long>(hr));
+        return false;
+    }
+
+    // Input texture (matches duplication format, default usage)
+    D3D11_TEXTURE2D_DESC in_td{};
+    in_td.Width = static_cast<UINT>(src_width_);
+    in_td.Height = static_cast<UINT>(src_height_);
+    in_td.MipLevels = 1;
+    in_td.ArraySize = 1;
+    in_td.Format = vp_in_fmt;
+    in_td.SampleDesc.Count = 1;
+    in_td.Usage = D3D11_USAGE_DEFAULT;
+    in_td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    hr = device_->CreateTexture2D(&in_td, nullptr, &vp_in_tex_);
+    if (FAILED(hr) || !vp_in_tex_) {
+        std::fprintf(stderr, "[dxgi-vp] CreateTexture2D(vp_in) failed: 0x%08lx\n", static_cast<unsigned long>(hr));
+        return false;
+    }
+
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
+    ivd.FourCC = 0;
+    ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+    ivd.Texture2D.MipSlice = 0;
+    ivd.Texture2D.ArraySlice = 0;
+    hr = video_device_->CreateVideoProcessorInputView(vp_in_tex_, vp_enum_, &ivd, &vp_in_view_);
+    if (FAILED(hr) || !vp_in_view_) return false;
+
+    // Output texture (NV12, default usage)
+    D3D11_TEXTURE2D_DESC out_td{};
+    out_td.Width = static_cast<UINT>(out_width_);
+    out_td.Height = static_cast<UINT>(out_height_);
+    out_td.MipLevels = 1;
+    out_td.ArraySize = 1;
+    out_td.Format = DXGI_FORMAT_NV12;
+    out_td.SampleDesc.Count = 1;
+    out_td.Usage = D3D11_USAGE_DEFAULT;
+    out_td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    hr = device_->CreateTexture2D(&out_td, nullptr, &vp_out_tex_);
+    if (FAILED(hr) || !vp_out_tex_) return false;
+
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
+    ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    ovd.Texture2D.MipSlice = 0;
+    hr = video_device_->CreateVideoProcessorOutputView(vp_out_tex_, vp_enum_, &ovd, &vp_out_view_);
+    if (FAILED(hr) || !vp_out_view_) return false;
+
+    // Staging texture (NV12, CPU read)
+    D3D11_TEXTURE2D_DESC st_td{};
+    st_td.Width = static_cast<UINT>(out_width_);
+    st_td.Height = static_cast<UINT>(out_height_);
+    st_td.MipLevels = 1;
+    st_td.ArraySize = 1;
+    st_td.Format = DXGI_FORMAT_NV12;
+    st_td.SampleDesc.Count = 1;
+    st_td.Usage = D3D11_USAGE_STAGING;
+    st_td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    hr = device_->CreateTexture2D(&st_td, nullptr, &nv12_staging_);
+    if (FAILED(hr) || !nv12_staging_) return false;
+
+    // Configure color space: full-range RGB -> studio-range BT.601 YCbCr
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs{};
+    in_cs.Usage = 0;
+    in_cs.RGB_Range = 0; // full range 0..255
+    in_cs.YCbCr_Matrix = 0;
+    in_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+    video_context_->VideoProcessorSetStreamColorSpace(vp_, 0, &in_cs);
+
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE out_cs{};
+    out_cs.Usage = 0;
+    out_cs.RGB_Range = 0;
+    out_cs.YCbCr_Matrix = 0; // BT.601
+    out_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+    video_context_->VideoProcessorSetOutputColorSpace(vp_, &out_cs);
+
+    RECT src_rect = {0, 0, src_width_, src_height_};
+    RECT dst_rect = {0, 0, out_width_, out_height_};
+    video_context_->VideoProcessorSetStreamFrameFormat(vp_, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+    video_context_->VideoProcessorSetStreamSourceRect(vp_, 0, TRUE, &src_rect);
+    video_context_->VideoProcessorSetStreamDestRect(vp_, 0, TRUE, &dst_rect);
+    video_context_->VideoProcessorSetOutputTargetRect(vp_, TRUE, &dst_rect);
+    video_context_->VideoProcessorSetStreamAutoProcessingMode(vp_, 0, FALSE);
+    return true;
+}
+
+void ScreenCapturer::ReleaseVideoProcessor() {
+    if (nv12_staging_) { nv12_staging_->Release(); nv12_staging_ = nullptr; }
+    if (vp_out_view_) { vp_out_view_->Release(); vp_out_view_ = nullptr; }
+    if (vp_out_tex_) { vp_out_tex_->Release(); vp_out_tex_ = nullptr; }
+    if (vp_in_view_) { vp_in_view_->Release(); vp_in_view_ = nullptr; }
+    if (vp_in_tex_) { vp_in_tex_->Release(); vp_in_tex_ = nullptr; }
+    if (vp_) { vp_->Release(); vp_ = nullptr; }
+    if (vp_enum_) { vp_enum_->Release(); vp_enum_ = nullptr; }
+    if (video_context_) { video_context_->Release(); video_context_ = nullptr; }
+    if (video_device_) { video_device_->Release(); video_device_ = nullptr; }
+    use_vp_ = false;
+}
+
+void ScreenCapturer::ReleaseDXGI() {
+    ReleaseVideoProcessor();
+    if (staging_) { staging_->Release(); staging_ = nullptr; }
+    if (dupl_) { dupl_->Release(); dupl_ = nullptr; }
+    if (context_) { context_->Release(); context_ = nullptr; }
+    if (device_) { device_->Release(); device_ = nullptr; }
+}
+
+bool ScreenCapturer::InitGDI(int target_width, int target_height) {
+    ReleaseGDI();
+    screen_dc_ = GetDC(nullptr);
+    if (!screen_dc_) return false;
+
+    if (monitor_index_ >= 0 && monitor_index_ < static_cast<int>(monitors_.size())) {
+        const MonitorEntry& mon = monitors_[monitor_index_];
+        monitor_left_ = mon.left;
+        monitor_top_ = mon.top;
+        src_width_ = mon.width & ~1;
+        src_height_ = mon.height & ~1;
+    } else {
+        monitor_left_ = 0;
+        monitor_top_ = 0;
+        src_width_ = GetSystemMetrics(SM_CXSCREEN) & ~1;
+        src_height_ = GetSystemMetrics(SM_CYSCREEN) & ~1;
+    }
+    if (src_width_ <= 0 || src_height_ <= 0) return false;
+
+    ComputeOutputSize(src_width_, src_height_, target_width, target_height, out_width_, out_height_);
+
+    mem_dc_ = CreateCompatibleDC(screen_dc_);
+    if (!mem_dc_) return false;
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = src_width_;
+    bmi.bmiHeader.biHeight = -src_height_; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    dib_ = CreateDIBSection(screen_dc_, &bmi, DIB_RGB_COLORS, &dib_bits_, nullptr, 0);
+    if (!dib_ || !dib_bits_) return false;
+
+    SelectObject(mem_dc_, dib_);
+    return true;
+}
+
+void ScreenCapturer::ReleaseGDI() {
+    if (dib_) {
+        DeleteObject(dib_);
+        dib_ = nullptr;
+        dib_bits_ = nullptr;
+    }
+    if (mem_dc_) {
+        DeleteDC(mem_dc_);
+        mem_dc_ = nullptr;
+    }
+    if (screen_dc_) {
+        ReleaseDC(nullptr, screen_dc_);
+        screen_dc_ = nullptr;
+    }
+}
+
+int ScreenCapturer::Capture(int timeout_ms, bool force_initial) {
+    if (use_gdi_) {
+        return CaptureGDI();
+    }
+    int r = CaptureDXGI(timeout_ms, force_initial);
+    if (r == 0 && force_initial && !has_frame_) {
+        // Desktop is completely static on first frame; grab once via GDI so viewer never gets black screen.
+        if (!mem_dc_ && !InitGDI(req_width_, req_height_)) {
+            return 0;
+        }
+        return CaptureGDI();
+    }
+    return r;
+}
+
+int ScreenCapturer::CaptureDXGI(int timeout_ms, bool /*force_initial*/) {
+    if (!dupl_ || (!use_vp_ && !staging_)) {
+        if (!RecreateDuplication()) {
+            return -1;
+        }
+    }
+
+    IDXGIResource* resource = nullptr;
+    DXGI_OUTDUPL_FRAME_INFO info{};
+    HRESULT hr = dupl_->AcquireNextFrame(static_cast<UINT>(std::max(0, timeout_ms)), &info, &resource);
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+        return 0;
+    }
+    if (hr == DXGI_ERROR_ACCESS_LOST) {
+        RecreateDuplication();
+        return 0;
+    }
+    if (FAILED(hr) || !resource) {
+        return -1;
+    }
+
+    // Skip pointer-only updates when we already have a frame.
+    if (has_frame_ && info.LastPresentTime.QuadPart == 0) {
+        resource->Release();
+        dupl_->ReleaseFrame();
+        return 0;
+    }
+
+    ID3D11Texture2D* tex = nullptr;
+    hr = resource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex));
+    resource->Release();
+    if (FAILED(hr) || !tex) {
+        dupl_->ReleaseFrame();
+        return -1;
+    }
+
+    bool ok = false;
+    if (use_vp_) {
+        D3D11_BOX box{};
+        box.left = 0;
+        box.top = 0;
+        box.front = 0;
+        box.right = static_cast<UINT>(src_width_);
+        box.bottom = static_cast<UINT>(src_height_);
+        box.back = 1;
+        context_->CopySubresourceRegion(vp_in_tex_, 0, 0, 0, 0, tex, 0, &box);
+
+        D3D11_VIDEO_PROCESSOR_STREAM stream{};
+        stream.Enable = TRUE;
+        stream.pInputSurface = vp_in_view_;
+
+        hr = video_context_->VideoProcessorBlt(vp_, vp_out_view_, 0, 1, &stream);
+        if (SUCCEEDED(hr)) {
+            context_->CopyResource(nv12_staging_, vp_out_tex_);
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            hr = context_->Map(nv12_staging_, 0, D3D11_MAP_READ, 0, &mapped);
+            if (SUCCEEDED(hr) && mapped.pData) {
+                if (mapped.RowPitch >= static_cast<UINT>(out_width_)) {
+                    const uint8_t* src_y = static_cast<const uint8_t*>(mapped.pData);
+                    const uint8_t* src_uv = src_y + static_cast<size_t>(mapped.RowPitch) * out_height_;
+                    uint8_t* dst_y = nv12_.data();
+                    uint8_t* dst_uv = dst_y + static_cast<size_t>(out_width_) * out_height_;
+                    for (int row = 0; row < out_height_; ++row) {
+                        std::memcpy(dst_y + static_cast<size_t>(row) * out_width_,
+                                    src_y + static_cast<size_t>(row) * mapped.RowPitch,
+                                    static_cast<size_t>(out_width_));
+                    }
+                    int uv_rows = out_height_ / 2;
+                    for (int row = 0; row < uv_rows; ++row) {
+                        std::memcpy(dst_uv + static_cast<size_t>(row) * out_width_,
+                                    src_uv + static_cast<size_t>(row) * mapped.RowPitch,
+                                    static_cast<size_t>(out_width_));
+                    }
+                    has_frame_ = true;
+                    ok = true;
+                }
+                context_->Unmap(nv12_staging_, 0);
+            }
+        } else {
+            // Runtime VideoProcessor failure: drop VP and fall back to BGRA staging next time.
+            ReleaseVideoProcessor();
+            D3D11_TEXTURE2D_DESC td{};
+            tex->GetDesc(&td);
+            td.Usage = D3D11_USAGE_STAGING;
+            td.BindFlags = 0;
+            td.MiscFlags = 0;
+            td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            device_->CreateTexture2D(&td, nullptr, &staging_);
+        }
+    }
+
+    if (!ok && !use_vp_ && staging_) {
+        context_->CopyResource(staging_, tex);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        hr = context_->Map(staging_, 0, D3D11_MAP_READ, 0, &mapped);
+        if (SUCCEEDED(hr) && mapped.pData) {
+            if (mapped.RowPitch >= static_cast<UINT>(src_width_) * 4) {
+                if (src_width_ == out_width_ && src_height_ == out_height_) {
+                    ConvertBGRAtoNV12(static_cast<const uint8_t*>(mapped.pData), static_cast<int>(mapped.RowPitch));
+                } else {
+                    ConvertBGRAtoNV12Scaled(static_cast<const uint8_t*>(mapped.pData), static_cast<int>(mapped.RowPitch));
+                }
+                has_frame_ = true;
+                ok = true;
+            }
+            context_->Unmap(staging_, 0);
+        }
+    }
+
+    tex->Release();
+    dupl_->ReleaseFrame();
+    return ok ? 1 : -1;
+}
+
+int ScreenCapturer::CaptureGDI() {
+    if (!screen_dc_ || !mem_dc_ || !dib_bits_) {
+        if (!InitGDI(req_width_, req_height_)) return -1;
+    }
+    if (!BitBlt(mem_dc_, 0, 0, src_width_, src_height_, screen_dc_, monitor_left_, monitor_top_, SRCCOPY)) {
+        return -1;
+    }
+    if (src_width_ == out_width_ && src_height_ == out_height_) {
+        ConvertBGRAtoNV12(static_cast<const uint8_t*>(dib_bits_), src_width_ * 4);
+    } else {
+        ConvertBGRAtoNV12Scaled(static_cast<const uint8_t*>(dib_bits_), src_width_ * 4);
+    }
+    has_frame_ = true;
+    return 1;
+}
+
+static inline uint8_t clamp_u8(int v) {
+    if (v < 0) return 0;
+    if (v > 255) return 255;
+    return static_cast<uint8_t>(v);
+}
+
+// Fast integer BT.601 studio-range BGRA -> NV12 conversion (1:1 size).
+void ScreenCapturer::ConvertBGRAtoNV12(const uint8_t* bgra, int stride) {
+    const int w = out_width_;
+    const int h = out_height_;
+    uint8_t* y_plane = nv12_.data();
+    uint8_t* uv_plane = y_plane + static_cast<size_t>(w) * h;
+
+    for (int j = 0; j < h; j += 2) {
+        const uint8_t* row0 = bgra + static_cast<size_t>(j) * stride;
+        const uint8_t* row1 = bgra + static_cast<size_t>(j + 1) * stride;
+        uint8_t* y0 = y_plane + static_cast<size_t>(j) * w;
+        uint8_t* y1 = y0 + w;
+        uint8_t* uv = uv_plane + static_cast<size_t>(j / 2) * w;
+
+        for (int i = 0; i < w; i += 2) {
+            const uint8_t* p00 = row0 + i * 4;
+            const uint8_t* p01 = p00 + 4;
+            const uint8_t* p10 = row1 + i * 4;
+            const uint8_t* p11 = p10 + 4;
+
+            int b00 = p00[0], g00 = p00[1], r00 = p00[2];
+            int b01 = p01[0], g01 = p01[1], r01 = p01[2];
+            int b10 = p10[0], g10 = p10[1], r10 = p10[2];
+            int b11 = p11[0], g11 = p11[1], r11 = p11[2];
+
+            y0[i]     = clamp_u8(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
+            y0[i + 1] = clamp_u8(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
+            y1[i]     = clamp_u8(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
+            y1[i + 1] = clamp_u8(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
+
+            int r = (r00 + r01 + r10 + r11) >> 2;
+            int g = (g00 + g01 + g10 + g11) >> 2;
+            int b = (b00 + b01 + b10 + b11) >> 2;
+
+            uv[i]     = clamp_u8(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+            uv[i + 1] = clamp_u8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+        }
+    }
+}
+
+// Nearest-neighbor scaled integer BT.601 studio-range BGRA -> NV12 fallback.
+void ScreenCapturer::ConvertBGRAtoNV12Scaled(const uint8_t* bgra, int stride) {
+    const int sw = src_width_;
+    const int sh = src_height_;
+    const int dw = out_width_;
+    const int dh = out_height_;
+    uint8_t* y_plane = nv12_.data();
+    uint8_t* uv_plane = y_plane + static_cast<size_t>(dw) * dh;
+
+    for (int j = 0; j < dh; j += 2) {
+        int sy0 = static_cast<int>((static_cast<int64_t>(j) * sh) / dh);
+        int sy1 = static_cast<int>((static_cast<int64_t>(j + 1) * sh) / dh);
+        if (sy0 >= sh) sy0 = sh - 1;
+        if (sy1 >= sh) sy1 = sh - 1;
+        const uint8_t* row0 = bgra + static_cast<size_t>(sy0) * stride;
+        const uint8_t* row1 = bgra + static_cast<size_t>(sy1) * stride;
+        uint8_t* y0 = y_plane + static_cast<size_t>(j) * dw;
+        uint8_t* y1 = y0 + dw;
+        uint8_t* uv = uv_plane + static_cast<size_t>(j / 2) * dw;
+
+        for (int i = 0; i < dw; i += 2) {
+            int sx0 = static_cast<int>((static_cast<int64_t>(i) * sw) / dw);
+            int sx1 = static_cast<int>((static_cast<int64_t>(i + 1) * sw) / dw);
+            if (sx0 >= sw) sx0 = sw - 1;
+            if (sx1 >= sw) sx1 = sw - 1;
+
+            const uint8_t* p00 = row0 + sx0 * 4;
+            const uint8_t* p01 = row0 + sx1 * 4;
+            const uint8_t* p10 = row1 + sx0 * 4;
+            const uint8_t* p11 = row1 + sx1 * 4;
+
+            int b00 = p00[0], g00 = p00[1], r00 = p00[2];
+            int b01 = p01[0], g01 = p01[1], r01 = p01[2];
+            int b10 = p10[0], g10 = p10[1], r10 = p10[2];
+            int b11 = p11[0], g11 = p11[1], r11 = p11[2];
+
+            y0[i]     = clamp_u8(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
+            y0[i + 1] = clamp_u8(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
+            y1[i]     = clamp_u8(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
+            y1[i + 1] = clamp_u8(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
+
+            int r = (r00 + r01 + r10 + r11) >> 2;
+            int g = (g00 + g01 + g10 + g11) >> 2;
+            int b = (b00 + b01 + b10 + b11) >> 2;
+
+            uv[i]     = clamp_u8(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+            uv[i + 1] = clamp_u8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+        }
+    }
+}

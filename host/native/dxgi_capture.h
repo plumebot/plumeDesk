@@ -1,0 +1,108 @@
+#pragma once
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <stdint.h>
+#include <string>
+#include <vector>
+
+struct MonitorEntry {
+    int index = 0;
+    int adapter_index = -1;
+    int output_index = -1;
+    int left = 0;
+    int top = 0;
+    int width = 0;
+    int height = 0;
+    bool is_primary = false;
+    std::string name;
+};
+
+class ScreenCapturer {
+public:
+    ScreenCapturer();
+    ~ScreenCapturer();
+
+    bool Init(int monitor_index = 0, int target_width = 0, int target_height = 0);
+    void Shutdown();
+
+    int Width() const { return out_width_; }
+    int Height() const { return out_height_; }
+    int SrcWidth() const { return src_width_; }
+    int SrcHeight() const { return src_height_; }
+    int MonitorIndex() const { return monitor_index_; }
+    int MonitorLeft() const { return monitor_left_; }
+    int MonitorTop() const { return monitor_top_; }
+    const std::vector<MonitorEntry>& Monitors() const { return monitors_; }
+
+    bool HasFrame() const { return has_frame_; }
+    const uint8_t* NV12Data() const { return nv12_.data(); }
+    int NV12Size() const { return static_cast<int>(nv12_.size()); }
+    bool UsingGDI() const { return use_gdi_; }
+    bool UsingVideoProcessor() const { return use_vp_; }
+
+    // Captures a frame into the internal NV12 buffer.
+    // Returns:
+    //   1 : new frame captured
+    //   0 : timeout / unchanged frame
+    //  -1 : error (caller may retry)
+    int Capture(int timeout_ms, bool force_initial);
+
+    static std::vector<MonitorEntry> EnumerateMonitors();
+    static void ComputeOutputSize(int src_w, int src_h, int req_w, int req_h, int& out_w, int& out_h);
+
+private:
+    bool InitDXGI(int target_width, int target_height);
+    bool RecreateDuplication();
+    bool InitVideoProcessor();
+    void ReleaseVideoProcessor();
+    void ReleaseDXGI();
+    bool InitGDI(int target_width, int target_height);
+    void ReleaseGDI();
+    int CaptureDXGI(int timeout_ms, bool force_initial);
+    int CaptureGDI();
+    void ConvertBGRAtoNV12(const uint8_t* bgra, int stride);
+    void ConvertBGRAtoNV12Scaled(const uint8_t* bgra, int stride);
+
+    std::vector<MonitorEntry> monitors_;
+    int monitor_index_ = 0;
+    int adapter_index_ = -1;
+    int output_index_ = -1;
+    int monitor_left_ = 0;
+    int monitor_top_ = 0;
+
+    int src_width_ = 0;
+    int src_height_ = 0;
+    int out_width_ = 0;
+    int out_height_ = 0;
+    int req_width_ = 0;
+    int req_height_ = 0;
+    DXGI_FORMAT dupl_format_ = DXGI_FORMAT_B8G8R8A8_UNORM;
+    bool has_frame_ = false;
+    bool use_gdi_ = false;
+    bool use_vp_ = false;
+
+    // D3D11 / DXGI
+    ID3D11Device* device_ = nullptr;
+    ID3D11DeviceContext* context_ = nullptr;
+    IDXGIOutputDuplication* dupl_ = nullptr;
+    ID3D11Texture2D* staging_ = nullptr;
+
+    // D3D11 Video Processor (GPU scaling + BGRA -> NV12)
+    ID3D11VideoDevice* video_device_ = nullptr;
+    ID3D11VideoContext* video_context_ = nullptr;
+    ID3D11VideoProcessorEnumerator* vp_enum_ = nullptr;
+    ID3D11VideoProcessor* vp_ = nullptr;
+    ID3D11Texture2D* vp_in_tex_ = nullptr;
+    ID3D11VideoProcessorInputView* vp_in_view_ = nullptr;
+    ID3D11Texture2D* vp_out_tex_ = nullptr;
+    ID3D11VideoProcessorOutputView* vp_out_view_ = nullptr;
+    ID3D11Texture2D* nv12_staging_ = nullptr;
+
+    // GDI fallback
+    HDC screen_dc_ = nullptr;
+    HDC mem_dc_ = nullptr;
+    HBITMAP dib_ = nullptr;
+    void* dib_bits_ = nullptr;
+
+    std::vector<uint8_t> nv12_;
+};
