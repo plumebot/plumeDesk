@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -328,10 +329,11 @@ func main() {
 		OnConfigChange:     onConfigChange,
 	})
 
-	subFS, err := fs.Sub(web.FS, ".")
+	subFS, err := web.StaticFS()
 	if err != nil {
 		log.Fatalf("[server] embedded web fs error: %v", err)
 	}
+	fileServer := http.FileServer(http.FS(subFS))
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", hub.ServeWS)
@@ -342,7 +344,24 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
-	mux.Handle("/", http.FileServer(http.FS(subFS)))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		clean := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+		if clean == "" || clean == "." {
+			fileServer.ServeHTTP(w, r)
+			return
+		}
+		if _, statErr := fs.Stat(subFS, clean); statErr == nil {
+			fileServer.ServeHTTP(w, r)
+			return
+		}
+		// SPA fallback for client routes.
+		if !strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/ws" {
+			r.URL.Path = "/"
+			fileServer.ServeHTTP(w, r)
+			return
+		}
+		http.NotFound(w, r)
+	})
 
 	srv := &http.Server{
 		Addr:              *listen,

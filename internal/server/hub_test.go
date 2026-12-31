@@ -193,18 +193,19 @@ func TestHubSecurityTOTPAndRateLimit(t *testing.T) {
 }
 
 func TestEmbeddedWebAssets(t *testing.T) {
+	sub, err := web.StaticFS()
+	if err != nil {
+		t.Fatalf("web.StaticFS failed: %v", err)
+	}
 	required := []string{
 		"index.html",
 		"manifest.json",
 		"icon.svg",
 		"sw.js",
-		"css/style.css",
-		"js/app.js",
-		"js/rtc.js",
-		"js/input_gamepad.js",
+		"assets",
 	}
 	for _, p := range required {
-		if _, err := fs.Stat(web.FS, p); err != nil {
+		if _, err := fs.Stat(sub, p); err != nil {
 			t.Fatalf("embedded web asset missing: %s (%v)", p, err)
 		}
 	}

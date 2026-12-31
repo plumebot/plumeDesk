@@ -10,6 +10,10 @@ data/
 frontend/node_modules/
 clients/pc/build/bin/
 clients/pc/frontend/dist/
+clients/pc/assets/*
+!clients/pc/assets/.gitkeep
+clients/android/app/src/main/assets/www/*
+!clients/android/app/src/main/assets/www/.gitkeep
 clients/android/.gradle/
 clients/android/app/build/
 clients/android/local.properties

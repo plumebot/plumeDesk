@@ -1,0 +1,413 @@
+<script setup lang="ts">
+import { ref, watch, onMounted } from 'vue';
+import { Sun, Moon, Plus, Trash2, RefreshCw } from 'lucide-vue-next';
+import {
+  state,
+  activeServer,
+  toggleTheme,
+  persistServers,
+  setServerToken,
+  getSavedToken,
+  toast,
+} from '@/stores/app';
+import { pingServer, login, getProfile, type APIError } from '@/core/api';
+import { trustCertHost } from '@/bridge/native';
+
+const emit = defineEmits<{
+  (e: 'authenticated', scope: 'onboarding' | 'full'): void;
+}>();
+
+const password = ref('');
+const totp = ref('');
+const recoveryCode = ref('');
+const useRecovery = ref(false);
+const loading = ref(false);
+const probing = ref(false);
+const errorText = ref('');
+
+const totpRequired = ref(false);
+const mustChangeDetected = ref(false);
+const serverStatusText = ref('未探测');
+const serverOnline = ref(false);
+
+const showAddServer = ref(false);
+const newSrvName = ref('');
+const newSrvUrl = ref('');
+const newSrvSelfSigned = ref(true);
+
+async function probeCurrent() {
+  const srv = activeServer.value;
+  if (!srv) return;
+  probing.value = true;
+  errorText.value = '';
+  try {
+    if (srv.allowSelfSigned && srv.url) {
+      await trustCertHost(srv.url, true);
+    }
+    const { info, rttMs } = await pingServer(srv.url);
+    srv.lastRttMs = rttMs;
+    persistServers();
+    serverOnline.value = true;
+    serverStatusText.value = `${info.server_name} · ${rttMs}ms`;
+    state.serverName = info.server_name;
+    state.accountName = info.account_name;
+    state.turnPublicIP = info.turn_public_ip;
+    state.turnPort = info.turn_port;
+    state.tlsMode = info.tls_mode;
+    totpRequired.value = info.totp_required;
+    mustChangeDetected.value = info.must_change_password;
+
+    // Auto-resume saved session token if still valid.
+    const savedTok = getSavedToken(srv.id);
+    if (savedTok && !info.must_change_password) {
+      try {
+        const prof = await getProfile(srv.url, savedTok);
+        if (prof.scope === 'full') {
+          state.token = savedTok;
+          state.tokenScope = 'full';
+          state.totpEnabled = prof.totp_enabled;
+          state.mustChangePassword = prof.must_change_password;
+          state.recoveryRemaining = prof.recovery_remaining;
+          state.hostToken = prof.host_token || '';
+          emit('authenticated', 'full');
+          return;
+        }
+      } catch {
+        setServerToken(srv.id, '');
+      }
+    }
+  } catch (e) {
+    serverOnline.value = false;
+    serverStatusText.value = '连接失败';
+    errorText.value = e instanceof Error ? `无法连接服务器：${e.message}` : '无法连接服务器';
+  } finally {
+    probing.value = false;
+  }
+}
+
+async function handleLogin() {
+  const srv = activeServer.value;
+  if (!srv) return;
+  loading.value = true;
+  errorText.value = '';
+  try {
+    if (srv.allowSelfSigned && srv.url) {
+      await trustCertHost(srv.url, true);
+    }
+    const res = await login(srv.url, {
+      password: password.value,
+      totp: useRecovery.value ? '' : totp.value.trim(),
+      recovery_code: useRecovery.value ? recoveryCode.value.trim() : '',
+    });
+    state.token = res.token;
+    state.tokenScope = res.scope;
+    state.serverName = res.server_name;
+    state.accountName = res.account_name;
+    state.mustChangePassword = res.must_change_password;
+    state.totpEnabled = res.totp_enabled;
+    state.loginPasswordCache = password.value;
+
+    if (res.scope === 'full') {
+      setServerToken(srv.id, res.token);
+      try {
+        const prof = await getProfile(srv.url, res.token);
+        state.hostToken = prof.host_token || '';
+        state.recoveryRemaining = prof.recovery_remaining;
+      } catch {}
+    } else {
+      setServerToken(srv.id, '');
+    }
+    emit('authenticated', res.scope);
+  } catch (e) {
+    const err = e as APIError;
+    if (err.code === 'bad_totp') totpRequired.value = true;
+    errorText.value = err.message || '登录失败';
+  } finally {
+    loading.value = false;
+  }
+}
+
+function selectServer(id: string) {
+  state.activeServerId = id;
+  persistServers();
+}
+
+function addServer() {
+  const url = newSrvUrl.value.trim();
+  if (!url) {
+    toast('请填写服务器地址');
+    return;
+  }
+  const normalized = /^https?:\/\//i.test(url) ? url : `http://${url}`;
+  const id = `srv_${Date.now().toString(36)}`;
+  state.servers.push({
+    id,
+    name: newSrvName.value.trim() || normalized.replace(/^https?:\/\//i, ''),
+    url: normalized.replace(/\/+$/, ''),
+    allowSelfSigned: newSrvSelfSigned.value,
+  });
+  state.activeServerId = id;
+  persistServers();
+  newSrvName.value = '';
+  newSrvUrl.value = '';
+  showAddServer.value = false;
+  void probeCurrent();
+}
+
+function removeServer(id: string) {
+  if (state.servers.length <= 1) {
+    toast('至少保留一个服务器配置');
+    return;
+  }
+  state.servers = state.servers.filter((s) => s.id !== id);
+  if (state.activeServerId === id) {
+    state.activeServerId = state.servers[0].id;
+  }
+  setServerToken(id, '');
+  persistServers();
+}
+
+watch(
+  () => state.activeServerId,
+  () => {
+    void probeCurrent();
+  },
+);
+
+onMounted(() => {
+  void probeCurrent();
+});
+</script>
+
+<template>
+  <div class="login-root cad-bg">
+    <header class="login-topbar">
+      <div class="brand mono">
+        <svg class="logo-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <polygon points="4,4 16,4 12,12 20,12 16,20 4,20 8,12" />
+        </svg>
+        <span>PLUMEDESK</span>
+      </div>
+      <button class="btn ghost sm mono" type="button" @click="toggleTheme">
+        <Sun v-if="state.theme === 'dark'" :size="14" />
+        <Moon v-else :size="14" />
+        <span>{{ state.theme === 'dark' ? 'DARK // VOID' : 'LIGHT // SEALED' }}</span>
+      </button>
+    </header>
+
+    <div class="login-center">
+      <div class="login-card mech-box">
+        <div class="sec-head">
+          <span class="num">01</span>
+          <span>// SERVER &amp; AUTH</span>
+          <span class="rule"></span>
+          <span class="diamond"></span>
+        </div>
+
+        <div class="srv-selector">
+          <div class="srv-list">
+            <div
+              v-for="srv in state.servers"
+              :key="srv.id"
+              class="srv-item"
+              :class="{ active: srv.id === state.activeServerId }"
+              @click="selectServer(srv.id)"
+            >
+              <div class="srv-meta">
+                <div class="srv-name">{{ srv.name }}</div>
+                <div class="srv-url mono">{{ srv.url || '当前同源站点' }}</div>
+              </div>
+              <div class="srv-right">
+                <span v-if="srv.lastRttMs" class="tag outline mono">{{ srv.lastRttMs }}MS</span>
+                <button
+                  v-if="state.servers.length > 1"
+                  class="icon-btn"
+                  type="button"
+                  title="删除服务器"
+                  @click.stop="removeServer(srv.id)"
+                >
+                  <Trash2 :size="13" />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="srv-actions">
+            <button class="btn ghost sm" type="button" @click="showAddServer = !showAddServer">
+              <Plus :size="13" /> 添加服务器
+            </button>
+            <button class="btn ghost sm mono" type="button" :disabled="probing" @click="probeCurrent">
+              <RefreshCw :size="13" :class="{ spin: probing }" />
+              <span>{{ probing ? '探测中...' : serverStatusText }}</span>
+            </button>
+          </div>
+
+          <div v-if="showAddServer" class="add-srv-box">
+            <div class="field">
+              <label>备注名称</label>
+              <input v-model="newSrvName" class="input" placeholder="如：家里主力 / 公网 VPS" />
+            </div>
+            <div class="field">
+              <label>服务器地址</label>
+              <input v-model="newSrvUrl" class="input mono" placeholder="http://192.168.1.10:8443" />
+            </div>
+            <div class="setting-row" style="padding:4px 0 10px;">
+              <div>
+                <div class="label" style="font-size:12px;">允许自签 TLS 证书</div>
+              </div>
+              <label class="switch">
+                <input v-model="newSrvSelfSigned" type="checkbox" />
+                <span class="slider"></span>
+              </label>
+            </div>
+            <button class="btn secondary sm full" type="button" @click="addServer">保存并切换</button>
+          </div>
+        </div>
+
+        <form class="auth-form" @submit.prevent="handleLogin">
+          <div class="field">
+            <label>访问密码</label>
+            <input
+              v-model="password"
+              class="input mono"
+              type="password"
+              autocomplete="current-password"
+              placeholder="首次默认密码：mypassword"
+              required
+            />
+          </div>
+
+          <div v-if="totpRequired" class="field">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <label>{{ useRecovery ? '一次性恢复码' : '动态验证码 (TOTP)' }}</label>
+              <button
+                type="button"
+                class="link-btn mono"
+                @click="useRecovery = !useRecovery"
+              >
+                {{ useRecovery ? '改用 6 位动态码' : '使用恢复码' }}
+              </button>
+            </div>
+            <input
+              v-if="!useRecovery"
+              v-model="totp"
+              class="input mono"
+              inputmode="numeric"
+              maxlength="6"
+              placeholder="输入 6 位动态口令"
+            />
+            <input
+              v-else
+              v-model="recoveryCode"
+              class="input mono"
+              maxlength="9"
+              placeholder="XXXX-XXXX"
+            />
+          </div>
+
+          <p v-if="mustChangeDetected" class="hint-bar mono">
+            INIT // 检测到默认密码状态，登录后将强制引导重设密码与 2FA 配置
+          </p>
+          <p v-if="errorText" class="err-text">{{ errorText }}</p>
+
+          <button class="btn primary full" type="submit" :disabled="loading || !serverOnline && !activeServer?.url">
+            {{ loading ? '验证中...' : '连接并登录控制台' }}
+          </button>
+        </form>
+
+        <div class="login-foot mono">
+          <span class="st-mark">
+            <span class="st-dot" :class="serverOnline ? 'online' : 'offline'"></span>
+            {{ serverOnline ? 'LINK // ONLINE' : 'LINK // STANDBY' }}
+          </span>
+          <span>V{{ state.appVersion }}</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.login-root {
+  height: 100%;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.login-topbar {
+  height: 48px;
+  padding: 0 20px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-1);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 13px; letter-spacing: 0.18em; }
+.logo-svg { width: 20px; height: 20px; }
+.login-center {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  overflow-y: auto;
+}
+.login-card {
+  width: min(440px, 100%);
+  background: var(--bg-1);
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  box-shadow: var(--shadow);
+  padding: 24px;
+}
+.srv-selector {
+  margin-bottom: 16px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line);
+}
+.srv-list { display: flex; flex-direction: column; gap: 6px; max-height: 150px; overflow-y: auto; margin-bottom: 8px; }
+.srv-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--bg-2);
+  cursor: pointer;
+}
+.srv-item.active { border-color: var(--ink-1); background: var(--bg-3); }
+.srv-name { font-size: 12.5px; font-weight: 600; }
+.srv-url { font-size: 11px; color: var(--ink-3); }
+.srv-right { display: flex; align-items: center; gap: 6px; }
+.srv-actions { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.add-srv-box {
+  margin-top: 10px;
+  padding: 12px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-2);
+  border-radius: 2px;
+}
+.hint-bar {
+  font-size: 11px;
+  color: var(--ink-2);
+  border: 1px solid var(--line-strong);
+  background: var(--bg-0);
+  padding: 7px 9px;
+  margin-bottom: 10px;
+  line-height: 1.45;
+}
+.link-btn { font-size: 11px; color: var(--ink-2); text-decoration: underline; }
+.login-foot {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+.spin { animation: spin 0.9s linear infinite; }
+@keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+</style>

@@ -1,6 +1,7 @@
 param(
     [string]$Version = "dev",
     [switch]$SkipNative,
+    [switch]$SkipFrontend,
     [switch]$NoZip
 )
 
@@ -16,18 +17,31 @@ if (-not (Test-Path $BuildDir)) {
     New-Item -ItemType Directory -Path $BuildDir | Out-Null
 }
 
+# 0. Shared Frontend build
+if (-not $SkipFrontend) {
+    Write-Host "[0/4] Building shared frontend (web/dist) ..."
+    Push-Location (Join-Path $Root "frontend")
+    try {
+        node node_modules\vite\bin\vite.js build
+        if ($LASTEXITCODE -ne 0) { throw "frontend build failed" }
+    } finally {
+        Pop-Location
+    }
+    $pcAssets = Join-Path $Root "clients\pc\assets"
+    New-Item -ItemType Directory -Force -Path $pcAssets | Out-Null
+    Copy-Item -Recurse -Force (Join-Path $Root "web\dist\*") $pcAssets
+}
+
 # 1. Native capture DLL
 $DllPath = Join-Path $BuildDir "plume-capture.dll"
 if (-not $SkipNative) {
-    Write-Host "[1/3] Building native plume-capture.dll ..."
+    Write-Host "[1/4] Building native plume-capture.dll ..."
     & powershell -ExecutionPolicy Bypass -File (Join-Path $Root "host\native\build.ps1")
-    if ($LASTEXITCODE -ne 0) {
-        throw "native DLL build failed"
-    }
+    if ($LASTEXITCODE -ne 0) { throw "native DLL build failed" }
 } elseif (-not (Test-Path $DllPath)) {
     throw "plume-capture.dll not found at $DllPath; omit -SkipNative to build it"
 } else {
-    Write-Host "[1/3] Reusing existing $DllPath"
+    Write-Host "[1/4] Reusing existing $DllPath"
 }
 
 # 2. Go binaries (CGO_ENABLED=0)
@@ -39,21 +53,28 @@ try {
     $env:CGO_ENABLED = "0"
     Push-Location $Root
     try {
-        Write-Host "[2/3] Building Go binaries (windows/amd64, linux/amd64, linux/arm64) ..."
-
+        Write-Host "[2/4] Building Go binaries (PC client, host, servers) ..."
         $env:GOOS = "windows"; $env:GOARCH = "amd64"
         go build -trimpath -ldflags="-s -w" -o (Join-Path $BuildDir "plume-host.exe") .\cmd\plume-host
         if ($LASTEXITCODE -ne 0) { throw "build plume-host.exe failed" }
 
-        go build -trimpath -ldflags="-s -w" -o (Join-Path $BuildDir "plume-server.exe") .\cmd\plume-server
+        go build -trimpath -ldflags="-s -w -X main.Version=$Version" -o (Join-Path $BuildDir "plume-server.exe") .\cmd\plume-server
         if ($LASTEXITCODE -ne 0) { throw "build plume-server.exe failed" }
 
+        Push-Location (Join-Path $Root "clients\pc")
+        try {
+            go build -tags desktop,production -trimpath -ldflags="-H windowsgui -s -w -X main.Version=$Version" -o (Join-Path $BuildDir "PlumeDesk.exe") .
+            if ($LASTEXITCODE -ne 0) { throw "build PlumeDesk.exe failed" }
+        } finally {
+            Pop-Location
+        }
+
         $env:GOOS = "linux"; $env:GOARCH = "amd64"
-        go build -trimpath -ldflags="-s -w" -o (Join-Path $BuildDir "plume-server-linux-amd64") .\cmd\plume-server
+        go build -trimpath -ldflags="-s -w -X main.Version=$Version" -o (Join-Path $BuildDir "plume-server-linux-amd64") .\cmd\plume-server
         if ($LASTEXITCODE -ne 0) { throw "build plume-server-linux-amd64 failed" }
 
         $env:GOOS = "linux"; $env:GOARCH = "arm64"
-        go build -trimpath -ldflags="-s -w" -o (Join-Path $BuildDir "plume-server-linux-arm64") .\cmd\plume-server
+        go build -trimpath -ldflags="-s -w -X main.Version=$Version" -o (Join-Path $BuildDir "plume-server-linux-arm64") .\cmd\plume-server
         if ($LASTEXITCODE -ne 0) { throw "build plume-server-linux-arm64 failed" }
     } finally {
         Pop-Location
@@ -66,18 +87,11 @@ try {
 
 # 3. Package release archives
 if (-not $NoZip) {
-    Write-Host "[3/3] Packaging release archives under $ReleaseDir ..."
-    if (-not (Test-Path $ReleaseDir)) {
-        New-Item -ItemType Directory -Path $ReleaseDir | Out-Null
-    }
-
-    $archives = @()
+    Write-Host "[3/4] Packaging release archives under $ReleaseDir ..."
+    New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
 
     function New-StageZip {
-        param(
-            [string]$Name,
-            [hashtable]$Files
-        )
+        param([string]$Name, [hashtable]$Files)
         $stage = Join-Path $ReleaseDir ("_stage_" + $Name)
         if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
         New-Item -ItemType Directory -Path $stage | Out-Null
@@ -94,23 +108,28 @@ if (-not $NoZip) {
         }
     }
 
-    $archives += New-StageZip -Name "plumedesk-windows-amd64-$Version" -Files @{
-        "plume-host.exe"      = Join-Path $BuildDir "plume-host.exe"
-        "plume-capture.dll"   = $DllPath
+    $archives = @()
+    $archives += New-StageZip -Name "plumedesk-pc-windows-amd64-$Version" -Files @{
+        "PlumeDesk.exe"     = Join-Path $BuildDir "PlumeDesk.exe"
+        "plume-host.exe"    = Join-Path $BuildDir "plume-host.exe"
+        "plume-capture.dll" = $DllPath
+    }
+    $archives += New-StageZip -Name "plumedesk-server-windows-amd64-$Version" -Files @{
         "plume-server.exe"    = Join-Path $BuildDir "plume-server.exe"
         "config.example.json" = Join-Path $DeployDir "config.example.json"
+        "docker-compose.yml"  = Join-Path $Root "docker-compose.yml"
     }
-
     $archives += New-StageZip -Name "plumedesk-server-linux-amd64-$Version" -Files @{
         "plume-server"         = Join-Path $BuildDir "plume-server-linux-amd64"
         "plume-server.service" = Join-Path $DeployDir "plume-server.service"
         "config.example.json"  = Join-Path $DeployDir "config.example.json"
+        "docker-compose.yml"   = Join-Path $Root "docker-compose.yml"
     }
-
     $archives += New-StageZip -Name "plumedesk-server-linux-arm64-$Version" -Files @{
         "plume-server"         = Join-Path $BuildDir "plume-server-linux-arm64"
         "plume-server.service" = Join-Path $DeployDir "plume-server.service"
         "config.example.json"  = Join-Path $DeployDir "config.example.json"
+        "docker-compose.yml"   = Join-Path $Root "docker-compose.yml"
     }
 
     $sumLines = @()
@@ -123,7 +142,5 @@ if (-not $NoZip) {
     }
     $sumFile = Join-Path $ReleaseDir "SHA256SUMS.txt"
     Set-Content -Path $sumFile -Value ($sumLines -join "`n") -Encoding ascii
-    Write-Host "Wrote $sumFile"
-} else {
-    Write-Host "[3/3] Skipped zip packaging (-NoZip)"
+    Write-Host "[4/4] Done. Wrote $sumFile"
 }

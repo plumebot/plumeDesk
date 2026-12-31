@@ -1,0 +1,214 @@
+<script setup lang="ts">
+import { ref, onMounted } from 'vue';
+import { Download, RefreshCw } from 'lucide-vue-next';
+import {
+  state,
+  toggleTheme,
+  persistPrefs,
+  persistUpdateSettings,
+  toast,
+} from '@/stores/app';
+import { checkForUpdates } from '@/core/updater';
+import {
+  applyUpdate,
+  getAutoStart,
+  setAutoStart,
+  type UpdateProgressEvent,
+} from '@/bridge/native';
+
+const emit = defineEmits<{
+  (e: 'switch-server'): void;
+}>();
+
+const autoStartEnabled = ref(false);
+const updProgress = ref<UpdateProgressEvent | null>(null);
+
+async function doCheckUpdate() {
+  state.updateChecking = true;
+  state.updateError = '';
+  try {
+    const res = await checkForUpdates({
+      repo: state.updateSettings.repo,
+      channel: state.updateSettings.channel,
+      cnAccel: state.updateSettings.cnAccel,
+      customMirror: state.updateSettings.customMirror,
+      currentVersion: state.appVersion,
+      platform: state.platform,
+    });
+    state.updateResult = res;
+    toast(res.hasUpdate ? `发现新版本 ${res.latestVersion}` : `当前已是最新版本 (${res.currentVersion})`);
+  } catch (e) {
+    state.updateError = e instanceof Error ? e.message : '检查更新失败';
+    toast(state.updateError);
+  } finally {
+    state.updateChecking = false;
+  }
+}
+
+async function doApplyUpdate() {
+  const res = state.updateResult;
+  if (!res?.resolvedUrl) {
+    toast('未找到当前平台的更新包地址');
+    return;
+  }
+  updProgress.value = { stage: 'downloading', percent: 0, message: '准备下载...' };
+  try {
+    await applyUpdate(res.resolvedUrl, res.asset?.sha256 || '', (evt) => {
+      updProgress.value = evt;
+      if (evt.stage === 'error') toast(evt.message);
+    });
+  } catch (e) {
+    updProgress.value = { stage: 'error', percent: 0, message: e instanceof Error ? e.message : '更新失败' };
+  }
+}
+
+async function togglePCAutoStart(ev: Event) {
+  const checked = (ev.target as HTMLInputElement).checked;
+  const ok = await setAutoStart(checked);
+  autoStartEnabled.value = ok;
+  toast(ok ? '已开启开机自启' : '已关闭开机自启');
+}
+
+onMounted(async () => {
+  if (state.platform === 'pc') {
+    autoStartEnabled.value = await getAutoStart();
+  }
+});
+</script>
+
+<template>
+  <div>
+    <div class="sec-head"><span class="num">05</span><span>// SYSTEM &amp; UPDATE</span><span class="rule"></span><span class="diamond"></span></div>
+
+    <div class="panel-grid">
+      <div class="card mech-box">
+        <h3>外观与默认偏好</h3>
+        <div class="setting-row">
+          <div>
+            <div class="label">界面主题</div>
+            <div class="sub">纯净单色明暗双模式</div>
+          </div>
+          <button class="btn secondary sm mono" type="button" @click="toggleTheme">
+            {{ state.theme === 'dark' ? 'DARK // VOID' : 'LIGHT // SEALED' }}
+          </button>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="label">默认场景模式</div>
+            <div class="sub">办公省流 / 游戏低延迟</div>
+          </div>
+          <select v-model="state.prefs.mode" class="select" style="width:130px;" @change="persistPrefs">
+            <option value="office">办公省流</option>
+            <option value="game">游戏低延迟</option>
+          </select>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="label">默认视频编码</div>
+            <div class="sub">H.265 更省带宽</div>
+          </div>
+          <select v-model="state.prefs.codec" class="select" style="width:130px;" @change="persistPrefs">
+            <option value="h264">H.264</option>
+            <option value="h265">H.265 / HEVC</option>
+          </select>
+        </div>
+
+        <div v-if="state.platform === 'pc'" class="setting-row">
+          <div>
+            <div class="label">开机自动启动客户端</div>
+            <div class="sub">Windows 当前用户自启项</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" :checked="autoStartEnabled" @change="togglePCAutoStart" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="label">切换 / 管理服务器</div>
+            <div class="sub">返回服务器连接列表</div>
+          </div>
+          <button class="btn ghost sm" type="button" @click="emit('switch-server')">切换服务器</button>
+        </div>
+      </div>
+
+      <div class="card mech-box">
+        <h3>自动软件更新 <span class="tag outline mono">V{{ state.appVersion }}</span></h3>
+        <p class="desc">从 GitHub Releases 拉取更新清单与压缩包，校验 SHA-256 后自动升级。</p>
+
+        <div class="setting-row">
+          <div>
+            <div class="label">国内下载加速（默认开启）</div>
+            <div class="sub">自动尝试多个镜像代理，失败兜底直连 GitHub</div>
+          </div>
+          <label class="switch">
+            <input v-model="state.updateSettings.cnAccel" type="checkbox" @change="persistUpdateSettings" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="label">更新通道</div>
+            <div class="sub">正式发布 (Tag) 或滚动构建 (main)</div>
+          </div>
+          <select v-model="state.updateSettings.channel" class="select" style="width:140px;" @change="persistUpdateSettings">
+            <option value="stable">正式版 (Tag)</option>
+            <option value="main">开发版 (main)</option>
+          </select>
+        </div>
+
+        <div class="field" style="margin-top:10px;">
+          <label>GitHub 仓库（owner/repo）</label>
+          <input v-model="state.updateSettings.repo" class="input mono" @change="persistUpdateSettings" />
+        </div>
+
+        <div v-if="state.updateSettings.cnAccel" class="field">
+          <label>自定义镜像前缀（可选）</label>
+          <input v-model="state.updateSettings.customMirror" class="input mono" placeholder="如 https://gh-proxy.com/" @change="persistUpdateSettings" />
+        </div>
+
+        <div style="display:flex;gap:8px;margin-top:6px;">
+          <button class="btn secondary" type="button" :disabled="state.updateChecking" @click="doCheckUpdate">
+            <RefreshCw :size="13" /> {{ state.updateChecking ? '检查中...' : '检查更新' }}
+          </button>
+          <button
+            v-if="state.updateResult?.hasUpdate"
+            class="btn primary"
+            type="button"
+            @click="doApplyUpdate"
+          >
+            <Download :size="13" /> 升级至 {{ state.updateResult.latestVersion }}
+          </button>
+        </div>
+
+        <div v-if="state.updateResult" class="upd-info">
+          <div class="mono" style="font-size:11px;color:var(--ink-2);">
+            LATEST: <b>{{ state.updateResult.latestVersion }}</b> · SOURCE: {{ state.updateResult.usedMirror }}
+          </div>
+          <pre v-if="state.updateResult.manifest.notes" class="upd-notes">{{ state.updateResult.manifest.notes }}</pre>
+        </div>
+
+        <div v-if="updProgress" style="margin-top:10px;">
+          <div class="progress-track"><div class="progress-fill" :style="{ width: `${updProgress.percent}%` }"></div></div>
+          <div class="mono" style="font-size:11px;color:var(--ink-2);display:flex;justify-content:space-between;">
+            <span>{{ updProgress.message }}</span>
+            <span>{{ updProgress.percent }}%</span>
+          </div>
+        </div>
+        <p v-if="state.updateError" class="err-text" style="margin-top:10px;">{{ state.updateError }}</p>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.panel-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 16px; }
+.upd-info { margin-top: 12px; padding: 10px; border: 1px solid var(--line); background: var(--bg-0); }
+.upd-notes { margin-top: 6px; font-size: 11.5px; white-space: pre-wrap; color: var(--ink-2); font-family: inherit; max-height: 120px; overflow-y: auto; }
+.progress-track { height: 6px; background: var(--bg-3); border: 1px solid var(--line); margin-bottom: 4px; }
+.progress-fill { height: 100%; background: var(--ink-1); transition: width 0.2s; }
+</style>

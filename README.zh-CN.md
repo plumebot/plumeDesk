@@ -2,13 +2,17 @@
 
 # PlumeDesk
 
-轻量、低延迟、可自建的远程桌面工具，专注于 **「PC / 手机浏览器（Web / PWA） → Windows 电脑」** 的流畅远控体验，同时兼顾 **高帧率游戏串流** 与 **省流量日常办公**。
+轻量、低延迟、可自建的远程桌面工具，提供 **Windows PC 客户端 + Android 客户端 + 浏览器 Web/PWA** 三端统一体验，专注于 **「PC / 安卓 / 浏览器 → Windows 电脑」** 的流畅远控，兼顾 **高帧率游戏串流** 与 **省流量日常办公**。
 
-![Go 1.26+](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)
-![Windows Host](https://img.shields.io/badge/Host-Windows%2010%2F11-0078D6?logo=windows&logoColor=white)
-![Web / PWA](https://img.shields.io/badge/Client-Web%20%2F%20PWA-4CAF50)
-![Zero CGO](https://img.shields.io/badge/CGO-Disabled-orange)
-![WebRTC](https://img.shields.io/badge/Transport-WebRTC%20%2B%20TURN-333333)
+> **新版特性**：
+> - **零配置一键部署**：根目录 `docker compose up -d` 直接启动，首次自动生成 `config.json` 与随机密钥；默认初始密码为 `mypassword`（仅存 bcrypt 哈希），客户端登录后强制重设密码并可扫码开启 **2FA（TOTP + 8 组恢复码）**。
+> - **单色线条机械风共享前端（明暗双模）**：Vue 3 + Vite + TypeScript 一套代码同时嵌入 PC 客户端（Wails v2 主控+被控一体）、Android 客户端（Kotlin 原生壳）与服务端内嵌 Web/PWA。
+> - **自动更新与 GitHub CI/CD**：推送 `main` 分支与 `v*` Tag 自动触发 [release.yml](.github/workflows/release.yml) 构建全端压缩包、APK、`SHA256SUMS.txt` 与 `update-manifest.json`，客户端默认开启**国内下载加速**并自动校验更新。
+
+![Go 1.26+](https://img.shields.io/badge/Go-1.26%2B-111113?logo=go&logoColor=white)
+![Windows PC](https://img.shields.io/badge/PC%20Client-Wails%20v2-111113)
+![Android](https://img.shields.io/badge/Android-Kotlin%20WebView-111113)
+![Docker](https://img.shields.io/badge/Deploy-docker%20compose%20up-111113)
 
 ---
 

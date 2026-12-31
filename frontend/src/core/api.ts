@@ -1,0 +1,185 @@
+export interface ServerInfo {
+  version: string;
+  server_name: string;
+  account_name: string;
+  totp_required: boolean;
+  must_change_password: boolean;
+  turn_enabled: boolean;
+  turn_public_ip: string;
+  turn_port: number;
+  tls_mode: string;
+}
+
+export interface LoginResp {
+  ok: boolean;
+  token: string;
+  scope: 'onboarding' | 'full';
+  expires_at: number;
+  must_change_password: boolean;
+  totp_enabled: boolean;
+  account_name: string;
+  server_name: string;
+}
+
+export interface ProfileResp {
+  ok: boolean;
+  scope: 'onboarding' | 'full';
+  version: string;
+  server_name: string;
+  account_name: string;
+  must_change_password: boolean;
+  totp_enabled: boolean;
+  turn_public_ip: string;
+  turn_port: number;
+  tls_mode: string;
+  recovery_remaining: number;
+  host_token?: string;
+  host_token_hashed?: boolean;
+}
+
+export interface TOTPPrepareResp {
+  ok: boolean;
+  secret: string;
+  otpauth_uri: string;
+  issuer: string;
+  account: string;
+}
+
+export interface TOTPConfirmResp {
+  ok: boolean;
+  totp_enabled: boolean;
+  recovery_codes: string[];
+}
+
+export interface APIError extends Error {
+  status?: number;
+  code?: string;
+}
+
+export function normalizeBaseUrl(raw?: string): string {
+  const s = (raw || '').trim();
+  if (!s) {
+    if (typeof window !== 'undefined' && window.location?.origin?.startsWith('http')) {
+      return window.location.origin.replace(/\/+$/, '');
+    }
+    return '';
+  }
+  const withScheme = /^https?:\/\//i.test(s) ? s : `http://${s}`;
+  return withScheme.replace(/\/+$/, '');
+}
+
+async function reqJSON<T>(
+  baseUrl: string,
+  method: string,
+  path: string,
+  token?: string,
+  body?: unknown,
+): Promise<T> {
+  const url = `${normalizeBaseUrl(baseUrl)}${path}`;
+  const headers: Record<string, string> = {};
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+  const resp = await fetch(url, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  let data: Record<string, unknown> = {};
+  try {
+    data = (await resp.json()) as Record<string, unknown>;
+  } catch {
+    data = {};
+  }
+  if (!resp.ok) {
+    const err = new Error(String(data.message || `请求失败 (${resp.status})`)) as APIError;
+    err.status = resp.status;
+    err.code = typeof data.code === 'string' ? data.code : undefined;
+    throw err;
+  }
+  return data as T;
+}
+
+export function fetchServerInfo(baseUrl: string): Promise<ServerInfo> {
+  return reqJSON<ServerInfo>(baseUrl, 'GET', '/api/server-info');
+}
+
+export async function pingServer(baseUrl: string): Promise<{ info: ServerInfo; rttMs: number }> {
+  const t0 = performance.now();
+  const info = await fetchServerInfo(baseUrl);
+  return { info, rttMs: Math.max(1, Math.round(performance.now() - t0)) };
+}
+
+export function login(
+  baseUrl: string,
+  payload: { password: string; totp?: string; recovery_code?: string },
+): Promise<LoginResp> {
+  return reqJSON<LoginResp>(baseUrl, 'POST', '/api/auth/login', undefined, payload);
+}
+
+export function logout(baseUrl: string, token: string, all = false): Promise<{ ok: boolean }> {
+  return reqJSON<{ ok: boolean }>(baseUrl, 'POST', '/api/auth/logout', token, { all });
+}
+
+export function getProfile(baseUrl: string, token: string): Promise<ProfileResp> {
+  return reqJSON<ProfileResp>(baseUrl, 'GET', '/api/account/profile', token);
+}
+
+export function changePassword(
+  baseUrl: string,
+  token: string,
+  currentPassword: string,
+  newPassword: string,
+): Promise<LoginResp & { host_token?: string }> {
+  return reqJSON(baseUrl, 'POST', '/api/account/change-password', token, {
+    current_password: currentPassword,
+    new_password: newPassword,
+  });
+}
+
+export function prepareTOTP(baseUrl: string, token: string): Promise<TOTPPrepareResp> {
+  return reqJSON<TOTPPrepareResp>(baseUrl, 'POST', '/api/account/totp/prepare', token);
+}
+
+export function confirmTOTP(baseUrl: string, token: string, code: string): Promise<TOTPConfirmResp> {
+  return reqJSON<TOTPConfirmResp>(baseUrl, 'POST', '/api/account/totp/confirm', token, { code });
+}
+
+export function disableTOTP(
+  baseUrl: string,
+  token: string,
+  payload: { password: string; code?: string; recovery_code?: string },
+): Promise<{ ok: boolean; totp_enabled: boolean }> {
+  return reqJSON(baseUrl, 'POST', '/api/account/totp/disable', token, payload);
+}
+
+export function rotateHostToken(baseUrl: string, token: string): Promise<{ ok: boolean; host_token: string }> {
+  return reqJSON(baseUrl, 'POST', '/api/account/host-token/rotate', token);
+}
+
+export function updateServerSettings(
+  baseUrl: string,
+  token: string,
+  payload: { server_name?: string; account_name?: string; turn_public_ip?: string },
+): Promise<{ ok: boolean; server_name: string; account_name: string; turn_public_ip: string; turn_enabled: boolean }> {
+  return reqJSON(baseUrl, 'PUT', '/api/server/settings', token, payload);
+}
+
+export function updateDeviceMeta(
+  baseUrl: string,
+  token: string,
+  payload: { device_id?: string; mac_address?: string; device_name?: string; note: string; group: string },
+): Promise<{ ok: boolean }> {
+  return reqJSON(baseUrl, 'PUT', '/api/devices/meta', token, payload);
+}
+
+export function deleteOfflineDevice(
+  baseUrl: string,
+  token: string,
+  payload: { device_id?: string; mac_address?: string; device_name?: string },
+): Promise<{ ok: boolean }> {
+  return reqJSON(baseUrl, 'DELETE', '/api/devices', token, payload);
+}

@@ -15,6 +15,25 @@ export function supportsWebRTCH265() {
   }
 }
 
+export function buildWSUrl(serverUrl) {
+  const raw = String(serverUrl || '').trim();
+  if (!raw) {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${proto}//${location.host}/ws`;
+  }
+  const normalized = raw.replace(/\/+$/, '');
+  if (/^wss?:\/\//i.test(normalized)) {
+    return normalized.endsWith('/ws') ? normalized : `${normalized}/ws`;
+  }
+  if (/^https:\/\//i.test(normalized)) {
+    return `${normalized.replace(/^https:/i, 'wss:')}/ws`;
+  }
+  if (/^http:\/\//i.test(normalized)) {
+    return `${normalized.replace(/^http:/i, 'ws:')}/ws`;
+  }
+  return `ws://${normalized}/ws`;
+}
+
 export class PlumeClient {
   constructor(handlers) {
     this.h = handlers;
@@ -39,12 +58,13 @@ export class PlumeClient {
     this._manualClose = false;
     this._authenticated = false;
     this._lastPassword = '';
+    this._serverUrl = '';
     this._allowAutoReconnect = true;
     this._reconnectTimer = null;
     this._reconnectDelayMs = 1500;
   }
 
-  connectWS(password, totp = '', opts = {}) {
+  connectWS(token, totp = '', opts = {}) {
     if (this._reconnectTimer) {
       clearTimeout(this._reconnectTimer);
       this._reconnectTimer = null;
@@ -57,17 +77,19 @@ export class PlumeClient {
       try { old.close(); } catch {}
     }
     this._manualClose = false;
-    this._lastPassword = password;
+    this._lastPassword = token;
+    if (opts.serverUrl !== undefined) {
+      this._serverUrl = opts.serverUrl;
+    }
     this._allowAutoReconnect = opts.allowReconnect !== false && !totp;
 
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${proto}//${location.host}/ws`;
+    const url = buildWSUrl(this._serverUrl);
     const ws = new WebSocket(url);
     this.ws = ws;
 
     ws.onopen = () => {
       this.h.onWSState?.('open');
-      const auth = { type: 'auth', token: password, role: 'client' };
+      const auth = { type: 'auth', token, role: 'client' };
       if (totp) auth.totp = totp;
       this.sendSignal(auth);
     };
@@ -93,7 +115,7 @@ export class PlumeClient {
         this._reconnectTimer = setTimeout(() => {
           this._reconnectTimer = null;
           if (!this._manualClose) {
-            this.connectWS(this._lastPassword, '', { allowReconnect: true });
+            this.connectWS(this._lastPassword, '', { allowReconnect: true, serverUrl: this._serverUrl });
           }
         }, delay);
       } else {
@@ -143,7 +165,7 @@ export class PlumeClient {
           clearTimeout(this._reconnectTimer);
           this._reconnectTimer = null;
         }
-        this.h.onAuthErr?.(msg.message || '密码错误');
+        this.h.onAuthErr?.(msg.message || '认证失败', msg);
         break;
       case 'device_list':
         this.h.onDevices?.(msg.devices || []);
@@ -304,7 +326,6 @@ export class PlumeClient {
     await pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
     const answer = await pc.createAnswer();
 
-    // Safety net: if H.265 was requested but the browser rejected it, fall back to H.264 automatically.
     if (this.requestedCodec === 'h265' && !/a=rtpmap:\d+\s+H265\/90000/i.test(answer.sdp)) {
       const devID = this.currentDeviceID;
       this.stopSession(true);
