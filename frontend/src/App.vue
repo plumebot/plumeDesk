@@ -10,7 +10,7 @@ import {
 } from '@/stores/app';
 import { PlumeClient, supportsWebRTCH265 } from '@/core/rtc.js';
 import { checkForUpdates } from '@/core/updater';
-import { getLocalHostStatus, onHostStatusEvent } from '@/bridge/native';
+import { getLocalHostStatus, onHostStatusEvent, resolveEffectiveServerUrl } from '@/bridge/native';
 import ServerConnectView from './components/ServerConnectView.vue';
 import OnboardingWizard from './components/OnboardingWizard.vue';
 import MainShell from './components/MainShell.vue';
@@ -74,10 +74,12 @@ const client = new PlumeClient({
   },
 });
 
-function connectSignaling() {
+async function connectSignaling() {
+  if (!state.token) return;
+  const effectiveUrl = await resolveEffectiveServerUrl(activeServer.value.url);
   if (!state.token) return;
   client.connectWS(state.token, '', {
-    serverUrl: activeServer.value.url,
+    serverUrl: effectiveUrl,
     allowReconnect: true,
   });
 }

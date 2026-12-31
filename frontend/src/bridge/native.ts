@@ -32,6 +32,7 @@ interface WailsAppBinding {
   GetAutoStart?: () => Promise<boolean>;
   DownloadAndApplyUpdate?: (url: string, sha256: string) => Promise<void>;
   TrustCertHost?: (host: string, allow: boolean) => Promise<void>;
+  ResolveServerURL?: (rawUrl: string) => Promise<string>;
   OpenExternal?: (url: string) => Promise<void>;
 }
 
@@ -44,6 +45,10 @@ interface AndroidBridge {
   downloadAndInstallAPK?: (url: string, sha256: string) => void;
   openExternal?: (url: string) => void;
   copyText?: (text: string) => void;
+  startFileSave?: (id: string, filename: string) => boolean;
+  writeFileChunk?: (id: string, base64Chunk: string) => boolean;
+  finishFileSave?: (id: string, expectedSize: number, expectedSha256: string) => string;
+  cancelFileSave?: (id: string) => void;
 }
 
 declare global {
@@ -201,6 +206,15 @@ export async function trustCertHost(serverUrl: string, allow: boolean): Promise<
   if (window.PlumeAndroid?.trustCertHost) {
     window.PlumeAndroid.trustCertHost(host, allow);
   }
+}
+
+export async function resolveEffectiveServerUrl(rawUrl: string): Promise<string> {
+  if (window.go?.main?.App?.ResolveServerURL && rawUrl) {
+    try {
+      return await window.go.main.App.ResolveServerURL(rawUrl);
+    } catch {}
+  }
+  return rawUrl;
 }
 
 export async function applyUpdate(

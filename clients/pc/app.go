@@ -28,17 +28,33 @@ type App struct {
 	host       *hostManager
 	tray       *trayController
 	hotkeys    *hotkeyController
+	proxy      *tlsProxy
 	quitting   bool
 	mu         sync.RWMutex
 	trustedTLS map[string]bool
 }
 
 func NewApp() *App {
-	return &App{
+	a := &App{
 		host:       newHostManager(),
 		hotkeys:    newHotkeyController(),
 		trustedTLS: make(map[string]bool),
 	}
+	if p, err := newTLSProxy(a.isHostTrusted); err == nil {
+		a.proxy = p
+	}
+	return a
+}
+
+func (a *App) isHostTrusted(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		return false
+	}
+	a.mu.RLock()
+	ok := a.trustedTLS[h]
+	a.mu.RUnlock()
+	return ok
 }
 
 func (a *App) startup(ctx context.Context) {
@@ -87,6 +103,9 @@ func (a *App) shutdown(ctx context.Context) {
 	}
 	if a.tray != nil {
 		a.tray.Stop()
+	}
+	if a.proxy != nil {
+		a.proxy.Close()
 	}
 }
 
@@ -164,13 +183,24 @@ func (a *App) DownloadAndApplyUpdate(url, sha256Hex string) error {
 }
 
 func (a *App) TrustCertHost(host string, allow bool) {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		return
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if allow {
-		a.trustedTLS[host] = true
+		a.trustedTLS[h] = true
 	} else {
-		delete(a.trustedTLS, host)
+		delete(a.trustedTLS, h)
 	}
+}
+
+func (a *App) ResolveServerURL(rawURL string) string {
+	if a.proxy == nil {
+		return rawURL
+	}
+	return a.proxy.ResolveURL(rawURL)
 }
 
 func (a *App) OpenExternal(rawURL string) {

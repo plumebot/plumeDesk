@@ -1,3 +1,5 @@
+import { resolveEffectiveServerUrl } from '@/bridge/native';
+
 export interface ServerInfo {
   version: string;
   server_name: string;
@@ -79,7 +81,8 @@ async function reqJSON<T>(
   token?: string,
   body?: unknown,
 ): Promise<T> {
-  const url = `${normalizeBaseUrl(baseUrl)}${path}`;
+  const effectiveBase = await resolveEffectiveServerUrl(normalizeBaseUrl(baseUrl));
+  const url = `${effectiveBase}${path}`;
   const headers: Record<string, string> = {};
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';

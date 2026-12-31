@@ -374,6 +374,37 @@ func NewDisplayController() *DisplayController {
 	return &DisplayController{}
 }
 
+// FindDisplayDeviceByRect returns the active Windows display device name (e.g. \\.\DISPLAY2)
+// whose current desktop origin matches (left, top), or "" if unmatched.
+func FindDisplayDeviceByRect(left, top int) string {
+	var dd displayDeviceW
+	dd.CB = uint32(unsafe.Sizeof(dd))
+	for i := uint32(0); i < 32; i++ {
+		ok, _, _ := procEnumDisplayDevicesW.Call(0, uintptr(i), uintptr(unsafe.Pointer(&dd)), 0)
+		if ok == 0 {
+			break
+		}
+		if dd.StateFlags&displayDevActive == 0 {
+			continue
+		}
+		name := syscall.UTF16ToString(dd.DeviceName[:])
+		if name == "" {
+			continue
+		}
+		devPtr, err := syscall.UTF16PtrFromString(name)
+		if err != nil {
+			continue
+		}
+		var dm devModeW
+		dm.Size = uint16(unsafe.Sizeof(dm))
+		sok, _, _ := procEnumDisplaySettingsW.Call(uintptr(unsafe.Pointer(devPtr)), enumCurrentSettings, uintptr(unsafe.Pointer(&dm)))
+		if sok != 0 && int(dm.PositionX) == left && int(dm.PositionY) == top {
+			return name
+		}
+	}
+	return ""
+}
+
 // MatchResolution switches the target monitor (empty = primary) to the best supported mode matching reqW×reqH.
 func (d *DisplayController) MatchResolution(monitorName string, reqW, reqH int) (DisplayMode, error) {
 	if reqW <= 0 || reqH <= 0 {

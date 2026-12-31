@@ -857,10 +857,12 @@ func (ps *PeerSession) handleCtrlJSON(data []byte) {
 				} else if h > 16384 {
 					h = 16384
 				}
-				if mode, err := ps.displayCtrl.MatchResolution("", w, h); err != nil {
+				info := ps.capturer.Info()
+				devName := FindDisplayDeviceByRect(info.MonitorLeft, info.MonitorTop)
+				if mode, err := ps.displayCtrl.MatchResolution(devName, w, h); err != nil {
 					log.Printf("[display:%s] match resolution failed: %v", ps.sessionID, err)
 				} else {
-					log.Printf("[display:%s] matched resolution %dx%d@%dHz", ps.sessionID, mode.Width, mode.Height, mode.Refresh)
+					log.Printf("[display:%s] matched resolution %dx%d@%dHz on %q", ps.sessionID, mode.Width, mode.Height, mode.Refresh, devName)
 				}
 			}
 			_ = ps.capturer.UpdateConfig(ps.currentConfig())

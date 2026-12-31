@@ -50,6 +50,15 @@ function genID(prefix) {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
+function uint8ToBase64(u8) {
+  let binary = '';
+  const step = 0x8000;
+  for (let i = 0; i < u8.length; i += step) {
+    binary += String.fromCharCode.apply(null, u8.subarray(i, i + step));
+  }
+  return btoa(binary);
+}
+
 export class FileTransferClient {
   constructor(handlers = {}) {
     this.h = handlers;
@@ -101,6 +110,11 @@ export class FileTransferClient {
     for (const up of this.uploads.values()) {
       up.cancelled = true;
       up.ackResolve?.(false);
+    }
+    for (const dl of this.downloads.values()) {
+      if (dl.nativeSave) {
+        try { globalThis.window?.PlumeAndroid?.cancelFileSave?.(dl.id); } catch {}
+      }
     }
     this.uploads.clear();
     this.downloads.clear();
@@ -172,11 +186,23 @@ export class FileTransferClient {
       }
 
       case 'download_meta': {
+        const name = msg.name || 'download.bin';
+        const size = msg.size || 0;
+        let nativeSave = false;
+        const android = globalThis.window?.PlumeAndroid;
+        if (android?.startFileSave && android?.writeFileChunk && android?.finishFileSave) {
+          try {
+            nativeSave = Boolean(android.startFileSave(msg.id, name));
+          } catch {
+            nativeSave = false;
+          }
+        }
         const dl = {
           id: msg.id,
-          name: msg.name || 'download.bin',
-          size: msg.size || 0,
+          name,
+          size,
           received: 0,
+          nativeSave,
           chunks: [],
           startTs: performance.now(),
         };
@@ -219,6 +245,9 @@ export class FileTransferClient {
         }
         const dl = this.downloads.get(msg.id);
         if (dl) {
+          if (dl.nativeSave) {
+            try { globalThis.window?.PlumeAndroid?.cancelFileSave?.(dl.id); } catch {}
+          }
           this.downloads.delete(msg.id);
         }
         if (msg.ok && msg.saved_path) {
@@ -234,6 +263,45 @@ export class FileTransferClient {
 
   async _finalizeDownload(dl, msg) {
     const expectedSize = typeof msg.size === 'number' ? msg.size : dl.size;
+    if (dl.nativeSave) {
+      let res = { ok: false, error: '原生保存失败', path: '' };
+      try {
+        const raw = globalThis.window?.PlumeAndroid?.finishFileSave?.(
+          dl.id,
+          expectedSize > 0 ? expectedSize : -1,
+          msg.sha256 || '',
+        );
+        if (raw) res = JSON.parse(raw);
+      } catch (e) {
+        res = { ok: false, error: e instanceof Error ? e.message : '原生保存异常', path: '' };
+      }
+      if (!res.ok) {
+        this._upsertTask({
+          id: dl.id,
+          dir: 'down',
+          name: dl.name,
+          done: dl.received,
+          total: expectedSize || dl.received,
+          speedMBs: 0,
+          status: 'error',
+          error: res.error || '保存失败',
+        });
+        this.h.onToast?.(`下载失败：${res.error || dl.name}`);
+        return;
+      }
+      this._upsertTask({
+        id: dl.id,
+        dir: 'down',
+        name: dl.name,
+        done: dl.received,
+        total: expectedSize || dl.received,
+        speedMBs: 0,
+        status: 'done',
+      });
+      this.h.onToast?.(`已保存至 ${res.path || dl.name}`);
+      return;
+    }
+
     if (expectedSize > 0 && dl.received !== expectedSize) {
       this._upsertTask({
         id: dl.id,
@@ -311,12 +379,28 @@ export class FileTransferClient {
     const dl = this.downloads.get(decoded.id);
     if (!dl) return;
     const nextBytes = dl.received + decoded.payload.byteLength;
-    if (nextBytes > MAX_BROWSER_DOWNLOAD_BYTES || (dl.size > 0 && nextBytes > dl.size)) {
-      this.cancel(decoded.id);
-      this.h.onToast?.(`下载已中止：文件超出安全大小限制 (${dl.name})`);
-      return;
+    if (dl.nativeSave) {
+      if (dl.size > 0 && nextBytes > dl.size) {
+        this.cancel(decoded.id);
+        this.h.onToast?.(`下载已中止：文件超出声明大小 (${dl.name})`);
+        return;
+      }
+      const ok = Boolean(
+        globalThis.window?.PlumeAndroid?.writeFileChunk?.(decoded.id, uint8ToBase64(decoded.payload)),
+      );
+      if (!ok) {
+        this.cancel(decoded.id);
+        this.h.onToast?.(`写入手机存储失败：${dl.name}`);
+        return;
+      }
+    } else {
+      if (nextBytes > MAX_BROWSER_DOWNLOAD_BYTES || (dl.size > 0 && nextBytes > dl.size)) {
+        this.cancel(decoded.id);
+        this.h.onToast?.(`下载已中止：文件超出安全大小限制 (${dl.name})`);
+        return;
+      }
+      dl.chunks.push(decoded.payload.slice());
     }
-    dl.chunks.push(decoded.payload.slice());
     dl.received = nextBytes;
     const dt = Math.max(0.05, (performance.now() - dl.startTs) / 1000);
     this._upsertTask({
@@ -465,6 +549,10 @@ export class FileTransferClient {
     if (up) {
       up.cancelled = true;
       up.ackResolve?.(false);
+    }
+    const dl = this.downloads.get(id);
+    if (dl?.nativeSave) {
+      try { globalThis.window?.PlumeAndroid?.cancelFileSave?.(id); } catch {}
     }
     this.downloads.delete(id);
     this._sendJSON({ type: 'cancel', id });

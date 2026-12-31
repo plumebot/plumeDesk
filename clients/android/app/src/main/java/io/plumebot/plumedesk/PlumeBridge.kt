@@ -2,12 +2,16 @@ package io.plumebot.plumedesk
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.Settings
+import android.util.Base64
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
@@ -16,13 +20,24 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONObject
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+
+private data class NativeDownloadSession(
+    val id: String,
+    val filename: String,
+    val tempFile: File,
+    val out: BufferedOutputStream,
+    val digest: MessageDigest,
+    var written: Long = 0L,
+)
 
 class PlumeBridge(
     private val activity: MainActivity,
@@ -31,6 +46,8 @@ class PlumeBridge(
 ) {
     private val updating = AtomicBoolean(false)
     private val sha256Regex = Regex("^[a-fA-F0-9]{64}$")
+    private val safeIdRegex = Regex("^[A-Za-z0-9_-]{1,64}$")
+    private val downloads = ConcurrentHashMap<String, NativeDownloadSession>()
 
     @JavascriptInterface
     fun getVersion(): String = BuildConfig.VERSION_NAME
@@ -246,6 +263,133 @@ class PlumeBridge(
                 updating.set(false)
             }
         }, "plume-apk-updater").start()
+    }
+
+    private fun sanitizeFilename(raw: String): String {
+        val base = raw.replace('\\', '/').substringAfterLast('/').trim()
+        val cleaned = base.replace(Regex("[\\u0000-\\u001f\\u007f<>:\"/|?*]"), "_").trim('.', ' ')
+        return if (cleaned.isEmpty()) "download.bin" else cleaned.take(180)
+    }
+
+    @JavascriptInterface
+    fun startFileSave(id: String, filename: String): Boolean {
+        if (!safeIdRegex.matches(id)) return false
+        return try {
+            cancelFileSave(id)
+            val dir = File(activity.cacheDir, "downloads").apply { mkdirs() }
+            val tempFile = File(dir, "$id.part")
+            if (tempFile.exists()) tempFile.delete()
+            val cleanName = sanitizeFilename(filename)
+            val sess = NativeDownloadSession(
+                id = id,
+                filename = cleanName,
+                tempFile = tempFile,
+                out = BufferedOutputStream(FileOutputStream(tempFile), 64 * 1024),
+                digest = MessageDigest.getInstance("SHA-256"),
+            )
+            downloads[id] = sess
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun writeFileChunk(id: String, base64Chunk: String): Boolean {
+        val sess = downloads[id] ?: return false
+        return try {
+            val bytes = Base64.decode(base64Chunk, Base64.DEFAULT)
+            synchronized(sess) {
+                sess.out.write(bytes)
+                sess.digest.update(bytes)
+                sess.written += bytes.size
+            }
+            true
+        } catch (_: Exception) {
+            cancelFileSave(id)
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun finishFileSave(id: String, expectedSize: Long, expectedSha256: String): String {
+        val sess = downloads.remove(id)
+            ?: return JSONObject().put("ok", false).put("error", "下载会话不存在").toString()
+        return try {
+            val written: Long
+            val actualSha: String
+            synchronized(sess) {
+                sess.out.flush()
+                sess.out.close()
+                written = sess.written
+                actualSha = sess.digest.digest().joinToString("") { "%02x".format(it) }
+            }
+            if (expectedSize > 0 && written != expectedSize) {
+                sess.tempFile.delete()
+                return JSONObject().put("ok", false).put("error", "下载文件大小校验失败").toString()
+            }
+            val expSha = expectedSha256.trim().lowercase()
+            if (expSha.isNotEmpty() && actualSha != expSha) {
+                sess.tempFile.delete()
+                return JSONObject().put("ok", false).put("error", "下载文件 SHA-256 校验失败").toString()
+            }
+
+            val savedLabel = "Downloads/PlumeDesk/${sess.filename}"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = activity.contentResolver
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, sess.filename)
+                    put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/PlumeDesk")
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: throw java.io.IOException("无法创建 MediaStore 下载条目")
+                try {
+                    resolver.openOutputStream(uri)?.use { dst ->
+                        FileInputStream(sess.tempFile).use { src -> src.copyTo(dst, 64 * 1024) }
+                    } ?: throw java.io.IOException("无法打开下载输出流")
+                    val doneVals = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                    resolver.update(uri, doneVals, null, null)
+                } catch (e: Exception) {
+                    resolver.delete(uri, null, null)
+                    throw e
+                }
+            } else {
+                val baseDir = activity.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: activity.filesDir
+                val targetDir = File(baseDir, "PlumeDesk").apply { mkdirs() }
+                var dest = File(targetDir, sess.filename)
+                if (dest.exists()) {
+                    val dot = sess.filename.lastIndexOf('.')
+                    val stem = if (dot > 0) sess.filename.substring(0, dot) else sess.filename
+                    val ext = if (dot > 0) sess.filename.substring(dot) else ""
+                    dest = File(targetDir, "${stem}_${System.currentTimeMillis()}$ext")
+                }
+                FileInputStream(sess.tempFile).use { src ->
+                    FileOutputStream(dest).use { dst -> src.copyTo(dst, 64 * 1024) }
+                }
+            }
+            sess.tempFile.delete()
+            JSONObject().put("ok", true).put("path", savedLabel).put("size", written).toString()
+        } catch (e: Exception) {
+            try { sess.tempFile.delete() } catch (_: Exception) {}
+            JSONObject().put("ok", false).put("error", e.message ?: "保存失败").toString()
+        }
+    }
+
+    @JavascriptInterface
+    fun cancelFileSave(id: String) {
+        val sess = downloads.remove(id) ?: return
+        synchronized(sess) {
+            try { sess.out.close() } catch (_: Exception) {}
+            try { sess.tempFile.delete() } catch (_: Exception) {}
+        }
+    }
+
+    fun cleanup() {
+        for (id in downloads.keys.toList()) {
+            cancelFileSave(id)
+        }
     }
 
     private fun emitProgress(stage: String, percent: Int, message: String) {

@@ -26,6 +26,7 @@ import java.util.concurrent.ConcurrentHashMap
 class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private lateinit var assetServer: LocalAssetServer
+    private lateinit var bridge: PlumeBridge
     private val trustedHosts = ConcurrentHashMap.newKeySet<String>()
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
 
@@ -94,7 +95,8 @@ class MainActivity : AppCompatActivity() {
             WindowInsetsCompat.CONSUMED
         }
 
-        webView.addJavascriptInterface(PlumeBridge(this, webView, trustedHosts), "PlumeAndroid")
+        bridge = PlumeBridge(this, webView, trustedHosts)
+        webView.addJavascriptInterface(bridge, "PlumeAndroid")
 
         webView.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest) {
@@ -190,6 +192,9 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         filePathCallback?.onReceiveValue(null)
         filePathCallback = null
+        if (::bridge.isInitialized) {
+            bridge.cleanup()
+        }
         assetServer.stop()
         if (::webView.isInitialized) {
             webView.removeJavascriptInterface("PlumeAndroid")
