@@ -58,18 +58,44 @@ func NewCursorMonitor() *CursorMonitor {
 	return &CursorMonitor{handles: m}
 }
 
-func (c *CursorMonitor) CurrentShape() string {
+// CursorState holds the active Win32 cursor shape, visibility, and physical screen position.
+type CursorState struct {
+	Shape   string
+	X       int32
+	Y       int32
+	Visible bool
+	Valid   bool
+}
+
+func (c *CursorMonitor) CurrentState() CursorState {
 	var ci cursorInfo
 	ci.CbSize = uint32(unsafe.Sizeof(ci))
 	r, _, _ := procGetCursorInfo.Call(uintptr(unsafe.Pointer(&ci)))
 	if r == 0 {
-		return "default"
+		return CursorState{Shape: "default", Valid: false}
 	}
 	if ci.Flags&cursorShowing == 0 {
-		return "none"
+		return CursorState{
+			Shape:   "none",
+			X:       ci.PtScreenPos.X,
+			Y:       ci.PtScreenPos.Y,
+			Visible: false,
+			Valid:   true,
+		}
 	}
+	shape := "default"
 	if css, ok := c.handles[ci.HCursor]; ok {
-		return css
+		shape = css
 	}
-	return "default"
+	return CursorState{
+		Shape:   shape,
+		X:       ci.PtScreenPos.X,
+		Y:       ci.PtScreenPos.Y,
+		Visible: true,
+		Valid:   true,
+	}
+}
+
+func (c *CursorMonitor) CurrentShape() string {
+	return c.CurrentState().Shape
 }

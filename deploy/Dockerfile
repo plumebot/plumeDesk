@@ -19,7 +19,8 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.Version=${VERSION}"
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates tzdata libcap-setcap su-exec
 COPY --from=builder /out/plume-server /usr/local/bin/plume-server
-RUN setcap cap_net_bind_service=+ep /usr/local/bin/plume-server \
+RUN ln -sf /usr/local/bin/plume-server /usr/local/bin/plumedesk \
+    && setcap cap_net_bind_service=+ep /usr/local/bin/plume-server \
     && apk del libcap-setcap \
     && addgroup -S -g 1000 plume \
     && adduser -S -u 1000 -G plume plume \

@@ -6,11 +6,14 @@ services:
     container_name: plume-server
     restart: unless-stopped
     ports:
+      # 安卓/PC 客户端 /api/*、/ws 与 /healthz 共用此端口（默认已关闭网页前端页面）
       - "8443:8443"
       # 开启 autocert（Let's Encrypt）时取消下方注释并将 PLUME_LISTEN 设为 :443
       # - "443:443"
+      # STUN/TURN 信令与端口分配（必开）
       - "3478:3478/tcp"
       - "3478:3478/udp"
+      # TURN UDP 媒体中继端口段（必开）
       - "49160-49259:49160-49259/udp"
     volumes:
       # 零配置目录挂载：首次启动自动生成 ./data/config.json（默认密码 mypassword，登录后强制改密）
@@ -19,6 +22,7 @@ services:
     # environment:
     #   PLUME_SERVER_NAME: "My PlumeDesk"
     #   PLUME_LISTEN: ":443"
+    #   PLUME_ENABLE_WEB: "true"       # 如需开放浏览器网页前端页面再取消注释
     #   PLUME_TURN_PUBLIC_IP: "YOUR_VPS_PUBLIC_IP"
     #   PLUME_TLS_MODE: "selfsigned"   # off | selfsigned | autocert
     #   PLUME_DOMAIN: "remote.example.com"

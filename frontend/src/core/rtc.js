@@ -471,7 +471,9 @@ export class PlumeClient {
       };
       this.h.onHostInfo?.(this.hostInfo);
     } else if (msg.type === 'cursor') {
-      this.h.onCursor?.(msg.cursor || 'default');
+      const nx = typeof msg.x === 'number' ? Math.max(0, Math.min(1, msg.x / 65535)) : undefined;
+      const ny = typeof msg.y === 'number' ? Math.max(0, Math.min(1, msg.y / 65535)) : undefined;
+      this.h.onCursor?.(msg.cursor || 'default', nx, ny);
     } else if (msg.type === 'clipboard_data') {
       this.h.onClipboardData?.(msg.text || '', Boolean(msg.auto));
     }
@@ -602,6 +604,14 @@ export class PlumeClient {
     dv.setUint16(1, clampU16(Math.round(xNorm * 65535)), true);
     dv.setUint16(3, clampU16(Math.round(yNorm * 65535)), true);
     this._sendInputBytes(buf);
+  }
+
+  sendMouseAbsReliable(xNorm, yNorm) {
+    this.sendCtrl({
+      type: 'mouse_move',
+      x: clampU16(Math.round(xNorm * 65535)),
+      y: clampU16(Math.round(yNorm * 65535)),
+    });
   }
 
   sendMouseRel(dx, dy) {

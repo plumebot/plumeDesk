@@ -2,11 +2,14 @@ package io.plumebot.plumedesk
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Bundle
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
 import android.webkit.PermissionRequest
 import android.webkit.SslErrorHandler
 import android.webkit.ValueCallback
@@ -23,12 +26,23 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import java.util.concurrent.ConcurrentHashMap
 
+private class PlumeWebView(context: Context) : WebView(context) {
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+        val ic = super.onCreateInputConnection(outAttrs)
+        outAttrs.imeOptions = outAttrs.imeOptions or
+            EditorInfo.IME_FLAG_NO_EXTRACT_UI or
+            EditorInfo.IME_FLAG_NO_FULLSCREEN
+        return ic
+    }
+}
+
 class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private lateinit var assetServer: LocalAssetServer
     private lateinit var bridge: PlumeBridge
     private val trustedHosts = ConcurrentHashMap.newKeySet<String>()
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var lastImeCssPx = -1
 
     @Volatile
     private var isImmersive = false
@@ -71,7 +85,7 @@ class MainActivity : AppCompatActivity() {
         assetServer = LocalAssetServer(assets)
         val port = assetServer.start()
 
-        webView = WebView(this).apply {
+        webView = PlumeWebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.mediaPlaybackRequiresUserGesture = false
@@ -83,6 +97,15 @@ class MainActivity : AppCompatActivity() {
         }
 
         ViewCompat.setOnApplyWindowInsetsListener(webView) { v, insets ->
+            val imeBottomPx = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            val imeCssPx = (imeBottomPx / resources.displayMetrics.density).toInt()
+            if (imeCssPx != lastImeCssPx) {
+                lastImeCssPx = imeCssPx
+                webView.evaluateJavascript(
+                    "window.__plumeOnImeHeight && window.__plumeOnImeHeight($imeCssPx);",
+                    null,
+                )
+            }
             val types = if (isImmersive) {
                 WindowInsetsCompat.Type.ime()
             } else {

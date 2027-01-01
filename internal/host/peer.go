@@ -46,6 +46,14 @@ type PeerSession struct {
 	disconnectMu    sync.Mutex
 	disconnectTimer *time.Timer
 
+	lastMonMu    sync.Mutex
+	lastMonValid bool
+	lastMonLeft  int
+	lastMonTop   int
+	lastMonW     int
+	lastMonH     int
+	lastMonCount int
+
 	stopOnce       sync.Once
 	stopCh          chan struct{}
 	mode            atomic.Int32 // 1 = office, 0 = game
@@ -58,6 +66,7 @@ type PeerSession struct {
 	audioEnabled    atomic.Bool
 	gamepadErrLog   atomic.Bool
 	encFPS          atomic.Int64 // stored as fps * 10
+	mouseInputSeq   atomic.Uint64
 	closed          atomic.Bool
 }
 
@@ -268,11 +277,11 @@ func NewPeerSession(
 		log.Printf("[audio:%s] unavailable, continuing video-only: %v", sessionID, aerr)
 	}
 
-	// Unreliable, unordered channel for high-frequency mouse moves / wheel.
-	orderedFalse := false
+	// Ordered, no-retransmit channel for high-frequency mouse moves / wheel (prevents stale coords overwriting newer ones).
+	orderedTrue := true
 	maxRetrans := uint16(0)
 	inputDC, err := pc.CreateDataChannel("input", &webrtc.DataChannelInit{
-		Ordered:        &orderedFalse,
+		Ordered:        &orderedTrue,
 		MaxRetransmits: &maxRetrans,
 	})
 	if err != nil {
@@ -284,7 +293,6 @@ func NewPeerSession(
 	})
 
 	// Reliable, ordered channel for clicks, keys, mode switch, display, ABR, cursor, clipboard.
-	orderedTrue := true
 	ctrlDC, err := pc.CreateDataChannel("ctrl", &webrtc.DataChannelInit{
 		Ordered: &orderedTrue,
 	})
@@ -446,14 +454,35 @@ func NewPeerSession(
 	return ps, nil
 }
 
-func (ps *PeerSession) syncMonitorRect() {
+func (ps *PeerSession) syncMonitorRect() bool {
 	info := ps.capturer.Info()
 	srcW := info.SrcWidth
 	srcH := info.SrcHeight
 	if srcW <= 0 || srcH <= 0 {
 		srcW, srcH = info.Width, info.Height
 	}
-	ps.injector.SetMonitorRect(info.MonitorLeft, info.MonitorTop, srcW, srcH)
+	ps.injector.SetMonitorRect(info.MonitorLeft, info.MonitorTop, srcW, srcH, info.MonitorCount)
+
+	ps.lastMonMu.Lock()
+	changed := !ps.lastMonValid ||
+		ps.lastMonLeft != info.MonitorLeft ||
+		ps.lastMonTop != info.MonitorTop ||
+		ps.lastMonW != srcW ||
+		ps.lastMonH != srcH ||
+		ps.lastMonCount != info.MonitorCount
+	ps.lastMonValid = true
+	ps.lastMonLeft = info.MonitorLeft
+	ps.lastMonTop = info.MonitorTop
+	ps.lastMonW = srcW
+	ps.lastMonH = srcH
+	ps.lastMonCount = info.MonitorCount
+	ps.lastMonMu.Unlock()
+	if changed {
+		vx, vy, vw, vh, sysMons := VirtualScreenInfo()
+		log.Printf("[display:%s] monitor rect updated: mon=%d rect=(%d,%d %dx%d) dllMons=%d virtual=(%d,%d %dx%d) sysMons=%d",
+			ps.sessionID, info.MonitorIndex, info.MonitorLeft, info.MonitorTop, srcW, srcH, info.MonitorCount, vx, vy, vw, vh, sysMons)
+	}
+	return changed
 }
 
 func (ps *PeerSession) currentConfig() CaptureConfig {
@@ -542,10 +571,47 @@ func (ps *PeerSession) audioLoop() {
 }
 
 func (ps *PeerSession) cursorLoop() {
-	ticker := time.NewTicker(60 * time.Millisecond)
+	ticker := time.NewTicker(33 * time.Millisecond)
 	defer ticker.Stop()
 
 	lastShape := ""
+	var lastX, lastY uint16
+	hasLastPos := false
+	lastReportedSeq := uint64(0)
+	first := true
+
+	sendCurrent := func() {
+		if ps.syncMonitorRect() {
+			ps.sendStatusPong(0)
+		}
+		st := ps.cursorMon.CurrentState()
+		curSeq := ps.mouseInputSeq.Load()
+		nx, ny, ok := ps.injector.ScreenToMonitorNorm(st.X, st.Y)
+		validPos := st.Valid && ok
+		posChanged := validPos && (!hasLastPos || nx != lastX || ny != lastY)
+		seqChanged := validPos && curSeq != lastReportedSeq
+		shapeChanged := first || st.Shape != lastShape
+		if !shapeChanged && !posChanged && !seqChanged {
+			return
+		}
+		first = false
+		lastShape = st.Shape
+		msg := proto.CtrlMsg{
+			Type:   proto.CtrlCursor,
+			Cursor: st.Shape,
+		}
+		if validPos {
+			lastX, lastY = nx, ny
+			hasLastPos = true
+			lastReportedSeq = curSeq
+			cx, cy := nx, ny
+			msg.X = &cx
+			msg.Y = &cy
+		}
+		ps.sendCtrl(msg)
+	}
+
+	sendCurrent()
 	for {
 		select {
 		case <-ps.stopCh:
@@ -554,14 +620,7 @@ func (ps *PeerSession) cursorLoop() {
 			if ps.closed.Load() {
 				return
 			}
-			shape := ps.cursorMon.CurrentShape()
-			if shape != lastShape {
-				lastShape = shape
-				ps.sendCtrl(proto.CtrlMsg{
-					Type:   proto.CtrlCursor,
-					Cursor: shape,
-				})
-			}
+			sendCurrent()
 		}
 	}
 }
@@ -644,6 +703,9 @@ func (ps *PeerSession) captureLoop() {
 				return
 			}
 		}
+		if ps.syncMonitorRect() {
+			ps.sendStatusPong(0)
+		}
 
 		frames++
 		if dt := now.Sub(windowStart); dt >= time.Second {
@@ -692,8 +754,10 @@ func (ps *PeerSession) handleInputBinary(data []byte) {
 	switch pkt.Type {
 	case proto.InputMouseMoveAbs:
 		ps.injector.MoveAbs(pkt.AbsX, pkt.AbsY)
+		ps.mouseInputSeq.Add(1)
 	case proto.InputMouseMoveRel:
 		ps.injector.MoveRel(pkt.DX, pkt.DY)
+		ps.mouseInputSeq.Add(1)
 	case proto.InputMouseWheel:
 		ps.injector.Wheel(pkt.DX, pkt.DY)
 	case proto.InputGamepad:
@@ -716,6 +780,12 @@ func (ps *PeerSession) handleCtrlJSON(data []byte) {
 	switch msg.Type {
 	case proto.CtrlMouseBtn:
 		ps.injector.MouseButton(msg.Button, msg.Down, msg.X, msg.Y)
+		ps.mouseInputSeq.Add(1)
+	case proto.CtrlMouseMove:
+		if msg.X != nil && msg.Y != nil {
+			ps.injector.MoveAbs(*msg.X, *msg.Y)
+			ps.mouseInputSeq.Add(1)
+		}
 	case proto.CtrlKey:
 		ps.injector.Key(msg.Code, msg.Down)
 	case proto.CtrlTypeText:

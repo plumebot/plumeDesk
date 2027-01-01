@@ -1,6 +1,20 @@
 <script setup lang="ts">
-import { ref, onMounted, onBeforeUnmount, nextTick } from 'vue';
-import { Volume2, VolumeX, FolderOpen, Keyboard, Power, Maximize2, X, Gamepad2 } from 'lucide-vue-next';
+import { ref, computed, onMounted, onBeforeUnmount, nextTick } from 'vue';
+import {
+  Volume2,
+  VolumeX,
+  FolderOpen,
+  Keyboard,
+  Power,
+  Maximize2,
+  X,
+  Gamepad2,
+  MousePointer2,
+  Mouse,
+  Hand,
+  MoreHorizontal,
+  RotateCcw,
+} from 'lucide-vue-next';
 import { state, persistPrefs, toast, type DeviceInfo } from '@/stores/app';
 import { PlumeClient, supportsWebRTCH265 } from '@/core/rtc.js';
 import { PCInputController } from '@/core/input_pc.js';
@@ -8,7 +22,16 @@ import { TouchInputController } from '@/core/input_touch.js';
 import { PhysicalGamepadController } from '@/core/input_gamepad.js';
 import { FileTransferClient, formatBytes } from '@/core/file_transfer.js';
 import { VirtualGamepadManager } from '@/core/keymap_editor.js';
-import { setGlobalHotkeyHook, setRemoteMobileMode, copyToClipboard, onHotkeyEvent } from '@/bridge/native';
+import {
+  setGlobalHotkeyHook,
+  setRemoteMobileMode,
+  setAndroidOrientation,
+  hideAndroidSoftKeyboard,
+  copyToClipboard,
+  onHotkeyEvent,
+} from '@/bridge/native';
+import VirtualMousePad from './VirtualMousePad.vue';
+import MobileKeyboardPanel from './MobileKeyboardPanel.vue';
 
 const props = defineProps<{
   client: InstanceType<typeof PlumeClient>;
@@ -20,10 +43,12 @@ const emit = defineEmits<{
   (e: 'exit'): void;
 }>();
 
+const touchStageEl = ref<HTMLElement | null>(null);
 const videoEl = ref<HTMLVideoElement | null>(null);
 const cursorEl = ref<HTMLElement | null>(null);
 const padOverlayEl = ref<HTMLElement | null>(null);
 const padEditorBarEl = ref<HTMLElement | null>(null);
+const keyboardRef = ref<InstanceType<typeof MobileKeyboardPanel> | null>(null);
 
 const connecting = ref(true);
 const connectingText = ref('正在建立低延迟 WebRTC 连接...');
@@ -68,12 +93,72 @@ const fileShortcuts = ref<Array<{ name: string; path: string }>>([]);
 const fileEntries = ref<Array<{ name: string; path: string; is_dir: boolean; size: number }>>([]);
 const fileTasks = ref<Array<{ id: string; dir: string; name: string; done: number; total: number; speedMBs: number; status: string; error?: string }>>([]);
 
-// Mobile float ball
-const ballOpen = ref(false);
+// Touch detection (do not treat touch-screen Windows laptops in desktop browsers as mobile)
 const isTouch =
   state.platform === 'android' ||
-  (typeof window !== 'undefined' &&
-    Boolean(window.matchMedia?.('(pointer: coarse) and (hover: none)').matches));
+  (state.platform !== 'pc' &&
+    typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(pointer: coarse)').matches));
+
+// Mobile UU-style toolbar, virtual mouse, keyboard & viewport state
+const dockExpanded = ref(true);
+const moreMenuOpen = ref(false);
+const dockTopPct = ref(46);
+const virtualMouseOpen = ref(false);
+const dragLocked = ref(false);
+const keyboardOpen = ref(false);
+const keyboardMode = ref<'phone' | 'pc'>('phone');
+const panMode = ref(false);
+const isLandscape = ref(true);
+const gestureHintVisible = ref(isTouch);
+const imeHeightPx = ref(0);
+
+const vpZoom = ref(1);
+const vpPanX = ref(0);
+const vpPanY = ref(0);
+
+const videoTransformStyle = computed(() => ({
+  transform: `translate3d(${vpPanX.value}px, ${vpPanY.value}px, 0) scale(${vpZoom.value})`,
+}));
+
+interface ClickRipple {
+  id: number;
+  x: number;
+  y: number;
+  kind: 'left' | 'right' | 'double' | 'middle';
+}
+const ripples = ref<ClickRipple[]>([]);
+let rippleSeq = 0;
+
+function spawnRipple(x: number, y: number, kind: string) {
+  const k: ClickRipple['kind'] =
+    kind === 'right' ? 'right' : kind === 'double' ? 'double' : kind === 'middle' ? 'middle' : 'left';
+  const id = ++rippleSeq;
+  ripples.value.push({ id, x, y, kind: k });
+  setTimeout(() => {
+    ripples.value = ripples.value.filter((r) => r.id !== id);
+  }, 420);
+}
+
+// Dock vertical drag
+let dockDragging = false;
+let dockStartY = 0;
+let dockStartTopPct = 46;
+function onDockDragStart(e: TouchEvent) {
+  if (e.changedTouches.length === 0) return;
+  dockDragging = true;
+  dockStartY = e.changedTouches[0].clientY;
+  dockStartTopPct = dockTopPct.value;
+}
+function onDockDragMove(e: TouchEvent) {
+  if (!dockDragging || e.changedTouches.length === 0) return;
+  const dy = e.changedTouches[0].clientY - dockStartY;
+  const next = dockStartTopPct + (dy / Math.max(1, window.innerHeight)) * 100;
+  dockTopPct.value = Math.max(14, Math.min(82, next));
+}
+function onDockDragEnd() {
+  dockDragging = false;
+}
 
 let dragCounter = 0;
 let pcInput: InstanceType<typeof PCInputController> | null = null;
@@ -82,6 +167,7 @@ let physGamepad: InstanceType<typeof PhysicalGamepadController> | null = null;
 let padManager: InstanceType<typeof VirtualGamepadManager> | null = null;
 let fileClient: InstanceType<typeof FileTransferClient> | null = null;
 let offHotkey: (() => void) | null = null;
+let gestureHintTimer: ReturnType<typeof setTimeout> | null = null;
 let lastClipText = '';
 let pendingClipText = '';
 let onTrackFn: ((s: MediaStream) => void) | null = null;
@@ -188,6 +274,96 @@ function setTouchMode(m: 'trackpad' | 'direct') {
   state.prefs.touchMode = m;
   persistPrefs();
   touchCtrl?.setMode(m);
+  toast(m === 'trackpad' ? '已切换：触控板鼠标' : '已切换：直触点击');
+}
+
+function toggleTouchModeQuick() {
+  setTouchMode(state.prefs.touchMode === 'trackpad' ? 'direct' : 'trackpad');
+}
+
+function toggleVirtualMouse() {
+  virtualMouseOpen.value = !virtualMouseOpen.value;
+  if (virtualMouseOpen.value && state.prefs.touchMode !== 'trackpad') {
+    setTouchMode('trackpad');
+  }
+}
+
+function toggleDragLock() {
+  dragLocked.value = !dragLocked.value;
+  touchCtrl?.setDragLock(dragLocked.value);
+}
+
+function syncPanFreeSpace() {
+  if (!touchCtrl) return;
+  if (keyboardOpen.value) {
+    const panelH = keyboardRef.value?.getPanelHeight() || (keyboardMode.value === 'pc' ? 255 : 112);
+    touchCtrl.setFreePan(true, Math.max(panelH, 160));
+    const visH = Math.max(80, window.innerHeight - panelH);
+    touchCtrl.focusCursorInVisibleArea(visH);
+  } else if (vpZoom.value > 1.01 || panMode.value) {
+    touchCtrl.setFreePan(panMode.value, panMode.value ? 120 : 0);
+  } else {
+    touchCtrl.setFreePan(false, 0);
+  }
+}
+
+function openKeyboard(nextMode?: 'phone' | 'pc') {
+  if (nextMode) keyboardMode.value = nextMode;
+  keyboardOpen.value = true;
+  moreMenuOpen.value = false;
+  panMode.value = true;
+  nextTick(() => {
+    syncPanFreeSpace();
+    if (keyboardMode.value === 'phone') {
+      keyboardRef.value?.focusPhoneIfNeeded();
+    }
+  });
+}
+
+function closeKeyboard() {
+  keyboardOpen.value = false;
+  panMode.value = false;
+  hideAndroidSoftKeyboard();
+  if (touchCtrl) {
+    touchCtrl.setFreePan(false, 0);
+    touchCtrl.resetViewport();
+  }
+}
+
+function toggleKeyboard() {
+  if (keyboardOpen.value) {
+    closeKeyboard();
+  } else {
+    openKeyboard();
+  }
+}
+
+function onKeyboardModeChange(m: 'phone' | 'pc') {
+  keyboardMode.value = m;
+  nextTick(() => {
+    syncPanFreeSpace();
+  });
+}
+
+function togglePanMode() {
+  panMode.value = !panMode.value;
+  touchCtrl?.setFreePan(panMode.value || keyboardOpen.value, keyboardOpen.value ? 220 : 120);
+  toast(panMode.value ? '单指滑动：移动画面' : '单指滑动：移动鼠标');
+}
+
+function onZoomStep(factor: number) {
+  touchCtrl?.zoomBy(factor);
+}
+
+function onResetViewport() {
+  touchCtrl?.resetViewport();
+}
+
+function toggleOrientation() {
+  isLandscape.value = !isLandscape.value;
+  setAndroidOrientation(isLandscape.value ? 'landscape' : 'portrait_lock');
+  toast(isLandscape.value ? '已切换：横屏' : '已切换：竖屏');
+  setTimeout(() => touchCtrl?.syncCursorPosition(), 260);
 }
 
 function toggleVirtualPad() {
@@ -205,16 +381,25 @@ function togglePadEdit() {
   padManager?.setEditing(padEditing.value);
 }
 
+function sendKeyEvent(payload: { code: string; down: boolean }) {
+  props.client.sendKey(payload.code, payload.down);
+}
+
 function sendCombo(combo: string) {
   const keys = combo.split('+');
   keys.forEach((k) => props.client.sendKey(k, true));
   setTimeout(() => [...keys].reverse().forEach((k) => props.client.sendKey(k, false)), 50);
-  toast(`已发送 ${combo}`);
+  toast(`已发送 ${combo.replace(/Left/g, '').replace(/Key/g, '')}`);
+}
+
+function sendTextRaw(text: string) {
+  if (!text) return;
+  props.client.sendCtrl({ type: 'type_text', text });
 }
 
 function sendText() {
   if (!softText.value) return;
-  props.client.sendCtrl({ type: 'type_text', text: softText.value });
+  sendTextRaw(softText.value);
   softText.value = '';
 }
 
@@ -299,12 +484,23 @@ function openFileDir(path: string) {
 }
 
 function disconnect() {
+  keyboardRef.value?.releaseAllMods();
+  hideAndroidSoftKeyboard();
   props.client.stopSession(true);
   emit('exit');
 }
 
+let hostResW = Number(props.device.width) || 0;
+let hostResH = Number(props.device.height) || 0;
+function getFallbackSize() {
+  return hostResW > 0 && hostResH > 0 ? { width: hostResW, height: hostResH } : null;
+}
+
 function handlePointerLockChange() {
   pointerLocked.value = document.pointerLockElement === videoEl.value;
+  if (!isTouch && !pointerLocked.value && cursorEl.value) {
+    cursorEl.value.classList.add('hidden');
+  }
 }
 
 onMounted(async () => {
@@ -314,10 +510,46 @@ onMounted(async () => {
     void setGlobalHotkeyHook(true);
   }
 
-  // Android hardware back exits remote cleanly.
+  if (isTouch) {
+    gestureHintTimer = setTimeout(() => {
+      gestureHintVisible.value = false;
+    }, 4500);
+  }
+
+  // Android IME height notification for smart viewport scaling & cursor focusing
+  window.__plumeOnImeHeight = (heightPx: number) => {
+    imeHeightPx.value = Math.max(0, Number(heightPx) || 0);
+    if (keyboardOpen.value && imeHeightPx.value > 40) {
+      nextTick(() => {
+        if (touchCtrl && vpZoom.value < 1.35 && window.innerHeight < 360) {
+          // On short landscape viewports when soft keyboard is visible, gently zoom in so text is readable
+          touchCtrl.setViewport(1.5, vpPanX.value, vpPanY.value);
+        }
+        syncPanFreeSpace();
+      });
+    } else {
+      nextTick(() => touchCtrl?.syncCursorPosition());
+    }
+  };
+
+  // Android hardware back closes overlays step-by-step before exiting session
   window.__plumeOnBackPressed = () => {
-    if (filePanelOpen.value) { filePanelOpen.value = false; return true; }
-    if (drawerOpen.value) { drawerOpen.value = false; return true; }
+    if (keyboardOpen.value) {
+      closeKeyboard();
+      return true;
+    }
+    if (filePanelOpen.value) {
+      filePanelOpen.value = false;
+      return true;
+    }
+    if (drawerOpen.value) {
+      drawerOpen.value = false;
+      return true;
+    }
+    if (moreMenuOpen.value) {
+      moreMenuOpen.value = false;
+      return true;
+    }
     disconnect();
     return true;
   };
@@ -342,6 +574,8 @@ onMounted(async () => {
 
   if (videoEl.value) {
     pcInput = new PCInputController(videoEl.value, props.client, isSessionActive, {
+      getFallbackSize,
+      disableMouse: isTouch,
       onBeforePaste: () => {
         if (!state.prefs.autoClip) return;
         navigator.clipboard?.readText?.().then((t) => {
@@ -353,11 +587,34 @@ onMounted(async () => {
       },
     });
   }
-  if (videoEl.value && cursorEl.value) {
-    touchCtrl = new TouchInputController(videoEl.value, cursorEl.value, props.client, isSessionActive);
-    if (isTouch) touchCtrl.setMode(state.prefs.touchMode);
+
+  if (touchStageEl.value && videoEl.value && cursorEl.value) {
+    touchCtrl = new TouchInputController(
+      touchStageEl.value,
+      videoEl.value,
+      cursorEl.value,
+      props.client,
+      isSessionActive,
+      {
+        getFallbackSize,
+        getPanMode: () => panMode.value,
+        onViewportChange(vp: { zoom: number; panX: number; panY: number }) {
+          vpZoom.value = vp.zoom;
+          vpPanX.value = vp.panX;
+          vpPanY.value = vp.panY;
+          nextTick(() => touchCtrl?.syncCursorPosition());
+        },
+        onClickFeedback(fb: { x: number; y: number; kind: string }) {
+          spawnRipple(fb.x, fb.y, fb.kind);
+        },
+      },
+    );
+    if (isTouch) {
+      touchCtrl.setMode(state.prefs.touchMode);
+    }
     void touchCtrl.requestWakeLock();
   }
+
   physGamepad = new PhysicalGamepadController(props.client, isSessionActive, {
     onStateChange(info: { count: number }) {
       physPadCount.value = info.count;
@@ -398,20 +655,22 @@ onMounted(async () => {
       audioMuted.value = true;
       props.client.sendAudioEnabled(false);
       videoEl.value.play().catch(() => {});
-      toast('浏览器限制自动播放声音，点击顶部声音图标开启');
+      toast('浏览器限制自动播放声音，点击声音图标开启');
     });
     connecting.value = false;
+    nextTick(() => touchCtrl?.syncCursorPosition());
   };
 
-  // Wire per-session callbacks onto client.
   props.client.h.onCtrlOpen = () => {
     sendModeUpdate();
   };
   props.client.h.onTrack = onTrackFn;
   props.client.h.onRTCState = (st: string) => {
     if (st === 'connecting') connectingText.value = '正在打洞直连 / 协商传输通道...';
-    else if (st === 'connected') connecting.value = false;
-    else if (st === 'disconnected') toast('网络波动，正在尝试恢复...');
+    else if (st === 'connected') {
+      connecting.value = false;
+      nextTick(() => touchCtrl?.syncCursorPosition());
+    } else if (st === 'disconnected') toast('网络波动，正在尝试恢复...');
   };
   props.client.h.onStats = (s: { rtt: number; fps: number; mbps: number; pathType: string; width: number; height: number; lossPct: number; health: 'good' | 'warn' | 'bad' }) => {
     rtt.value = s.rtt;
@@ -424,6 +683,18 @@ onMounted(async () => {
   };
   props.client.h.onHostInfo = (info: Record<string, unknown>) => {
     if (info.encoder) encoder.value = String(info.encoder);
+    let resUpdated = false;
+    if (typeof info.width === 'number' && info.width > 0 && info.width !== hostResW) {
+      hostResW = info.width;
+      resUpdated = true;
+    }
+    if (typeof info.height === 'number' && info.height > 0 && info.height !== hostResH) {
+      hostResH = info.height;
+      resUpdated = true;
+    }
+    if (resUpdated) {
+      touchCtrl?.syncCursorPosition();
+    }
     if (typeof info.hevcSupported === 'boolean') hevcSupported.value = info.hevcSupported;
     if (typeof info.actualKbps === 'number') actualKbps.value = info.actualKbps;
     if (typeof info.audioAvailable === 'boolean') audioAvailable.value = info.audioAvailable;
@@ -436,9 +707,16 @@ onMounted(async () => {
       monitors.value = info.monitors as typeof monitors.value;
     }
   };
-  props.client.h.onCursor = (shape: string) => {
+  props.client.h.onCursor = (shape: string, normX?: number, normY?: number) => {
     if (videoEl.value) videoEl.value.style.cursor = shape;
-    touchCtrl?.setCursorShape(shape);
+    touchCtrl?.applyRemoteCursor(shape, normX, normY);
+    if (!isTouch && cursorEl.value) {
+      if (pointerLocked.value && shape !== 'none') {
+        cursorEl.value.classList.remove('hidden');
+      } else {
+        cursorEl.value.classList.add('hidden');
+      }
+    }
   };
   props.client.h.onClipboardData = async (text: string, auto: boolean) => {
     if (!text) return;
@@ -468,8 +746,14 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  if (gestureHintTimer) {
+    clearTimeout(gestureHintTimer);
+    gestureHintTimer = null;
+  }
   document.removeEventListener('pointerlockchange', handlePointerLockChange);
   window.__plumeOnBackPressed = undefined;
+  window.__plumeOnImeHeight = undefined;
+  hideAndroidSoftKeyboard();
   offHotkey?.();
   offHotkey = null;
   void setGlobalHotkeyHook(false);
@@ -508,8 +792,38 @@ onBeforeUnmount(() => {
     @dragleave="onDragLeave"
     @drop="onDropFile"
   >
-    <video ref="videoEl" class="remote-video" autoplay playsinline :muted="audioMuted"></video>
-    <div ref="cursorEl" class="virtual-cursor hidden"></div>
+    <!-- Fullscreen touch capture stage with transformable video layer -->
+    <div ref="touchStageEl" class="touch-stage">
+      <div class="video-transform" :style="videoTransformStyle">
+        <video ref="videoEl" class="remote-video" autoplay playsinline :muted="audioMuted"></video>
+      </div>
+    </div>
+
+    <!-- High-contrast SVG virtual cursor (tip anchored at 0,0) -->
+    <div ref="cursorEl" class="virtual-cursor hidden" :class="{ dragging: dragLocked }">
+      <svg class="cursor-arrow" width="24" height="24" viewBox="0 0 24 24" fill="none">
+        <path
+          d="M2 2L2 19.5L6.6 15.2L9.8 22L12.5 20.7L9.3 14.1L15.5 14.1L2 2Z"
+          fill="#f4f4f5"
+          stroke="#09090b"
+          stroke-width="1.8"
+          stroke-linejoin="round"
+        />
+      </svg>
+      <span class="cursor-caret"></span>
+      <span class="cursor-ring"></span>
+    </div>
+
+    <!-- Click visual feedback ripples -->
+    <div
+      v-for="rp in ripples"
+      :key="rp.id"
+      class="click-ripple"
+      :class="rp.kind"
+      :style="{ left: `${rp.x}px`, top: `${rp.y}px` }"
+    ></div>
+
+    <!-- Virtual Gamepad Overlay -->
     <div ref="padOverlayEl" class="gamepad-overlay" :class="{ hidden: !gamepadOn, editing: padEditing }"></div>
     <div ref="padEditorBarEl" class="pad-editor-bar" :class="{ hidden: !padEditing }">
       <select id="pad-profile-select" class="select" style="width:120px;padding:3px 6px;"></select>
@@ -572,23 +886,151 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Mobile Float Ball -->
+    <!-- Mobile UU-style Floating Action Dock -->
     <template v-else>
-      <button class="float-ball mono" type="button" @click="ballOpen = !ballOpen">
-        {{ ballOpen ? '×' : 'MENU' }}
+      <div
+        class="m-dock"
+        :style="{ top: `${dockTopPct}%` }"
+        @touchstart.stop
+        @touchmove.stop
+        @touchend.stop
+        @click.stop
+      >
+        <button
+          type="button"
+          class="m-dock-grip mono"
+          @touchstart.stop="onDockDragStart"
+          @touchmove.stop.prevent="onDockDragMove"
+          @touchend.stop="onDockDragEnd"
+          @click="dockExpanded = !dockExpanded"
+        >
+          {{ dockExpanded ? '◀' : '▶' }}
+        </button>
+
+        <template v-if="dockExpanded">
+          <button
+            type="button"
+            class="m-dock-btn"
+            :class="{ active: keyboardOpen }"
+            @click="toggleKeyboard"
+          >
+            <Keyboard :size="15" />
+            <span>键盘</span>
+          </button>
+          <button
+            type="button"
+            class="m-dock-btn"
+            :class="{ active: virtualMouseOpen }"
+            @click="toggleVirtualMouse"
+          >
+            <Mouse :size="15" />
+            <span>鼠标</span>
+          </button>
+          <button
+            type="button"
+            class="m-dock-btn"
+            :class="{ active: state.prefs.touchMode === 'trackpad' }"
+            @click="toggleTouchModeQuick"
+          >
+            <MousePointer2 :size="15" />
+            <span>{{ state.prefs.touchMode === 'trackpad' ? '触控板' : '直触' }}</span>
+          </button>
+          <button
+            type="button"
+            class="m-dock-btn"
+            :class="{ active: panMode }"
+            @click="togglePanMode"
+          >
+            <Hand :size="15" />
+            <span>{{ panMode ? '移屏中' : '移屏' }}</span>
+          </button>
+          <button
+            type="button"
+            class="m-dock-btn"
+            :class="{ active: moreMenuOpen }"
+            @click="moreMenuOpen = !moreMenuOpen"
+          >
+            <MoreHorizontal :size="15" />
+            <span>更多</span>
+          </button>
+        </template>
+      </div>
+
+      <!-- Mobile More Menu Popover -->
+      <div
+        v-if="moreMenuOpen"
+        class="float-menu"
+        :style="{ top: `${dockTopPct}%` }"
+        @touchstart.stop
+        @touchmove.stop
+        @touchend.stop
+        @click.stop
+      >
+        <button class="fm-item" :class="{ active: gamepadOn }" @click="toggleVirtualPad(); moreMenuOpen = false">虚拟手柄</button>
+        <button class="fm-item" :class="{ active: padEditing }" @click="togglePadEdit(); moreMenuOpen = false">编辑键位</button>
+        <button class="fm-item" @click="toggleOrientation(); moreMenuOpen = false">{{ isLandscape ? '切竖屏' : '切横屏' }}</button>
+        <button class="fm-item" @click="onResetViewport(); moreMenuOpen = false">复位画面</button>
+        <button class="fm-item" @click="filePanelOpen = true; moreMenuOpen = false">文件传输</button>
+        <button class="fm-item" @click="drawerOpen = true; moreMenuOpen = false">更多设置</button>
+        <button class="fm-item" @click="toggleAudioMute()">{{ audioMuted ? '开声音' : '静音' }}</button>
+        <button class="fm-item" @click="pullClipboard(); moreMenuOpen = false">同步剪贴</button>
+        <button class="fm-item" @click="openKeyboard('pc')">电脑键盘</button>
+        <button class="fm-item" @click="sendCombo('ControlLeft+AltLeft+Delete'); moreMenuOpen = false">CAD</button>
+        <button class="fm-item danger" @click="disconnect">断开连接</button>
+      </div>
+
+      <!-- Viewport reset chip when zoomed or panned -->
+      <button
+        v-if="vpZoom > 1.02 || Math.abs(vpPanX) > 4 || Math.abs(vpPanY) > 4"
+        type="button"
+        class="vp-reset-chip mono"
+        @touchstart.stop
+        @click.stop="onResetViewport"
+      >
+        <RotateCcw :size="11" />
+        <span>{{ vpZoom.toFixed(1) }}× 复位</span>
       </button>
-      <div v-if="ballOpen" class="float-menu">
-        <button class="fm-item" :class="{ active: state.prefs.touchMode === 'trackpad' }" @click="setTouchMode('trackpad')">触控板</button>
-        <button class="fm-item" :class="{ active: state.prefs.touchMode === 'direct' }" @click="setTouchMode('direct')">直触</button>
-        <button class="fm-item" :class="{ active: gamepadOn }" @click="toggleVirtualPad">虚拟手柄</button>
-        <button class="fm-item" :class="{ active: padEditing }" @click="togglePadEdit">编辑键位</button>
-        <button class="fm-item" @click="filePanelOpen = true; ballOpen = false">文件</button>
-        <button class="fm-item" @click="drawerOpen = true; ballOpen = false">设置</button>
-        <button class="fm-item" @click="toggleAudioMute">{{ audioMuted ? '开声音' : '静音' }}</button>
-        <button class="fm-item" @click="pullClipboard">同步剪贴</button>
-        <button class="fm-item" style="border-color:#fff;" @click="disconnect">断开</button>
+
+      <!-- One-time gesture hint bar -->
+      <div
+        v-if="gestureHintVisible && !connecting && !keyboardOpen"
+        class="gesture-hint mono"
+        @click.stop="gestureHintVisible = false"
+      >
+        滑屏移鼠标 · 轻点左键 · 双击左键 · 双指轻点右键 · 双指滚轮/缩放
       </div>
     </template>
+
+    <!-- Draggable Floating Virtual Mouse -->
+    <VirtualMousePad
+      v-if="virtualMouseOpen"
+      :drag-locked="dragLocked"
+      @close="virtualMouseOpen = false"
+      @move-delta="(d) => touchCtrl?.moveCursorByDelta(d.dx, d.dy, 1)"
+      @wheel="(w) => props.client.sendMouseWheel(w.dx, w.dy)"
+      @mouse-btn="(b) => touchCtrl?.sendMouseBtnAtCursor(b.button, b.down)"
+      @left-click="() => touchCtrl?.sendLeftClick()"
+      @double-click="() => touchCtrl?.sendDoubleClick()"
+      @right-click="() => touchCtrl?.sendRightClick()"
+      @toggle-drag-lock="toggleDragLock"
+    />
+
+    <!-- Bottom Dual-Mode Keyboard Panel -->
+    <MobileKeyboardPanel
+      v-if="keyboardOpen"
+      ref="keyboardRef"
+      :pan-mode="panMode"
+      :zoom="vpZoom"
+      :initial-mode="keyboardMode"
+      @close="closeKeyboard"
+      @mode-change="onKeyboardModeChange"
+      @key="sendKeyEvent"
+      @combo="sendCombo"
+      @type-text="sendTextRaw"
+      @toggle-pan="togglePanMode"
+      @zoom-step="onZoomStep"
+      @reset-viewport="onResetViewport"
+    />
 
     <!-- Perf HUD -->
     <div class="perf-hud mono" @click="drawerOpen = !drawerOpen">
@@ -743,7 +1185,9 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .remote-root { position: relative; width: 100%; height: 100%; background: #000; overflow: hidden; user-select: none; }
-.remote-video { width: 100%; height: 100%; object-fit: contain; display: block; }
+.touch-stage { position: absolute; inset: 0; overflow: hidden; touch-action: none; }
+.video-transform { width: 100%; height: 100%; transform-origin: center center; will-change: transform; }
+.remote-video { width: 100%; height: 100%; object-fit: contain; display: block; pointer-events: auto; }
 .drop-overlay, .connecting-overlay {
   position: absolute; inset: 0; background: rgba(9, 9, 11, 0.86); color: #f4f4f5;
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; z-index: 40;
@@ -767,23 +1211,118 @@ onBeforeUnmount(() => {
 .tb-sep { width: 1px; height: 18px; background: rgba(255, 255, 255, 0.14); margin: 0 2px; }
 
 .perf-hud {
-  position: absolute; top: 10px; right: 10px; z-index: 22;
-  background: rgba(9, 9, 11, 0.82); color: #f4f4f5; border: 1px solid rgba(255, 255, 255, 0.2);
-  border-radius: 2px; padding: 5px 10px; display: flex; gap: 10px; font-size: 10.5px; cursor: pointer;
+  position: absolute; top: 8px; right: 8px; z-index: 22;
+  background: rgba(9, 9, 11, 0.78); color: #f4f4f5; border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 2px; padding: 4px 8px; display: flex; gap: 8px; font-size: 10px; cursor: pointer;
 }
 
-.float-ball {
-  position: absolute; left: 12px; top: 50%; transform: translateY(-50%); z-index: 28;
-  width: 44px; height: 44px; border-radius: 2px; background: #f4f4f5; color: #09090b;
-  border: 1px solid #09090b; font-size: 10px; font-weight: 800;
+/* Mobile UU-style vertical floating dock */
+.m-dock {
+  position: fixed;
+  left: 6px;
+  transform: translateY(-50%);
+  z-index: 32;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  background: rgba(12, 12, 15, 0.82);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.26);
+  border-radius: 4px;
+  padding: 3px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  touch-action: none;
 }
+.m-dock-grip {
+  height: 22px;
+  border-radius: 2px;
+  font-size: 10px;
+  color: #d4d4d8;
+  background: rgba(255, 255, 255, 0.08);
+  display: grid;
+  place-items: center;
+}
+.m-dock-btn {
+  width: 44px;
+  height: 40px;
+  border-radius: 2px;
+  color: #e4e4e7;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  font-size: 9.5px;
+  font-weight: 600;
+  border: 1px solid transparent;
+}
+.m-dock-btn.active {
+  background: #f4f4f5;
+  color: #09090b;
+  border-color: #f4f4f5;
+}
+
 .float-menu {
-  position: absolute; left: 64px; top: 50%; transform: translateY(-50%); z-index: 28;
-  background: rgba(16, 16, 19, 0.96); border: 1px solid rgba(255, 255, 255, 0.28); border-radius: 2px;
-  padding: 8px; display: grid; grid-template-columns: repeat(3, 68px); gap: 6px;
+  position: fixed;
+  left: 58px;
+  transform: translateY(-50%);
+  z-index: 34;
+  background: rgba(14, 14, 18, 0.96);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  border-radius: 4px;
+  padding: 8px;
+  display: grid;
+  grid-template-columns: repeat(3, 68px);
+  gap: 6px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.58);
 }
-.fm-item { padding: 7px 4px; border-radius: 2px; border: 1px solid rgba(255, 255, 255, 0.16); color: #e4e4e7; font-size: 11px; }
+.fm-item {
+  padding: 8px 4px;
+  border-radius: 2px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #e4e4e7;
+  font-size: 11px;
+  text-align: center;
+}
 .fm-item.active { background: #f4f4f5; color: #09090b; font-weight: 700; }
+.fm-item.danger { border-color: rgba(255, 255, 255, 0.45); color: #fff; }
+
+.vp-reset-chip {
+  position: fixed;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 32;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 2px;
+  background: rgba(244, 244, 245, 0.92);
+  color: #09090b;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.gesture-hint {
+  position: fixed;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 26;
+  background: rgba(12, 12, 15, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.26);
+  color: #f4f4f5;
+  padding: 6px 12px;
+  border-radius: 2px;
+  font-size: 10.5px;
+  white-space: nowrap;
+  max-width: 92vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 
 .side-drawer {
   position: absolute; top: 0; right: 0; bottom: 0; width: min(320px, 92vw);
@@ -798,6 +1337,4 @@ onBeforeUnmount(() => {
 .file-list { flex: 1; overflow-y: auto; border: 1px solid var(--line); background: var(--bg-0); }
 .file-row { display: flex; justify-content: space-between; align-items: center; padding: 7px 9px; border-bottom: 1px solid var(--line); font-size: 12px; cursor: pointer; }
 .file-row:hover { background: var(--bg-2); }
-.file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; margin-right: 6px; }
-.task-list { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 6px; display: flex; flex-direction: column; gap: 4px; }
 </style>

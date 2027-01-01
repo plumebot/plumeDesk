@@ -71,6 +71,7 @@ type FileConfig struct {
 	TLSMode            string          `json:"tls_mode,omitempty"`
 	Domain             string          `json:"domain,omitempty"`
 	CertDir            string          `json:"cert_dir,omitempty"`
+	EnableWeb          bool            `json:"enable_web,omitempty"`
 	TURNPort           int             `json:"turn_port,omitempty"`
 	TURNMinPort        int             `json:"turn_min_port,omitempty"`
 	TURNMaxPort        int             `json:"turn_max_port,omitempty"`

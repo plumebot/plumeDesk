@@ -38,9 +38,10 @@ interface WailsAppBinding {
 
 interface AndroidBridge {
   getVersion?: () => string;
-  setOrientation?: (mode: 'landscape' | 'portrait') => void;
+  setOrientation?: (mode: 'landscape' | 'portrait' | 'portrait_lock' | 'auto') => void;
   setImmersive?: (enabled: boolean) => void;
   setKeepScreenOn?: (enabled: boolean) => void;
+  hideSoftKeyboard?: () => void;
   trustCertHost?: (host: string, allow: boolean) => void;
   downloadAndInstallAPK?: (url: string, sha256: string) => void;
   openExternal?: (url: string) => void;
@@ -63,6 +64,7 @@ declare global {
     PlumeAndroid?: AndroidBridge;
     __plumeOnUpdateProgress?: (evt: UpdateProgressEvent) => void;
     __plumeOnBackPressed?: () => boolean;
+    __plumeOnImeHeight?: (heightPx: number) => void;
   }
 }
 
@@ -86,7 +88,7 @@ export async function getAppVersion(): Promise<string> {
       return window.PlumeAndroid.getVersion();
     } catch {}
   }
-  return '1.0.0';
+  return '0.1.2';
 }
 
 export function minimizeWindow(): void {
@@ -193,6 +195,14 @@ export function setRemoteMobileMode(active: boolean): void {
     window.PlumeAndroid.setImmersive?.(active);
     window.PlumeAndroid.setKeepScreenOn?.(active);
   }
+}
+
+export function setAndroidOrientation(mode: 'landscape' | 'portrait' | 'portrait_lock' | 'auto'): void {
+  window.PlumeAndroid?.setOrientation?.(mode);
+}
+
+export function hideAndroidSoftKeyboard(): void {
+  window.PlumeAndroid?.hideSoftKeyboard?.();
 }
 
 export async function trustCertHost(serverUrl: string, allow: boolean): Promise<void> {

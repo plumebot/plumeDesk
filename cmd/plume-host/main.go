@@ -49,7 +49,7 @@ func main() {
 		return
 	}
 
-	host.SetProcessDPIAware()
+	dpiMode := host.SetProcessDPIAware()
 
 	serverURL := flag.String("server", "ws://127.0.0.1:8443/ws", "Signaling WebSocket URL")
 	password := flag.String("password", "", "Server access password or host token (or PLUME_PASSWORD env)")
@@ -70,6 +70,9 @@ func main() {
 	testAudio := flag.Bool("test-audio", false, "Initialize WASAPI loopback + Opus encoder, probe 1s of audio, and exit")
 	testGamepad := flag.Bool("test-gamepad", false, "Probe ViGEmBus virtual Xbox 360 gamepad driver and exit")
 	flag.Parse()
+
+	vx, vy, vw, vh, sysMons := host.VirtualScreenInfo()
+	log.Printf("[host] dpi=%s virtual=(%d,%d %dx%d) sysMons=%d", dpiMode, vx, vy, vw, vh, sysMons)
 
 	if *worker {
 		if err := host.SyncInputDesktop(); err != nil {

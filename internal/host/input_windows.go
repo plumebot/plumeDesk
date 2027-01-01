@@ -17,6 +17,8 @@ var (
 	procGetSystemMetrics    = user32.NewProc("GetSystemMetrics")
 	procSetDPIAwarenessCtx  = user32.NewProc("SetProcessDpiAwarenessContext")
 	procSetProcessDPIAware  = user32.NewProc("SetProcessDPIAware")
+	shcore                  = windows.NewLazySystemDLL("shcore.dll")
+	procSetProcessDpiAware  = shcore.NewProc("SetProcessDpiAwareness")
 	procOpenClip            = user32.NewProc("OpenClipboard")
 	procCloseClip           = user32.NewProc("CloseClipboard")
 	procEmptyClip           = user32.NewProc("EmptyClipboard")
@@ -59,20 +61,51 @@ const (
 	smYVirtualScreen  = 77
 	smCXVirtualScreen = 78
 	smCYVirtualScreen = 79
+	smCMonitors       = 80
 )
 
-// SetProcessDPIAware enables per-monitor DPI awareness (v2) so coordinates match physical pixels.
-func SetProcessDPIAware() {
+// SetProcessDPIAware enables per-monitor DPI awareness (v2) so coordinates match physical pixels
+// and returns the active awareness mode string for diagnostics.
+func SetProcessDPIAware() string {
 	if procSetDPIAwarenessCtx.Find() == nil {
 		// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
 		ctx := ^uintptr(3)
 		if r, _, _ := procSetDPIAwarenessCtx.Call(ctx); r != 0 {
-			return
+			return "per-monitor-v2"
+		}
+	}
+	if procSetProcessDpiAware.Find() == nil {
+		// PROCESS_PER_MONITOR_DPI_AWARE = 2
+		if r, _, _ := procSetProcessDpiAware.Call(2); r == 0 {
+			return "per-monitor"
 		}
 	}
 	if procSetProcessDPIAware.Find() == nil {
-		_, _, _ = procSetProcessDPIAware.Call()
+		if r, _, _ := procSetProcessDPIAware.Call(); r != 0 {
+			return "system"
+		}
 	}
+	return "unaware"
+}
+
+// VirtualScreenInfo returns the Win32 virtual desktop bounds and monitor count (SM_CMONITORS).
+func VirtualScreenInfo() (vx, vy, vw, vh, monCount int) {
+	vx = getSystemMetric(smXVirtualScreen)
+	vy = getSystemMetric(smYVirtualScreen)
+	vw = getSystemMetric(smCXVirtualScreen)
+	vh = getSystemMetric(smCYVirtualScreen)
+	monCount = getSystemMetric(smCMonitors)
+	return
+}
+
+func resolveEffectiveMonCount(reportedMonCount, sysMonCount int) int {
+	if sysMonCount > 1 {
+		return sysMonCount
+	}
+	if sysMonCount == 1 {
+		return 1
+	}
+	return reportedMonCount
 }
 
 // On amd64 Windows, INPUT is 40 bytes (4-byte type + 4-byte pad + 32-byte union).
@@ -132,6 +165,7 @@ type InputInjector struct {
 	monTop    int
 	monWidth  int
 	monHeight int
+	monCount  int
 }
 
 func NewInputInjector() *InputInjector {
@@ -140,48 +174,90 @@ func NewInputInjector() *InputInjector {
 	}
 }
 
-// SetMonitorRect sets the physical desktop bounds of the currently captured monitor.
-func (i *InputInjector) SetMonitorRect(left, top, width, height int) {
+// SetMonitorRect sets the physical desktop bounds and attached monitor count for the captured monitor.
+func (i *InputInjector) SetMonitorRect(left, top, width, height, count int) {
 	i.mu.Lock()
 	i.monLeft = left
 	i.monTop = top
 	i.monWidth = width
 	i.monHeight = height
+	i.monCount = count
 	i.mu.Unlock()
+}
+
+func mapNormToVirtualDesktop(xNorm, yNorm uint16, ml, mt, mw, mh, vx, vy, vw, vh, monCount int) (int32, int32) {
+	if monCount == 1 || mw <= 1 || mh <= 1 || vw <= 1 || vh <= 1 {
+		return int32(xNorm), int32(yNorm)
+	}
+	px := float64(ml) + (float64(xNorm)/65535.0)*float64(mw-1)
+	py := float64(mt) + (float64(yNorm)/65535.0)*float64(mh-1)
+	nx := ((px - float64(vx)) / float64(vw-1)) * 65535.0
+	ny := ((py - float64(vy)) / float64(vh-1)) * 65535.0
+	if nx < 0 {
+		nx = 0
+	} else if nx > 65535 {
+		nx = 65535
+	}
+	if ny < 0 {
+		ny = 0
+	} else if ny > 65535 {
+		ny = 65535
+	}
+	return int32(nx + 0.5), int32(ny + 0.5)
+}
+
+func mapScreenToMonitorNorm(screenX, screenY int32, ml, mt, mw, mh, vx, vy, vw, vh, monCount int) (uint16, uint16, bool) {
+	originX, originY, spanW, spanH := ml, mt, mw, mh
+	if monCount == 1 && vw > 1 && vh > 1 {
+		originX, originY, spanW, spanH = vx, vy, vw, vh
+	}
+	if spanW <= 1 || spanH <= 1 {
+		return 0, 0, false
+	}
+	sx := int(screenX)
+	sy := int(screenY)
+	inside := sx >= originX && sx < originX+spanW && sy >= originY && sy < originY+spanH
+	nx := (float64(sx-originX) / float64(spanW-1)) * 65535.0
+	ny := (float64(sy-originY) / float64(spanH-1)) * 65535.0
+	if nx < 0 {
+		nx = 0
+	} else if nx > 65535 {
+		nx = 65535
+	}
+	if ny < 0 {
+		ny = 0
+	} else if ny > 65535 {
+		ny = 65535
+	}
+	return uint16(nx + 0.5), uint16(ny + 0.5), inside
+}
+
+// ScreenToMonitorNorm converts physical screen coordinates into normalized [0..65535] coordinates
+// relative to the currently captured monitor. The bool indicates whether the point lies inside it.
+func (i *InputInjector) ScreenToMonitorNorm(screenX, screenY int32) (uint16, uint16, bool) {
+	i.mu.Lock()
+	ml, mt, mw, mh, mc := i.monLeft, i.monTop, i.monWidth, i.monHeight, i.monCount
+	i.mu.Unlock()
+
+	vx := getSystemMetric(smXVirtualScreen)
+	vy := getSystemMetric(smYVirtualScreen)
+	vw := getSystemMetric(smCXVirtualScreen)
+	vh := getSystemMetric(smCYVirtualScreen)
+	effCount := resolveEffectiveMonCount(mc, getSystemMetric(smCMonitors))
+	return mapScreenToMonitorNorm(screenX, screenY, ml, mt, mw, mh, vx, vy, vw, vh, effCount)
 }
 
 func (i *InputInjector) MoveAbs(xNorm, yNorm uint16) {
 	i.mu.Lock()
-	ml, mt, mw, mh := i.monLeft, i.monTop, i.monWidth, i.monHeight
+	ml, mt, mw, mh, mc := i.monLeft, i.monTop, i.monWidth, i.monHeight, i.monCount
 	i.mu.Unlock()
 
-	dx := int32(xNorm)
-	dy := int32(yNorm)
-
-	if mw > 0 && mh > 0 {
-		vx := getSystemMetric(smXVirtualScreen)
-		vy := getSystemMetric(smYVirtualScreen)
-		vw := getSystemMetric(smCXVirtualScreen)
-		vh := getSystemMetric(smCYVirtualScreen)
-		if vw > 1 && vh > 1 {
-			px := float64(ml) + (float64(xNorm)/65535.0)*float64(mw-1)
-			py := float64(mt) + (float64(yNorm)/65535.0)*float64(mh-1)
-			nx := ((px - float64(vx)) / float64(vw-1)) * 65535.0
-			ny := ((py - float64(vy)) / float64(vh-1)) * 65535.0
-			if nx < 0 {
-				nx = 0
-			} else if nx > 65535 {
-				nx = 65535
-			}
-			if ny < 0 {
-				ny = 0
-			} else if ny > 65535 {
-				ny = 65535
-			}
-			dx = int32(nx + 0.5)
-			dy = int32(ny + 0.5)
-		}
-	}
+	vx := getSystemMetric(smXVirtualScreen)
+	vy := getSystemMetric(smYVirtualScreen)
+	vw := getSystemMetric(smCXVirtualScreen)
+	vh := getSystemMetric(smCYVirtualScreen)
+	effCount := resolveEffectiveMonCount(mc, getSystemMetric(smCMonitors))
+	dx, dy := mapNormToVirtualDesktop(xNorm, yNorm, ml, mt, mw, mh, vx, vy, vw, vh, effCount)
 
 	sendMouse(mouseInput{
 		dx:      dx,

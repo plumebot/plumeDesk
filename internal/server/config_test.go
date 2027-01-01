@@ -63,10 +63,11 @@ func TestRFC6238TOTP(t *testing.T) {
 func TestFileConfigRoundTrip(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "config.json")
 	in := FileConfig{
-		Listen:       ":8443",
-		PasswordHash: "$2a$10$examplehash",
-		TOTPSecret:   "JBSWY3DPEHPK3PXP",
-		TLSMode:      "selfsigned",
+		Listen:          ":8443",
+		PasswordHash:    "$2a$10$examplehash",
+		TOTPSecret:      "JBSWY3DPEHPK3PXP",
+		TLSMode:         "selfsigned",
+		EnableWeb:       true,
 		TURNPort:        3478,
 		TURNMinPort:     49160,
 		TURNMaxPort:     49259,
@@ -83,8 +84,22 @@ func TestFileConfigRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadFileConfig: %v", err)
 	}
-	if out.Listen != ":8443" || out.TURNMinPort != 49160 || out.TURNMaxPort != 49259 || len(out.TrustedProxyIPs) != 2 || out.RateLimit.MaxFailures != 3 || len(out.Devices) != 1 || out.Devices[0].MACAddress != "AA:BB:CC:DD:EE:FF" {
+	if out.Listen != ":8443" || !out.EnableWeb || out.TURNMinPort != 49160 || out.TURNMaxPort != 49259 || len(out.TrustedProxyIPs) != 2 || out.RateLimit.MaxFailures != 3 || len(out.Devices) != 1 || out.Devices[0].MACAddress != "AA:BB:CC:DD:EE:FF" {
 		t.Fatalf("config round-trip mismatch: %+v", out)
+	}
+}
+
+func TestEnsureZeroConfigDefaultEnableWebFalse(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "zero.json")
+	cfg, created, err := EnsureZeroConfig(p)
+	if err != nil {
+		t.Fatalf("EnsureZeroConfig: %v", err)
+	}
+	if !created {
+		t.Fatalf("expected config file to be created")
+	}
+	if cfg.EnableWeb {
+		t.Fatalf("expected EnableWeb to default to false")
 	}
 }
 

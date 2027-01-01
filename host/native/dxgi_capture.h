@@ -29,6 +29,8 @@ public:
     int Height() const { return out_height_; }
     int SrcWidth() const { return src_width_; }
     int SrcHeight() const { return src_height_; }
+    int DesktopWidth() const { return desktop_width_ > 0 ? desktop_width_ : src_width_; }
+    int DesktopHeight() const { return desktop_height_ > 0 ? desktop_height_ : src_height_; }
     int MonitorIndex() const { return monitor_index_; }
     int MonitorLeft() const { return monitor_left_; }
     int MonitorTop() const { return monitor_top_; }
@@ -70,6 +72,8 @@ private:
     int output_index_ = -1;
     int monitor_left_ = 0;
     int monitor_top_ = 0;
+    int desktop_width_ = 0;
+    int desktop_height_ = 0;
 
     int src_width_ = 0;
     int src_height_ = 0;

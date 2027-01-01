@@ -63,8 +63,8 @@ static void RefreshCachedInfo(CaptureCtx* ctx) {
     CaptureInfo info{};
     info.width = ctx->capturer.Width();
     info.height = ctx->capturer.Height();
-    info.src_width = ctx->capturer.SrcWidth();
-    info.src_height = ctx->capturer.SrcHeight();
+    info.src_width = ctx->capturer.DesktopWidth();
+    info.src_height = ctx->capturer.DesktopHeight();
     info.monitor_index = ctx->capturer.MonitorIndex();
     info.monitor_left = ctx->capturer.MonitorLeft();
     info.monitor_top = ctx->capturer.MonitorTop();
@@ -148,6 +148,20 @@ PLUME_API int32_t CaptureNextFrame(void* raw_ctx, uint8_t* out_buf, int32_t max_
         ctx->req_codec = ctx->encoder.ActiveCodec();
         RefreshCachedInfo(ctx);
         want_idr = true;
+    } else {
+        bool meta_changed = false;
+        {
+            std::lock_guard<std::mutex> ilock(ctx->info_mu);
+            meta_changed =
+                ctx->cached_info.src_width != ctx->capturer.DesktopWidth() ||
+                ctx->cached_info.src_height != ctx->capturer.DesktopHeight() ||
+                ctx->cached_info.monitor_left != ctx->capturer.MonitorLeft() ||
+                ctx->cached_info.monitor_top != ctx->capturer.MonitorTop() ||
+                ctx->cached_info.monitor_count != static_cast<int32_t>(ctx->capturer.Monitors().size());
+        }
+        if (meta_changed) {
+            RefreshCachedInfo(ctx);
+        }
     }
 
     bool should_encode = false;
@@ -219,6 +233,22 @@ PLUME_API int32_t CaptureUpdateConfig(void* raw_ctx, const CaptureConfig* cfg) {
     int32_t new_codec = (cfg->codec == PLUME_CODEC_H265) ? PLUME_CODEC_H265 : PLUME_CODEC_H264;
     bool display_changed = (new_mon != ctx->monitor_index) || (new_w != ctx->req_width) || (new_h != ctx->req_height);
     bool codec_changed = (new_codec != ctx->req_codec);
+
+    if (!display_changed) {
+        auto mons = ScreenCapturer::EnumerateMonitors();
+        std::lock_guard<std::mutex> ilock(ctx->info_mu);
+        if (static_cast<int32_t>(mons.size()) != ctx->cached_info.monitor_count) {
+            display_changed = true;
+        } else if (new_mon >= 0 && new_mon < static_cast<int32_t>(mons.size())) {
+            const MonitorEntry& m = mons[new_mon];
+            if (m.left != ctx->cached_info.monitor_left ||
+                m.top != ctx->cached_info.monitor_top ||
+                m.width != ctx->cached_info.src_width ||
+                m.height != ctx->cached_info.src_height) {
+                display_changed = true;
+            }
+        }
+    }
 
     if (display_changed) {
         int old_w = ctx->capturer.Width();

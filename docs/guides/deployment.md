@@ -82,8 +82,9 @@ curl -k https://remote.example.com/healthz
 仓库已提供 [plume-server.service](../../deploy/plume-server.service) 与 [config.example.json](../../deploy/config.example.json)。
 
 ```bash
-# 1. 安装二进制与配置目录
+# 1. 安装二进制与配置目录（并建立 plumedesk 快捷软链）
 sudo install -m 0755 ./plume-server /usr/local/bin/plume-server
+sudo ln -sf /usr/local/bin/plume-server /usr/local/bin/plumedesk
 sudo mkdir -p /etc/plumedesk /var/lib/plumedesk/certs /var/log/plumedesk
 
 # 2. 复制并编辑配置文件
@@ -100,6 +101,32 @@ sudo systemctl enable --now plume-server
 sudo systemctl status plume-server
 sudo journalctl -u plume-server -f
 ```
+
+#### CLI 一键更新服务端（默认开启国内加速）
+
+安装 `plumedesk` 软链后，可直接使用 `plumedesk update` 一键拉取最新服务端、校验 SHA-256、原子替换二进制并自动重启 `systemd` 服务（也可以用 `plume-server update`）：
+
+```bash
+# 默认从稳定版一键更新（自动依次尝试国内加速源，失败回退直连 GitHub）
+sudo plumedesk update
+
+# 仅检查是否有新版本，不执行下载替换
+plumedesk update -check
+
+# 更新到 main 分支最新构建
+sudo plumedesk update -channel main
+
+# 关闭国内加速，直接连接 GitHub
+sudo plumedesk update -no-cn
+
+# 使用自定义 HTTPS 加速前缀
+sudo plumedesk update -mirror https://gh-proxy.com/
+
+# 查看当前服务端版本
+plumedesk version
+```
+
+> 若通过 `plume-server` 首次执行更新，程序会在同目录自动尝试创建 `plumedesk -> plume-server` 软链。Docker 容器环境执行更新后需重启容器（如 `docker restart plume-server`）使新版本生效。
 
 `plume-server.service` 内置了以下关键配置：
 - `AmbientCapabilities=CAP_NET_BIND_SERVICE` 与 `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`：支持监听低端口 `443`。

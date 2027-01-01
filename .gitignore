@@ -15,7 +15,17 @@ clients/pc/assets/*
 clients/android/app/src/main/assets/www/*
 !clients/android/app/src/main/assets/www/.gitkeep
 clients/android/.gradle/
+clients/android/.kotlin/
 clients/android/app/build/
 clients/android/local.properties
 *.keystore
 *.jks
+out/
+*.apk
+*.zip
+*.tmp
+*.bak
+.env
+.env.*
+*.token
+config.json

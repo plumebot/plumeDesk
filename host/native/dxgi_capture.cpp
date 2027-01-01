@@ -94,11 +94,28 @@ std::vector<MonitorEntry> ScreenCapturer::EnumerateMonitors() {
         factory->Release();
     }
 
-    std::vector<MonitorEntry> result = !hw_entries.empty() ? std::move(hw_entries) : std::move(sw_entries);
-    if (result.empty()) {
-        EnumMonCtx ctx;
-        EnumDisplayMonitors(nullptr, nullptr, Win32MonitorEnumProc, reinterpret_cast<LPARAM>(&ctx));
-        result = std::move(ctx.entries);
+    auto contains_rect = [](const std::vector<MonitorEntry>& list, const MonitorEntry& e) {
+        for (const auto& x : list) {
+            if (x.left == e.left && x.top == e.top && x.width == e.width && x.height == e.height) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    std::vector<MonitorEntry> result = std::move(hw_entries);
+    for (auto& sw : sw_entries) {
+        if (!contains_rect(result, sw)) {
+            result.push_back(std::move(sw));
+        }
+    }
+
+    EnumMonCtx ctx;
+    EnumDisplayMonitors(nullptr, nullptr, Win32MonitorEnumProc, reinterpret_cast<LPARAM>(&ctx));
+    for (auto& wm : ctx.entries) {
+        if (wm.width > 0 && wm.height > 0 && !contains_rect(result, wm)) {
+            result.push_back(std::move(wm));
+        }
     }
 
     if (result.empty()) {
@@ -200,6 +217,8 @@ void ScreenCapturer::Shutdown() {
     nv12_.clear();
     src_width_ = 0;
     src_height_ = 0;
+    desktop_width_ = 0;
+    desktop_height_ = 0;
     out_width_ = 0;
     out_height_ = 0;
     has_frame_ = false;
@@ -314,6 +333,27 @@ bool ScreenCapturer::RecreateDuplication() {
     if (SUCCEEDED(output->GetDesc(&odesc))) {
         monitor_left_ = odesc.DesktopCoordinates.left;
         monitor_top_ = odesc.DesktopCoordinates.top;
+        desktop_width_ = odesc.DesktopCoordinates.right - odesc.DesktopCoordinates.left;
+        desktop_height_ = odesc.DesktopCoordinates.bottom - odesc.DesktopCoordinates.top;
+    }
+
+    monitors_ = EnumerateMonitors();
+    bool matched_mon = false;
+    for (const auto& m : monitors_) {
+        if (m.adapter_index == adapter_index_ && m.output_index == output_index_) {
+            monitor_index_ = m.index;
+            matched_mon = true;
+            break;
+        }
+    }
+    if (!matched_mon) {
+        for (const auto& m : monitors_) {
+            if (m.left == monitor_left_ && m.top == monitor_top_ &&
+                m.width == desktop_width_ && m.height == desktop_height_) {
+                monitor_index_ = m.index;
+                break;
+            }
+        }
     }
 
     IDXGIOutput1* output1 = nullptr;
@@ -530,13 +570,17 @@ bool ScreenCapturer::InitGDI(int target_width, int target_height) {
         const MonitorEntry& mon = monitors_[monitor_index_];
         monitor_left_ = mon.left;
         monitor_top_ = mon.top;
+        desktop_width_ = mon.width;
+        desktop_height_ = mon.height;
         src_width_ = mon.width & ~1;
         src_height_ = mon.height & ~1;
     } else {
         monitor_left_ = 0;
         monitor_top_ = 0;
-        src_width_ = GetSystemMetrics(SM_CXSCREEN) & ~1;
-        src_height_ = GetSystemMetrics(SM_CYSCREEN) & ~1;
+        desktop_width_ = GetSystemMetrics(SM_CXSCREEN);
+        desktop_height_ = GetSystemMetrics(SM_CYSCREEN);
+        src_width_ = desktop_width_ & ~1;
+        src_height_ = desktop_height_ & ~1;
     }
     if (src_width_ <= 0 || src_height_ <= 0) return false;
 

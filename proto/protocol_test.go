@@ -113,6 +113,19 @@ func TestSignalAndCtrlJSON(t *testing.T) {
 		t.Fatalf("ctrl mismatch: %+v", gotCtrl)
 	}
 
+	mv := CtrlMsg{Type: CtrlMouseMove, X: &x, Y: &y}
+	raw, err = json.Marshal(mv)
+	if err != nil {
+		t.Fatalf("marshal mouse_move: %v", err)
+	}
+	var gotMv CtrlMsg
+	if err := json.Unmarshal(raw, &gotMv); err != nil {
+		t.Fatalf("unmarshal mouse_move: %v", err)
+	}
+	if gotMv.Type != CtrlMouseMove || gotMv.X == nil || *gotMv.X != 1000 || gotMv.Y == nil || *gotMv.Y != 2000 {
+		t.Fatalf("mouse_move mismatch: %+v", gotMv)
+	}
+
 	monIdx, scaleH, abrOn := 1, 1080, true
 	audioOn, audioAvail := true, true
 	hevcAvail, padAvail, padActive, padIdx := true, true, true, 1

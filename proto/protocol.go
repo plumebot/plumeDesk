@@ -180,6 +180,7 @@ type CtrlMsg struct {
 // Reliable control channel message types.
 const (
 	CtrlMouseBtn          = "mouse_btn"
+	CtrlMouseMove         = "mouse_move"
 	CtrlKey               = "key"
 	CtrlMode              = "mode"
 	CtrlDisplay           = "display"

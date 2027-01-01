@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,7 +37,80 @@ func resolveDefaultConfigPath() string {
 	return "./data/config.json"
 }
 
+func printCLIUsage() {
+	fmt.Printf(`PlumeDesk Server (%s)
+
+用法:
+  plumedesk update [参数]      一键更新服务端（默认开启国内 GitHub 加速）
+  plumedesk version            查看当前服务端版本与平台
+  plumedesk help               显示此帮助信息
+  plume-server [服务参数]      启动信令与 TURN 服务端
+
+常用更新示例:
+  sudo plumedesk update                 # 默认从稳定版一键更新（自动国内加速 + 重启 systemd 服务）
+  sudo plumedesk update -channel main   # 更新到 main 分支最新构建
+  plumedesk update -check               # 仅检查是否有新版本，不执行替换
+  sudo plumedesk update -no-cn          # 关闭国内加速，直连 GitHub
+  sudo plumedesk update -mirror URL     # 使用自定义 HTTPS 加速前缀
+  sudo plumedesk update -force          # 强制重新下载并覆盖当前版本
+  sudo plumedesk update -service NAME   # 指定要重启的 systemd 服务名（默认 plume-server）
+`, Version)
+}
+
+func runUpdateCommand(args []string) {
+	fs := flag.NewFlagSet("update", flag.ExitOnError)
+	channel := fs.String("channel", "stable", "更新通道: stable | main")
+	checkOnly := fs.Bool("check", false, "仅检查新版本，不执行下载替换")
+	force := fs.Bool("force", false, "强制重新下载并覆盖当前版本")
+	noCN := fs.Bool("no-cn", false, "关闭国内 GitHub 加速，直连下载")
+	mirror := fs.String("mirror", "", "自定义 HTTPS 国内加速前缀（如 https://gh-proxy.com/）")
+	defaultRepo := strings.TrimSpace(os.Getenv("PLUME_UPDATE_REPO"))
+	if defaultRepo == "" {
+		defaultRepo = server.DefaultUpdateRepo
+	}
+	repo := fs.String("repo", defaultRepo, "GitHub 仓库（owner/repo）")
+	serviceName := fs.String("service", "plume-server", "需要自动重启的 systemd 服务名")
+	noRestart := fs.Bool("no-restart", false, "仅更新二进制文件，不自动重启服务")
+	target := fs.String("target", "", "目标二进制路径（留空自动解析当前运行文件）")
+	_ = fs.Parse(args)
+
+	if _, err := server.RunSelfUpdate(server.UpdateOptions{
+		Repo:           *repo,
+		Channel:        *channel,
+		CNAccel:        !*noCN,
+		CustomMirror:   *mirror,
+		CurrentVersion: Version,
+		TargetPath:     *target,
+		CheckOnly:      *checkOnly,
+		Force:          *force,
+		ServiceName:    *serviceName,
+		NoRestart:      *noRestart,
+		Out:            os.Stdout,
+	}); err != nil {
+		fmt.Fprintf(os.Stderr, "[update] 更新失败: %v\n", err)
+		os.Exit(1)
+	}
+}
+
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "update":
+			runUpdateCommand(os.Args[2:])
+			return
+		case "version", "-version", "--version":
+			exe, _ := os.Executable()
+			fmt.Printf("PlumeDesk Server %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
+			if exe != "" {
+				fmt.Printf("Executable: %s\n", exe)
+			}
+			return
+		case "help":
+			printCLIUsage()
+			return
+		}
+	}
+
 	configPath := flag.String("config", "", "Path to JSON config file (auto-initializes zero-config file when omitted)")
 	listen := flag.String("listen", ":8443", "HTTP/HTTPS listen address")
 	serverName := flag.String("server-name", "", "Display name for this server (or PLUME_SERVER_NAME env)")
@@ -49,6 +123,7 @@ func main() {
 	tlsMode := flag.String("tls-mode", "off", "TLS mode: off | selfsigned | autocert")
 	domain := flag.String("domain", "", "Domain for autocert mode")
 	certDir := flag.String("cert-dir", "./certs", "Cache directory for autocert certificates")
+	enableWeb := flag.Bool("enable-web", false, "Serve embedded Web/PWA frontend on / (default false: API/WS only)")
 	turnPort := flag.Int("turn-port", 3478, "Embedded STUN/TURN UDP+TCP port")
 	turnMinPort := flag.Int("turn-min-port", server.DefaultTURNMinPort, "Embedded TURN UDP relay min port")
 	turnMaxPort := flag.Int("turn-max-port", server.DefaultTURNMaxPort, "Embedded TURN UDP relay max port")
@@ -135,6 +210,9 @@ func main() {
 		if !explicit["cert-dir"] && fileCfg.CertDir != "" {
 			*certDir = fileCfg.CertDir
 		}
+		if !explicit["enable-web"] && fileCfg.EnableWeb {
+			*enableWeb = true
+		}
 		if !explicit["turn-port"] && fileCfg.TURNPort > 0 {
 			*turnPort = fileCfg.TURNPort
 		}
@@ -171,6 +249,14 @@ func main() {
 	if !explicit["domain"] {
 		if v := strings.TrimSpace(os.Getenv("PLUME_DOMAIN")); v != "" {
 			*domain = v
+		}
+	}
+	if !explicit["enable-web"] {
+		switch strings.ToLower(strings.TrimSpace(os.Getenv("PLUME_ENABLE_WEB"))) {
+		case "1", "true", "yes":
+			*enableWeb = true
+		case "0", "false", "no":
+			*enableWeb = false
 		}
 	}
 	if !explicit["turn-public-ip"] {
@@ -330,12 +416,6 @@ func main() {
 		OnConfigChange:     onConfigChange,
 	})
 
-	subFS, err := web.StaticFS()
-	if err != nil {
-		log.Fatalf("[server] embedded web fs error: %v", err)
-	}
-	fileServer := http.FileServer(http.FS(subFS))
-
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", hub.ServeWS)
 	hub.RegisterAPI(mux, server.APIOptions{
@@ -345,24 +425,39 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		clean := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
-		if clean == "" || clean == "." {
-			fileServer.ServeHTTP(w, r)
-			return
+	if *enableWeb {
+		subFS, err := web.StaticFS()
+		if err != nil {
+			log.Fatalf("[server] embedded web fs error: %v", err)
 		}
-		if fi, statErr := fs.Stat(subFS, clean); statErr == nil && !fi.IsDir() {
-			fileServer.ServeHTTP(w, r)
-			return
-		}
-		// SPA fallback for client routes.
-		if !strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/ws" {
-			r.URL.Path = "/"
-			fileServer.ServeHTTP(w, r)
-			return
-		}
-		http.NotFound(w, r)
-	})
+		fileServer := http.FileServer(http.FS(subFS))
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			clean := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+			if clean == "" || clean == "." {
+				fileServer.ServeHTTP(w, r)
+				return
+			}
+			if fi, statErr := fs.Stat(subFS, clean); statErr == nil && !fi.IsDir() {
+				fileServer.ServeHTTP(w, r)
+				return
+			}
+			// SPA fallback for client routes.
+			if !strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/ws" {
+				r.URL.Path = "/"
+				fileServer.ServeHTTP(w, r)
+				return
+			}
+			http.NotFound(w, r)
+		})
+		log.Printf("[server] Web UI enabled on /")
+	} else {
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"web_ui_disabled","message":"Web UI is disabled; connect with PlumeDesk Android or PC client."}`))
+		})
+		log.Printf("[server] Web UI disabled (API/WS only; pass -enable-web or PLUME_ENABLE_WEB=true to enable)")
+	}
 
 	srv := &http.Server{
 		Addr:              *listen,

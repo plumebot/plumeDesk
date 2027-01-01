@@ -1,11 +1,21 @@
-// PC keyboard, mouse (absolute & pointer-lock relative) input mapping.
+// PC keyboard, mouse (absolute & pointer-lock relative) input mapping and video coordinate helpers.
 
-export function getVideoNormCoords(video, clientX, clientY) {
+export function getVideoDrawBox(video, fallbackSize = null) {
+  if (!video) return null;
   const rect = video.getBoundingClientRect();
   if (rect.width === 0 || rect.height === 0) return null;
 
-  const vw = video.videoWidth || rect.width;
-  const vh = video.videoHeight || rect.height;
+  let vw = video.videoWidth;
+  let vh = video.videoHeight;
+  if (!(vw > 0 && vh > 0)) {
+    if (fallbackSize && fallbackSize.width > 0 && fallbackSize.height > 0) {
+      vw = fallbackSize.width;
+      vh = fallbackSize.height;
+    } else {
+      vw = rect.width;
+      vh = rect.height;
+    }
+  }
   const videoAspect = vw / vh;
   const elemAspect = rect.width / rect.height;
 
@@ -22,11 +32,34 @@ export function getVideoNormCoords(video, clientX, clientY) {
     offX = (rect.width - drawW) / 2;
   }
 
-  const x = (clientX - rect.left - offX) / drawW;
-  const y = (clientY - rect.top - offY) / drawH;
+  return {
+    left: rect.left + offX,
+    top: rect.top + offY,
+    width: drawW,
+    height: drawH,
+  };
+}
+
+export function getVideoNormCoords(video, clientX, clientY, fallbackSize = null) {
+  const box = getVideoDrawBox(video, fallbackSize);
+  if (!box || box.width === 0 || box.height === 0) return null;
+
+  const x = (clientX - box.left) / box.width;
+  const y = (clientY - box.top) / box.height;
   return {
     x: Math.max(0, Math.min(1, x)),
     y: Math.max(0, Math.min(1, y)),
+  };
+}
+
+export function videoNormToClient(video, normX, normY, fallbackSize = null) {
+  const box = getVideoDrawBox(video, fallbackSize);
+  if (!box) return null;
+  const nx = Math.max(0, Math.min(1, normX));
+  const ny = Math.max(0, Math.min(1, normY));
+  return {
+    x: box.left + nx * box.width,
+    y: box.top + ny * box.height,
   };
 }
 
@@ -36,67 +69,137 @@ export class PCInputController {
     this.client = client;
     this.isActive = isActiveFn;
     this.onBeforePaste = opts.onBeforePaste || null;
+    this.getFallbackSize = opts.getFallbackSize || null;
+    this.disableMouse = Boolean(opts.disableMouse);
     this.pointerLocked = false;
     this.lastMoveTs = 0;
+    this.lastTouchTs = 0;
+    this._pendingMove = null;
+    this._moveTimer = null;
     this.pressedKeys = new Set();
     this.pressedButtons = new Set();
     this._abort = new AbortController();
     this._bind();
   }
 
+  _fallbackSize() {
+    return this.getFallbackSize ? this.getFallbackSize() : null;
+  }
+
+  _isSyntheticMouse() {
+    return this.lastTouchTs > 0 && performance.now() - this.lastTouchTs < 600;
+  }
+
+  _clearPendingMove() {
+    this._pendingMove = null;
+    if (this._moveTimer) {
+      clearTimeout(this._moveTimer);
+      this._moveTimer = null;
+    }
+  }
+
+  _flushMove() {
+    if (this._moveTimer) {
+      clearTimeout(this._moveTimer);
+      this._moveTimer = null;
+    }
+    if (!this._pendingMove || !this.isActive() || this.pointerLocked) {
+      this._pendingMove = null;
+      return;
+    }
+    const pt = this._pendingMove;
+    this._pendingMove = null;
+    this.lastMoveTs = performance.now();
+    this.client.sendMouseAbs(pt.x, pt.y);
+  }
+
+  _scheduleMoveFlush(x, y) {
+    this._pendingMove = { x, y };
+    if (this._moveTimer) return;
+    const elapsed = performance.now() - this.lastMoveTs;
+    const wait = Math.max(1, Math.ceil(8 - elapsed));
+    this._moveTimer = setTimeout(() => this._flushMove(), wait);
+  }
+
   _bind() {
     const v = this.video;
     const sig = { signal: this._abort.signal };
 
-    v.addEventListener('contextmenu', (e) => {
-      if (this.isActive()) e.preventDefault();
-    }, sig);
+    if (!this.disableMouse) {
+      window.addEventListener('touchstart', () => {
+        this.lastTouchTs = performance.now();
+      }, { passive: true, signal: this._abort.signal });
 
-    v.addEventListener('mousemove', (e) => {
-      if (!this.isActive()) return;
-      if (this.pointerLocked) {
-        this.client.sendMouseRel(e.movementX, e.movementY);
-        return;
-      }
-      const now = performance.now();
-      if (now - this.lastMoveTs < 8) return; // ~125Hz cap
-      this.lastMoveTs = now;
-      const pt = getVideoNormCoords(v, e.clientX, e.clientY);
-      if (pt) this.client.sendMouseAbs(pt.x, pt.y);
-    }, sig);
+      v.addEventListener('contextmenu', (e) => {
+        if (this.isActive()) e.preventDefault();
+      }, sig);
 
-    v.addEventListener('mousedown', (e) => {
-      if (!this.isActive()) return;
-      e.preventDefault();
-      this.pressedButtons.add(e.button);
-      if (this.pointerLocked) {
-        this.client.sendMouseBtn(e.button, true);
-        return;
-      }
-      const pt = getVideoNormCoords(v, e.clientX, e.clientY);
-      this.client.sendMouseBtn(e.button, true, pt?.x, pt?.y);
-    }, sig);
+      v.addEventListener('mouseenter', (e) => {
+        if (!this.isActive() || this._isSyntheticMouse() || this.pointerLocked) return;
+        const pt = getVideoNormCoords(v, e.clientX, e.clientY, this._fallbackSize());
+        if (pt) {
+          this._clearPendingMove();
+          this.lastMoveTs = performance.now();
+          this.client.sendMouseAbs(pt.x, pt.y);
+        }
+      }, sig);
 
-    window.addEventListener('mouseup', (e) => {
-      if (!this.pressedButtons.has(e.button) && !this.isActive()) return;
-      this.pressedButtons.delete(e.button);
-      if (this.pointerLocked) {
-        this.client.sendMouseBtn(e.button, false);
-        return;
-      }
-      const pt = getVideoNormCoords(v, e.clientX, e.clientY);
-      this.client.sendMouseBtn(e.button, false, pt?.x, pt?.y);
-    }, sig);
+      v.addEventListener('mousemove', (e) => {
+        if (!this.isActive() || this._isSyntheticMouse()) return;
+        if (this.pointerLocked) {
+          this._clearPendingMove();
+          this.client.sendMouseRel(e.movementX, e.movementY);
+          return;
+        }
+        const pt = getVideoNormCoords(v, e.clientX, e.clientY, this._fallbackSize());
+        if (!pt) return;
+        const now = performance.now();
+        if (now - this.lastMoveTs < 8) {
+          this._scheduleMoveFlush(pt.x, pt.y);
+          return;
+        }
+        this._clearPendingMove();
+        this.lastMoveTs = now;
+        this.client.sendMouseAbs(pt.x, pt.y);
+      }, sig);
 
-    v.addEventListener('wheel', (e) => {
-      if (!this.isActive()) return;
-      e.preventDefault();
-      const dy = e.deltaY > 0 ? -120 : e.deltaY < 0 ? 120 : 0;
-      const dx = e.deltaX > 0 ? 120 : e.deltaX < 0 ? -120 : 0;
-      this.client.sendMouseWheel(dx, dy);
-    }, { passive: false, signal: this._abort.signal });
+      v.addEventListener('mousedown', (e) => {
+        if (!this.isActive() || this._isSyntheticMouse()) return;
+        e.preventDefault();
+        this._clearPendingMove();
+        this.pressedButtons.add(e.button);
+        if (this.pointerLocked) {
+          this.client.sendMouseBtn(e.button, true);
+          return;
+        }
+        const pt = getVideoNormCoords(v, e.clientX, e.clientY, this._fallbackSize());
+        this.client.sendMouseBtn(e.button, true, pt?.x, pt?.y);
+      }, sig);
+
+      window.addEventListener('mouseup', (e) => {
+        if (this._isSyntheticMouse()) return;
+        if (!this.pressedButtons.has(e.button) && !this.isActive()) return;
+        this._clearPendingMove();
+        this.pressedButtons.delete(e.button);
+        if (this.pointerLocked) {
+          this.client.sendMouseBtn(e.button, false);
+          return;
+        }
+        const pt = getVideoNormCoords(v, e.clientX, e.clientY, this._fallbackSize());
+        this.client.sendMouseBtn(e.button, false, pt?.x, pt?.y);
+      }, sig);
+
+      v.addEventListener('wheel', (e) => {
+        if (!this.isActive()) return;
+        e.preventDefault();
+        const dy = e.deltaY > 0 ? -120 : e.deltaY < 0 ? 120 : 0;
+        const dx = e.deltaX > 0 ? 120 : e.deltaX < 0 ? -120 : 0;
+        this.client.sendMouseWheel(dx, dy);
+      }, { passive: false, signal: this._abort.signal });
+    }
 
     document.addEventListener('pointerlockchange', () => {
+      this._clearPendingMove();
       this.pointerLocked = document.pointerLockElement === this.video;
     }, sig);
 
@@ -132,6 +235,7 @@ export class PCInputController {
   }
 
   releaseAll() {
+    this._clearPendingMove();
     for (const code of this.pressedKeys) {
       this.client.sendKey(code, false);
     }
