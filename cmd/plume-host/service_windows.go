@@ -21,12 +21,12 @@ const (
 	maxServiceLogBytes   = 2 << 20 // 2 MiB
 )
 
-func initServiceFileLog() {
+func initRoleFileLog(fileName, tempFileName string) {
 	candidates := []string{}
 	if pd := strings.TrimSpace(os.Getenv("ProgramData")); pd != "" {
-		candidates = append(candidates, filepath.Join(pd, "PlumeDesk", "host-service.log"))
+		candidates = append(candidates, filepath.Join(pd, "PlumeDesk", fileName))
 	}
-	candidates = append(candidates, filepath.Join(os.TempDir(), "PlumeDesk-host-service.log"))
+	candidates = append(candidates, filepath.Join(os.TempDir(), tempFileName))
 
 	for _, p := range candidates {
 		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
@@ -42,6 +42,14 @@ func initServiceFileLog() {
 			return
 		}
 	}
+}
+
+func initServiceFileLog() {
+	initRoleFileLog("host-service.log", "PlumeDesk-host-service.log")
+}
+
+func initWorkerFileLog() {
+	initRoleFileLog("host-worker.log", "PlumeDesk-host-worker.log")
 }
 
 type plumeService struct {
@@ -190,10 +198,10 @@ func ensureSoftwareSASPolicy() error {
 	}
 	defer k.Close()
 	val, _, err := k.GetIntegerValue("SoftwareSASGeneration")
-	if err == nil && val != 0 {
+	if err == nil && (val&1) != 0 {
 		return nil
 	}
-	return k.SetDWordValue("SoftwareSASGeneration", 1)
+	return k.SetDWordValue("SoftwareSASGeneration", uint32(val|1))
 }
 
 func uninstallService() error {

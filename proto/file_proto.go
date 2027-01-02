@@ -54,19 +54,31 @@ type FileMsg struct {
 	Shortcuts []FileShortcut `json:"shortcuts,omitempty"`
 }
 
-// EncodeFileChunk packs a binary chunk frame as [id_len:1B][id_utf8][payload].
-func EncodeFileChunk(id string, payload []byte) ([]byte, error) {
+// EncodeFileChunkInto packs a binary chunk frame as [id_len:1B][id_utf8][payload]
+// into dst, reusing dst's backing array when it has sufficient capacity to avoid allocations.
+func EncodeFileChunkInto(dst []byte, id string, payload []byte) ([]byte, error) {
 	if len(id) == 0 || len(id) > 255 {
 		return nil, ErrInvalidFileChunk
 	}
-	out := make([]byte, 1+len(id)+len(payload))
-	out[0] = byte(len(id))
-	copy(out[1:], id)
-	copy(out[1+len(id):], payload)
-	return out, nil
+	need := 1 + len(id) + len(payload)
+	if cap(dst) >= need {
+		dst = dst[:need]
+	} else {
+		dst = make([]byte, need)
+	}
+	dst[0] = byte(len(id))
+	copy(dst[1:], id)
+	copy(dst[1+len(id):], payload)
+	return dst, nil
+}
+
+// EncodeFileChunk packs a binary chunk frame as [id_len:1B][id_utf8][payload].
+func EncodeFileChunk(id string, payload []byte) ([]byte, error) {
+	return EncodeFileChunkInto(nil, id, payload)
 }
 
 // DecodeFileChunk unpacks a binary chunk frame created by EncodeFileChunk.
+// Note: the returned payload slice shares backing memory with data.
 func DecodeFileChunk(data []byte) (string, []byte, error) {
 	if len(data) < 2 {
 		return "", nil, ErrInvalidFileChunk

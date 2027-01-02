@@ -9,6 +9,7 @@ struct IAudioClient;
 struct IAudioCaptureClient;
 struct tWAVEFORMATEX;
 struct OpusEncoder;
+class AudioEndpointNotifyClient;
 
 class AudioCapturer {
 public:
@@ -44,6 +45,7 @@ private:
     std::string device_name_;
 
     IMMDeviceEnumerator* enumerator_ = nullptr;
+    AudioEndpointNotifyClient* notify_client_ = nullptr;
     IMMDevice* device_ = nullptr;
     IAudioClient* client_ = nullptr;
     IAudioCaptureClient* capture_ = nullptr;
@@ -54,6 +56,9 @@ private:
     uint32_t src_rate_ = 48000;
     uint16_t src_channels_ = 2;
     uint16_t src_bits_ = 32;
+    uint16_t src_valid_bits_ = 32;
+    uint16_t src_block_align_ = 8;
+    uint32_t src_channel_mask_ = 0;
     bool src_is_float_ = true;
     bool started_ = false;
 

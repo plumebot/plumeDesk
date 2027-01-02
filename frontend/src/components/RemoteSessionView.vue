@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onBeforeUnmount, nextTick } from 'vue';
+import { ref, computed, defineAsyncComponent, onMounted, onBeforeUnmount, nextTick } from 'vue';
 import {
   Volume2,
   VolumeX,
@@ -55,8 +55,10 @@ import {
   isWindowForeground,
   onWindowForegroundChange,
 } from '@/bridge/native';
-import VirtualMousePad from './VirtualMousePad.vue';
-import MobileKeyboardPanel from './MobileKeyboardPanel.vue';
+import type MobileKeyboardPanelType from './MobileKeyboardPanel.vue';
+
+const VirtualMousePad = defineAsyncComponent(() => import('./VirtualMousePad.vue'));
+const MobileKeyboardPanel = defineAsyncComponent(() => import('./MobileKeyboardPanel.vue'));
 
 const props = defineProps<{
   client: InstanceType<typeof PlumeClient>;
@@ -72,7 +74,7 @@ const touchStageEl = ref<HTMLElement | null>(null);
 const videoEl = ref<HTMLVideoElement | null>(null);
 const cursorEl = ref<HTMLElement | null>(null);
 const padOverlayEl = ref<HTMLElement | null>(null);
-const keyboardRef = ref<InstanceType<typeof MobileKeyboardPanel> | null>(null);
+const keyboardRef = ref<InstanceType<typeof MobileKeyboardPanelType> | null>(null);
 
 // Inline Scheme A (CAD Reticle) SVG poster so Android WebView never shows its default gray play button.
 const PRECONNECT_POSTER_URL =
@@ -105,11 +107,37 @@ const PRECONNECT_POSTER_URL =
 const connecting = ref(true);
 const connectingText = ref('正在建立低延迟 WebRTC 连接...');
 let connectingFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+let connectTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+let disconnectedGraceTimer: ReturnType<typeof setTimeout> | null = null;
+function clearConnectTimeoutTimer() {
+  if (connectTimeoutTimer) {
+    clearTimeout(connectTimeoutTimer);
+    connectTimeoutTimer = null;
+  }
+}
+function clearDisconnectedGraceTimer() {
+  if (disconnectedGraceTimer) {
+    clearTimeout(disconnectedGraceTimer);
+    disconnectedGraceTimer = null;
+  }
+}
+function startConnectTimeout() {
+  clearConnectTimeoutTimer();
+  connectTimeoutTimer = setTimeout(() => {
+    connectTimeoutTimer = null;
+    if (connecting.value) {
+      toast('连接超时，请检查网络或重试');
+      disconnect();
+    }
+  }, 20000);
+}
 function markFrameReady() {
   if (connectingFallbackTimer) {
     clearTimeout(connectingFallbackTimer);
     connectingFallbackTimer = null;
   }
+  clearConnectTimeoutTimer();
+  clearDisconnectedGraceTimer();
   connecting.value = false;
   nextTick(() => touchCtrl?.syncCursorPosition());
 }
@@ -561,6 +589,8 @@ function changeCodec() {
   });
   connecting.value = true;
   connectingText.value = `正在协商 ${codec.value.toUpperCase()} 编码...`;
+  clearDisconnectedGraceTimer();
+  startConnectTimeout();
 }
 
 function toggleAudioMute() {
@@ -1212,7 +1242,7 @@ onMounted(async () => {
       shouldIgnoreMetaKeys: () => state.platform === 'pc' && !state.prefs.globalHotkeys,
       onBeforePaste: () => {
         if (!state.prefs.autoClip) return;
-        navigator.clipboard?.readText?.().then((t) => {
+        return navigator.clipboard?.readText?.().then((t) => {
           if (t && t !== lastClipText) {
             lastClipText = t;
             props.client.sendCtrl({ type: 'clipboard_set', text: t });
@@ -1262,7 +1292,7 @@ onMounted(async () => {
   physGamepad.setEnabled(state.prefs.physicalGamepad);
   physPadCount.value = physGamepad.connectedNames.length;
 
-  if (padOverlayEl.value) {
+  if (isTouch && padOverlayEl.value) {
     try {
       padManager = new VirtualGamepadManager(
         padOverlayEl.value,
@@ -1313,6 +1343,7 @@ onMounted(async () => {
 
   props.client.h.onCtrlOpen = () => {
     sendModeUpdate();
+    props.client.sendAudioEnabled(!audioMuted.value);
     if (getDevicePrivacyPref(props.device.device_id)) {
       privacyEnabled.value = true;
       props.client.sendCtrl({ type: 'privacy', privacy_enabled: true });
@@ -1320,14 +1351,25 @@ onMounted(async () => {
   };
   props.client.h.onTrack = onTrackFn;
   props.client.h.onRTCState = (st: string) => {
-    if (st === 'connecting') connectingText.value = '正在打洞直连 / 协商传输通道...';
-    else if (st === 'connected') {
+    if (st === 'connecting') {
+      connectingText.value = '正在打洞直连 / 协商传输通道...';
+    } else if (st === 'connected') {
+      clearDisconnectedGraceTimer();
       if (videoEl.value && videoEl.value.readyState >= 2) {
         markFrameReady();
       } else {
         scheduleFrameReadyFallback();
       }
-    } else if (st === 'disconnected') toast('网络波动，正在尝试恢复...');
+    } else if (st === 'disconnected') {
+      toast('网络波动，正在尝试恢复...');
+      if (!disconnectedGraceTimer) {
+        disconnectedGraceTimer = setTimeout(() => {
+          disconnectedGraceTimer = null;
+          toast('连接已中断');
+          disconnect();
+        }, 10000);
+      }
+    }
   };
   props.client.h.onStats = (s: { rtt: number; fps: number; mbps: number; pathType: string; width: number; height: number; lossPct: number; health: 'good' | 'warn' | 'bad' }) => {
     rtt.value = s.rtt;
@@ -1413,6 +1455,7 @@ onMounted(async () => {
 
   const reqCodec = codec.value === 'h265' && hevcSupported.value && supportsWebRTCH265() ? 'h265' : 'h264';
   props.client.startSession(props.device.device_id, { codec: reqCodec, force: props.force });
+  startConnectTimeout();
 });
 
 onBeforeUnmount(() => {
@@ -1420,6 +1463,8 @@ onBeforeUnmount(() => {
     clearTimeout(connectingFallbackTimer);
     connectingFallbackTimer = null;
   }
+  clearConnectTimeoutTimer();
+  clearDisconnectedGraceTimer();
   if (gestureHintTimer) {
     clearTimeout(gestureHintTimer);
     gestureHintTimer = null;
@@ -1440,7 +1485,8 @@ onBeforeUnmount(() => {
   pcInput?.destroy();
   touchCtrl?.destroy();
   physGamepad?.destroy();
-  padManager?.releaseAll();
+  padManager?.destroy();
+  padManager = null;
   fileClient?.detachChannel();
   props.client.h.onCtrlOpen = undefined;
   props.client.h.onTrack = undefined;

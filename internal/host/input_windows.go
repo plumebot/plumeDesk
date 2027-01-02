@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -157,9 +158,21 @@ func sendRawDirect(in rawInput) (uintptr, error) {
 	return r, err
 }
 
+type resolvedRuneKey struct {
+	vk        uint16
+	needShift bool
+	ok        bool
+}
+
+type resolveRunesReq struct {
+	runes []rune
+	done  chan []resolvedRuneKey
+}
+
 type inputCmd struct {
 	raw      rawInput
 	syncOnly bool
+	resolve  *resolveRunesReq
 	done     chan error
 }
 
@@ -185,6 +198,15 @@ type InputInjector struct {
 	virtualScreenFn func() (int, int, int, int, int)
 	nowFn           func() time.Time
 
+	pendMu       sync.Mutex
+	pendHasAbs   bool
+	pendAbsX     int32
+	pendAbsY     int32
+	pendHasRel   bool
+	pendRelX     int32
+	pendRelY     int32
+	moveNotifyCh chan struct{}
+
 	cmdCh     chan inputCmd
 	closeCh   chan struct{}
 	doneCh    chan struct{}
@@ -194,10 +216,11 @@ type InputInjector struct {
 
 func NewInputInjector() *InputInjector {
 	return &InputInjector{
-		pressed: make(map[string]KeyInfo),
-		cmdCh:   make(chan inputCmd, 256),
-		closeCh: make(chan struct{}),
-		doneCh:  make(chan struct{}),
+		pressed:      make(map[string]KeyInfo),
+		moveNotifyCh: make(chan struct{}, 1),
+		cmdCh:        make(chan inputCmd, 256),
+		closeCh:      make(chan struct{}),
+		doneCh:       make(chan struct{}),
 	}
 }
 
@@ -207,21 +230,77 @@ func (i *InputInjector) ensureWorker() {
 	})
 }
 
+func (i *InputInjector) drainPendingMove() (hasAbs bool, absX, absY int32, hasRel bool, relX, relY int32) {
+	i.pendMu.Lock()
+	hasAbs, absX, absY = i.pendHasAbs, i.pendAbsX, i.pendAbsY
+	hasRel, relX, relY = i.pendHasRel, i.pendRelX, i.pendRelY
+	i.pendHasAbs = false
+	i.pendHasRel = false
+	i.pendRelX = 0
+	i.pendRelY = 0
+	i.pendMu.Unlock()
+	return
+}
+
 func (i *InputInjector) workerLoop() {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	defer close(i.doneCh)
 
 	var desk ThreadDesktopSwitcher
+	defer desk.Close()
 	var lastSync time.Time
 	var lastErrLog time.Time
 	_ = desk.Sync(true)
 	lastSync = time.Now()
 
+	sendWithRetry := func(raw rawInput) {
+		if time.Since(lastSync) >= 50*time.Millisecond {
+			_ = desk.Sync(false)
+			lastSync = time.Now()
+		}
+		if r, err := sendRawDirect(raw); r == 0 {
+			_ = desk.Sync(true)
+			lastSync = time.Now()
+			if r2, err2 := sendRawDirect(raw); r2 == 0 && time.Since(lastErrLog) >= 2*time.Second {
+				lastErrLog = time.Now()
+				inDesk, _ := GetInputDesktopName()
+				log.Printf("[input] SendInput failed after forced desktop sync: err=%v (prev=%v) threadDesk=%q inputDesk=%q",
+					err2, err, GetThreadDesktopName(), inDesk)
+			}
+		}
+	}
+
+	flushMoves := func() {
+		hasAbs, absX, absY, hasRel, relX, relY := i.drainPendingMove()
+		if hasAbs {
+			var in rawInput
+			in.inputType = inputMouse
+			*(*mouseInput)(unsafe.Pointer(&in.data[0])) = mouseInput{
+				dx:      absX,
+				dy:      absY,
+				dwFlags: mouseEventMove | mouseEventAbsolute | mouseEventVirtualDesk,
+			}
+			sendWithRetry(in)
+		}
+		if hasRel && (relX != 0 || relY != 0) {
+			var in rawInput
+			in.inputType = inputMouse
+			*(*mouseInput)(unsafe.Pointer(&in.data[0])) = mouseInput{
+				dx:      relX,
+				dy:      relY,
+				dwFlags: mouseEventMove,
+			}
+			sendWithRetry(in)
+		}
+	}
+
 	for {
 		select {
 		case <-i.closeCh:
 			return
+		case <-i.moveNotifyCh:
+			flushMoves()
 		case cmd := <-i.cmdCh:
 			if cmd.syncOnly {
 				err := desk.Sync(true)
@@ -231,20 +310,28 @@ func (i *InputInjector) workerLoop() {
 				}
 				continue
 			}
-			if time.Since(lastSync) >= 50*time.Millisecond {
-				_ = desk.Sync(false)
-				lastSync = time.Now()
-			}
-			if r, err := sendRawDirect(cmd.raw); r == 0 {
-				_ = desk.Sync(true)
-				lastSync = time.Now()
-				if r2, err2 := sendRawDirect(cmd.raw); r2 == 0 && time.Since(lastErrLog) >= 2*time.Second {
-					lastErrLog = time.Now()
-					inDesk, _ := GetInputDesktopName()
-					log.Printf("[input] SendInput failed after forced desktop sync: err=%v (prev=%v) threadDesk=%q inputDesk=%q",
-						err2, err, GetThreadDesktopName(), inDesk)
+			if cmd.resolve != nil {
+				if time.Since(lastSync) >= 50*time.Millisecond {
+					_ = desk.Sync(false)
+					lastSync = time.Now()
 				}
+				capsOn := isCapsLockOn()
+				canVkScan := procVkKeyScanW.Find() == nil
+				res := make([]resolvedRuneKey, len(cmd.resolve.runes))
+				if canVkScan {
+					for idx, r := range cmd.resolve.runes {
+						if r >= 0x20 && r <= 0x7E {
+							rawScan, _, _ := procVkKeyScanW.Call(uintptr(uint16(r)))
+							vk, needShift, ok := resolveASCIIKeystroke(r, int16(rawScan), capsOn)
+							res[idx] = resolvedRuneKey{vk: vk, needShift: needShift, ok: ok}
+						}
+					}
+				}
+				cmd.resolve.done <- res
+				continue
 			}
+			flushMoves()
+			sendWithRetry(cmd.raw)
 		}
 	}
 }
@@ -429,19 +516,45 @@ func (i *InputInjector) MoveAbs(xNorm, yNorm uint16) {
 	effCount := resolveEffectiveMonCount(mc, sysMons)
 	dx, dy := mapNormToVirtualDesktop(xNorm, yNorm, ml, mt, mw, mh, vx, vy, vw, vh, effCount)
 
-	i.sendMouse(mouseInput{
-		dx:      dx,
-		dy:      dy,
-		dwFlags: mouseEventMove | mouseEventAbsolute | mouseEventVirtualDesk,
-	})
+	i.ensureWorker()
+	select {
+	case <-i.closeCh:
+		return
+	default:
+	}
+	i.pendMu.Lock()
+	i.pendHasAbs = true
+	i.pendAbsX = dx
+	i.pendAbsY = dy
+	i.pendHasRel = false
+	i.pendRelX = 0
+	i.pendRelY = 0
+	i.pendMu.Unlock()
+	select {
+	case i.moveNotifyCh <- struct{}{}:
+	default:
+	}
 }
 
 func (i *InputInjector) MoveRel(dx, dy int16) {
-	i.sendMouse(mouseInput{
-		dx:      int32(dx),
-		dy:      int32(dy),
-		dwFlags: mouseEventMove,
-	})
+	if dx == 0 && dy == 0 {
+		return
+	}
+	i.ensureWorker()
+	select {
+	case <-i.closeCh:
+		return
+	default:
+	}
+	i.pendMu.Lock()
+	i.pendHasRel = true
+	i.pendRelX += int32(dx)
+	i.pendRelY += int32(dy)
+	i.pendMu.Unlock()
+	select {
+	case i.moveNotifyCh <- struct{}{}:
+	default:
+	}
 }
 
 func (i *InputInjector) Wheel(dx, dy int16) {
@@ -551,6 +664,27 @@ func resolveASCIIKeystroke(r rune, vkScan int16, capsOn bool) (vk uint16, needSh
 	return vk, needShift, true
 }
 
+func (i *InputInjector) resolveASCIIOnWorker(runes []rune) []resolvedRuneKey {
+	i.ensureWorker()
+	req := &resolveRunesReq{
+		runes: runes,
+		done:  make(chan []resolvedRuneKey, 1),
+	}
+	select {
+	case <-i.closeCh:
+		return nil
+	case i.cmdCh <- inputCmd{resolve: req}:
+	}
+	select {
+	case res := <-req.done:
+		return res
+	case <-i.closeCh:
+		return nil
+	case <-time.After(2 * time.Second):
+		return nil
+	}
+}
+
 func (i *InputInjector) typeRunesPaced(runes []rune, hold, gap time.Duration, shouldAbort func() bool) {
 	if len(runes) == 0 {
 		return
@@ -562,35 +696,38 @@ func (i *InputInjector) typeRunesPaced(runes []rune, hold, gap time.Duration, sh
 	}()
 
 	_ = i.SyncDesktopNow()
-	capsOn := isCapsLockOn()
+	resolved := i.resolveASCIIOnWorker(runes)
+	defer func() {
+		for idx := range resolved {
+			resolved[idx] = resolvedRuneKey{}
+		}
+	}()
 	shiftScanRaw, _, _ := procMapVKeyW.Call(vkLShift, 0)
 	shiftScan := uint16(shiftScanRaw)
-	canVkScan := procVkKeyScanW.Find() == nil
 
 	for idx, r := range runes {
 		if shouldAbort != nil && shouldAbort() {
 			return
 		}
 		usedVK := false
-		if canVkScan && r >= 0x20 && r <= 0x7E {
-			rawScan, _, _ := procVkKeyScanW.Call(uintptr(uint16(r)))
-			if vk, needShift, ok := resolveASCIIKeystroke(r, int16(rawScan), capsOn); ok {
-				usedVK = true
-				scanRaw, _, _ := procMapVKeyW.Call(uintptr(vk), 0)
-				scan := uint16(scanRaw)
-				if needShift {
-					i.sendKeybd(keybdInput{wVk: vkLShift, wScan: shiftScan})
-					time.Sleep(5 * time.Millisecond)
-				}
-				i.sendKeybd(keybdInput{wVk: vk, wScan: scan})
-				if hold > 0 {
-					time.Sleep(hold)
-				}
-				i.sendKeybd(keybdInput{wVk: vk, wScan: scan, dwFlags: keyEventKeyUp})
-				if needShift {
-					time.Sleep(5 * time.Millisecond)
-					i.sendKeybd(keybdInput{wVk: vkLShift, wScan: shiftScan, dwFlags: keyEventKeyUp})
-				}
+		if idx < len(resolved) && resolved[idx].ok {
+			usedVK = true
+			vk := resolved[idx].vk
+			needShift := resolved[idx].needShift
+			scanRaw, _, _ := procMapVKeyW.Call(uintptr(vk), 0)
+			scan := uint16(scanRaw)
+			if needShift {
+				i.sendKeybd(keybdInput{wVk: vkLShift, wScan: shiftScan})
+				time.Sleep(5 * time.Millisecond)
+			}
+			i.sendKeybd(keybdInput{wVk: vk, wScan: scan})
+			if hold > 0 {
+				time.Sleep(hold)
+			}
+			i.sendKeybd(keybdInput{wVk: vk, wScan: scan, dwFlags: keyEventKeyUp})
+			if needShift {
+				time.Sleep(5 * time.Millisecond)
+				i.sendKeybd(keybdInput{wVk: vkLShift, wScan: shiftScan, dwFlags: keyEventKeyUp})
 			}
 		}
 		if !usedVK {
@@ -630,9 +767,14 @@ func (i *InputInjector) TypeSecretBytes(secret []byte, shouldAbort func() bool) 
 	if len(secret) == 0 {
 		return
 	}
-	runes := []rune(string(secret))
-	if len(runes) > maxTypeTextRunes {
-		runes = runes[:maxTypeTextRunes]
+	runes := make([]rune, 0, min(len(secret), maxTypeTextRunes))
+	for off := 0; off < len(secret) && len(runes) < maxTypeTextRunes; {
+		r, size := utf8.DecodeRune(secret[off:])
+		if size <= 0 {
+			break
+		}
+		runes = append(runes, r)
+		off += size
 	}
 	i.typeRunesPaced(runes, 12*time.Millisecond, 22*time.Millisecond, shouldAbort)
 }

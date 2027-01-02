@@ -50,6 +50,9 @@ export class TouchInputController {
     this._cachedDrawVW = 0;
     this._cachedDrawVH = 0;
     this._cachedOverlayRect = null;
+    this._cachedStageRect = null;
+    this._viewportRafId = null;
+    this._clickTimers = new Set();
 
     // Viewport transform state
     this.zoom = 1;
@@ -110,9 +113,19 @@ export class TouchInputController {
     return this.getFallbackSize ? this.getFallbackSize() : null;
   }
 
-  _invalidateLayoutCache() {
+  _invalidateLayoutCache(keepStage = false) {
     this._cachedDrawBox = null;
-    this._cachedOverlayRect = null;
+    if (!keepStage) {
+      this._cachedOverlayRect = null;
+      this._cachedStageRect = null;
+    }
+  }
+
+  _getStageRectCached() {
+    if (!this._cachedStageRect && this.touchTarget) {
+      this._cachedStageRect = this.touchTarget.getBoundingClientRect();
+    }
+    return this._cachedStageRect;
   }
 
   _getDrawBoxCached() {
@@ -146,7 +159,7 @@ export class TouchInputController {
   }
 
   _getUnscaledDrawBox() {
-    const stageRect = this.touchTarget?.getBoundingClientRect();
+    const stageRect = this._getStageRectCached();
     const fb = this._fallbackSize();
     const vw =
       this.video?.videoWidth ||
@@ -197,11 +210,15 @@ export class TouchInputController {
     this.zoom = Number(z.toFixed(3));
     this.panX = Math.round(clamped.panX * 10) / 10;
     this.panY = Math.round(clamped.panY * 10) / 10;
-    this._invalidateLayoutCache();
+    this._invalidateLayoutCache(true);
     this._notifyViewport();
     this.syncCursorPosition();
-    requestAnimationFrame(() => {
-      this._invalidateLayoutCache();
+    if (this._viewportRafId !== null) {
+      cancelAnimationFrame(this._viewportRafId);
+    }
+    this._viewportRafId = requestAnimationFrame(() => {
+      this._viewportRafId = null;
+      this._invalidateLayoutCache(true);
       this.syncCursorPosition();
     });
   }
@@ -428,32 +445,53 @@ export class TouchInputController {
     if (pt) this._notifyFeedback(pt.x, pt.y, kind);
   }
 
+  _scheduleClickTimer(fn, delayMs) {
+    const timer = setTimeout(() => {
+      this._clickTimers.delete(timer);
+      fn();
+    }, delayMs);
+    this._clickTimers.add(timer);
+  }
+
+  _clearClickTimers() {
+    for (const timer of this._clickTimers) {
+      clearTimeout(timer);
+    }
+    this._clickTimers.clear();
+  }
+
   sendLeftClick() {
+    const x = this.normX;
+    const y = this.normY;
     this._clearMoveFlush();
     this._lastLocalInputTs = performance.now();
-    this.client.sendMouseAbs(this.normX, this.normY);
-    this.client.sendMouseBtn(0, true, this.normX, this.normY);
-    setTimeout(() => this.client.sendMouseBtn(0, false, this.normX, this.normY), 35);
+    this.client.sendMouseAbs(x, y);
+    this.client.sendMouseBtn(0, true, x, y);
+    this._scheduleClickTimer(() => this.client.sendMouseBtn(0, false, x, y), 35);
     this._cursorClientFeedback('left');
   }
 
   sendDoubleClick() {
+    const x = this.normX;
+    const y = this.normY;
     this._clearMoveFlush();
     this._lastLocalInputTs = performance.now();
-    this.client.sendMouseAbs(this.normX, this.normY);
-    this.client.sendMouseBtn(0, true, this.normX, this.normY);
-    setTimeout(() => this.client.sendMouseBtn(0, false, this.normX, this.normY), 30);
-    setTimeout(() => this.client.sendMouseBtn(0, true, this.normX, this.normY), 80);
-    setTimeout(() => this.client.sendMouseBtn(0, false, this.normX, this.normY), 115);
+    this.client.sendMouseAbs(x, y);
+    this.client.sendMouseBtn(0, true, x, y);
+    this._scheduleClickTimer(() => this.client.sendMouseBtn(0, false, x, y), 30);
+    this._scheduleClickTimer(() => this.client.sendMouseBtn(0, true, x, y), 80);
+    this._scheduleClickTimer(() => this.client.sendMouseBtn(0, false, x, y), 115);
     this._cursorClientFeedback('double');
   }
 
   sendRightClick() {
+    const x = this.normX;
+    const y = this.normY;
     this._clearMoveFlush();
     this._lastLocalInputTs = performance.now();
-    this.client.sendMouseAbs(this.normX, this.normY);
-    this.client.sendMouseBtn(2, true, this.normX, this.normY);
-    setTimeout(() => this.client.sendMouseBtn(2, false, this.normX, this.normY), 40);
+    this.client.sendMouseAbs(x, y);
+    this.client.sendMouseBtn(2, true, x, y);
+    this._scheduleClickTimer(() => this.client.sendMouseBtn(2, false, x, y), 40);
     this._cursorClientFeedback('right');
   }
 
@@ -502,6 +540,11 @@ export class TouchInputController {
   destroy() {
     this._clearMoveFlush();
     this._clearRemoteSync();
+    this._clearClickTimers();
+    if (this._viewportRafId !== null) {
+      cancelAnimationFrame(this._viewportRafId);
+      this._viewportRafId = null;
+    }
     this._pendingRemoteCursor = null;
     if (this._resizeObserver) {
       this._resizeObserver.disconnect();
@@ -574,8 +617,8 @@ export class TouchInputController {
       }
 
       if (e.touches.length === 2) {
-        // Cancel any pending single-finger drag start when second finger arrives promptly
-        if (this.directDown && !this.directMoved) {
+        // Always release direct touch mouse-down when second finger arrives
+        if (this.directDown) {
           this.directDown = false;
           this.client.sendMouseBtn(0, false);
         }
@@ -671,7 +714,7 @@ export class TouchInputController {
         return;
       }
 
-      if (e.touches.length === 1) {
+      if (e.touches.length === 1 && this.maxTouches === 1) {
         const t = e.touches[0];
         const prev = this.touches.get(t.identifier);
         if (!prev) return;
@@ -725,12 +768,29 @@ export class TouchInputController {
     }, sig);
 
     target.addEventListener('touchend', (e) => {
-      if (!this.isActive()) return;
-      e.preventDefault();
-
       for (const t of e.changedTouches) {
         this.touches.delete(t.identifier);
       }
+      if (!this.isActive()) {
+        if (e.touches.length === 0) {
+          this.maxTouches = 0;
+          this.secondTapArmed = false;
+          this.panningSingle = false;
+        }
+        if (this.directDown || this.doubleDragging) {
+          this.directDown = false;
+          this.doubleDragging = false;
+          if (this.opts.onCursorStateChange) {
+            this._notifyCursorState();
+          } else {
+            this.cursorEl?.classList.remove('dragging');
+          }
+          this.client.sendMouseBtn(0, false);
+        }
+        return;
+      }
+      e.preventDefault();
+
       if (e.touches.length > 0) return;
 
       const movedCursor = !this.panningSingle && (this.gestureMoved || this.doubleDragging || this.directMoved);

@@ -74,14 +74,30 @@ export function normalizeBaseUrl(raw?: string): string {
   return withScheme.replace(/\/+$/, '');
 }
 
+const resolvedUrlCache = new Map<string, string>();
+
+async function getEffectiveBaseUrl(baseUrl: string): Promise<{ normalized: string; effective: string }> {
+  const normalized = normalizeBaseUrl(baseUrl);
+  const cached = resolvedUrlCache.get(normalized);
+  if (cached) {
+    return { normalized, effective: cached };
+  }
+  const effective = await resolveEffectiveServerUrl(normalized);
+  if (effective) {
+    resolvedUrlCache.set(normalized, effective);
+  }
+  return { normalized, effective: effective || normalized };
+}
+
 async function reqJSON<T>(
   baseUrl: string,
   method: string,
   path: string,
   token?: string,
   body?: unknown,
+  timeoutMs = 15000,
 ): Promise<T> {
-  const effectiveBase = await resolveEffectiveServerUrl(normalizeBaseUrl(baseUrl));
+  const { normalized, effective: effectiveBase } = await getEffectiveBaseUrl(baseUrl);
   const url = `${effectiveBase}${path}`;
   const headers: Record<string, string> = {};
   if (body !== undefined) {
@@ -90,11 +106,25 @@ async function reqJSON<T>(
   if (token) {
     headers['Authorization'] = `Bearer ${token}`;
   }
-  const resp = await fetch(url, {
-    method,
-    headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  let resp: Response;
+  try {
+    resp = await fetch(url, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: ctrl.signal,
+    });
+  } catch (err) {
+    resolvedUrlCache.delete(normalized);
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('请求超时，请检查网络连接');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
   let data: Record<string, unknown> = {};
   try {
     data = (await resp.json()) as Record<string, unknown>;
@@ -110,13 +140,13 @@ async function reqJSON<T>(
   return data as T;
 }
 
-export function fetchServerInfo(baseUrl: string): Promise<ServerInfo> {
-  return reqJSON<ServerInfo>(baseUrl, 'GET', '/api/server-info');
+export function fetchServerInfo(baseUrl: string, timeoutMs = 15000): Promise<ServerInfo> {
+  return reqJSON<ServerInfo>(baseUrl, 'GET', '/api/server-info', undefined, undefined, timeoutMs);
 }
 
 export async function pingServer(baseUrl: string): Promise<{ info: ServerInfo; rttMs: number }> {
   const t0 = performance.now();
-  const info = await fetchServerInfo(baseUrl);
+  const info = await fetchServerInfo(baseUrl, 6000);
   return { info, rttMs: Math.max(1, Math.round(performance.now() - t0)) };
 }
 

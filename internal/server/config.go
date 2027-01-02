@@ -262,6 +262,11 @@ func SaveFileConfig(path string, cfg FileConfig) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
 		return err
@@ -400,17 +405,61 @@ func VerifyTOTP(secret, code string, now time.Time) bool {
 	return ok
 }
 
-// TOTPReplayGuard tracks recently consumed TOTP time steps to prevent replay within the skew window.
+type totpReplayKey struct {
+	secretHash [8]byte
+	step       int64
+}
+
+func totpSecretFingerprint(secret string) [8]byte {
+	norm := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(secret), " ", ""))
+	norm = strings.TrimRight(norm, "=")
+	sum := sha256.Sum256([]byte(norm))
+	var fp [8]byte
+	copy(fp[:], sum[:8])
+	return fp
+}
+
+// TOTPReplayGuard tracks recently consumed TOTP (secret fingerprint, time step)
+// pairs to prevent replay within the skew window across secret rotations.
 type TOTPReplayGuard struct {
 	mu       sync.Mutex
-	consumed map[int64]bool
+	consumed map[totpReplayKey]bool
 }
 
 // NewTOTPReplayGuard creates an empty TOTPReplayGuard.
 func NewTOTPReplayGuard() *TOTPReplayGuard {
 	return &TOTPReplayGuard{
-		consumed: make(map[int64]bool),
+		consumed: make(map[totpReplayKey]bool),
 	}
+}
+
+func (g *TOTPReplayGuard) consumeStep(secret string, step, refStep int64) bool {
+	if g == nil {
+		return true
+	}
+	key := totpReplayKey{
+		secretHash: totpSecretFingerprint(secret),
+		step:       step,
+	}
+	minStep := refStep - 3
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for k := range g.consumed {
+		if k.step < minStep {
+			delete(g.consumed, k)
+		}
+	}
+	if g.consumed[key] {
+		return false
+	}
+	g.consumed[key] = true
+	return true
+}
+
+// ConsumeForSecret marks the given (secret fingerprint, time step) pair as used.
+// Returns false if that pair has already been consumed.
+func (g *TOTPReplayGuard) ConsumeForSecret(secret string, step int64) bool {
+	return g.consumeStep(secret, step, step)
 }
 
 // Consume verifies code against secret and marks the matched 30-second step as used.
@@ -420,22 +469,7 @@ func (g *TOTPReplayGuard) Consume(secret, code string, now time.Time) bool {
 	if !ok {
 		return false
 	}
-	if g == nil {
-		return true
-	}
-	minStep := (now.Unix() / 30) - 3
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	for s := range g.consumed {
-		if s < minStep {
-			delete(g.consumed, s)
-		}
-	}
-	if g.consumed[step] {
-		return false
-	}
-	g.consumed[step] = true
-	return true
+	return g.consumeStep(secret, step, now.Unix()/30)
 }
 
 // BuildTOTPAuthURI creates an otpauth:// URI suitable for authenticator apps.

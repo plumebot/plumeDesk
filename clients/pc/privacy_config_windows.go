@@ -19,7 +19,7 @@ import (
 )
 
 func grantPrivacyFileACL(path string) {
-	sd, err := windows.SecurityDescriptorFromString("D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;BU)")
+	sd, err := windows.SecurityDescriptorFromString("D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)")
 	if err != nil {
 		return
 	}

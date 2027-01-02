@@ -42,6 +42,7 @@ type App struct {
 	quitting      bool
 	windowVisible bool
 	trayCtx       trayHostContext
+	trayState     trayMenuState
 	mu            sync.RWMutex
 	trustedTLS    map[string]bool
 }
@@ -51,11 +52,21 @@ func NewApp() *App {
 		host:       newHostManager(),
 		hotkeys:    newHotkeyController(),
 		trustedTLS: make(map[string]bool),
+		trayState: trayMenuState{
+			Version: Version,
+		},
 	}
 	if p, err := newTLSProxy(a.isHostTrusted); err == nil {
 		a.proxy = p
 	}
 	return a
+}
+
+func (a *App) getCtx() context.Context {
+	a.mu.RLock()
+	ctx := a.ctx
+	a.mu.RUnlock()
+	return ctx
 }
 
 func (a *App) isHostTrusted(host string) bool {
@@ -70,34 +81,56 @@ func (a *App) isHostTrusted(host string) bool {
 }
 
 func (a *App) showWindow() {
-	if a.ctx == nil {
+	a.mu.Lock()
+	ctx := a.ctx
+	a.windowVisible = true
+	a.trayState.WindowVisible = true
+	a.mu.Unlock()
+	if ctx == nil {
 		return
 	}
-	a.mu.Lock()
-	a.windowVisible = true
-	a.mu.Unlock()
-	runtime.WindowShow(a.ctx)
-	runtime.WindowUnminimise(a.ctx)
+	runtime.WindowShow(ctx)
+	runtime.WindowUnminimise(ctx)
 }
 
 func (a *App) hideWindow() {
-	if a.ctx == nil {
+	a.mu.Lock()
+	ctx := a.ctx
+	a.windowVisible = false
+	a.trayState.WindowVisible = false
+	a.mu.Unlock()
+	if ctx == nil {
 		return
 	}
-	a.mu.Lock()
-	a.windowVisible = false
-	a.mu.Unlock()
-	runtime.WindowHide(a.ctx)
+	runtime.WindowHide(ctx)
 }
 
-func (a *App) updateTrayTooltip() {
+func (a *App) refreshTrayStateCache() {
+	var st LocalHostStatus
+	if a.host != nil {
+		st = a.host.Status()
+	}
+	auto := getAutoStartEnabled()
+	a.mu.Lock()
+	vis := a.windowVisible
+	a.trayState = trayMenuState{
+		Version:          Version,
+		WindowVisible:    vis,
+		HostRunning:      st.Running,
+		ServiceInstalled: st.ServiceInstalled,
+		ServiceRunning:   st.ServiceRunning,
+		AutoStartEnabled: auto,
+	}
+	a.mu.Unlock()
+}
+
+func (a *App) updateTrayTooltipFrom(st LocalHostStatus) {
 	a.mu.RLock()
 	tr := a.tray
 	a.mu.RUnlock()
-	if tr == nil || a.host == nil {
+	if tr == nil {
 		return
 	}
-	st := a.host.Status()
 	if st.ServiceRunning {
 		tr.UpdateTooltip("PlumeDesk - 被控运行中 (服务)")
 	} else if st.Running {
@@ -107,20 +140,44 @@ func (a *App) updateTrayTooltip() {
 	}
 }
 
-func (a *App) startup(ctx context.Context) {
-	a.ctx = ctx
+func (a *App) updateTrayTooltip() {
+	if a.host == nil {
+		return
+	}
+	st := a.host.Status()
 	a.mu.Lock()
+	a.trayState.Version = Version
+	a.trayState.WindowVisible = a.windowVisible
+	a.trayState.HostRunning = st.Running
+	a.trayState.ServiceInstalled = st.ServiceInstalled
+	a.trayState.ServiceRunning = st.ServiceRunning
+	a.mu.Unlock()
+	a.updateTrayTooltipFrom(st)
+}
+
+func (a *App) startup(ctx context.Context) {
+	a.mu.Lock()
+	a.ctx = ctx
 	a.windowVisible = true
+	a.trayState.Version = Version
+	a.trayState.WindowVisible = true
 	a.mu.Unlock()
 	a.host.SetStatusHandler(func(st LocalHostStatus) {
-		a.updateTrayTooltip()
-		if a.ctx != nil {
-			runtime.EventsEmit(a.ctx, "host:status", st)
+		a.mu.Lock()
+		a.trayState.Version = Version
+		a.trayState.WindowVisible = a.windowVisible
+		a.trayState.HostRunning = st.Running
+		a.trayState.ServiceInstalled = st.ServiceInstalled
+		a.trayState.ServiceRunning = st.ServiceRunning
+		a.mu.Unlock()
+		a.updateTrayTooltipFrom(st)
+		if c := a.getCtx(); c != nil {
+			runtime.EventsEmit(c, "host:status", st)
 		}
 	})
 	a.hotkeys.SetKeyHandler(func(code string, down bool) {
-		if a.ctx != nil {
-			runtime.EventsEmit(a.ctx, "hotkey:key", map[string]any{
+		if c := a.getCtx(); c != nil {
+			runtime.EventsEmit(c, "hotkey:key", map[string]any{
 				"code": code,
 				"down": down,
 			})
@@ -128,8 +185,8 @@ func (a *App) startup(ctx context.Context) {
 	})
 	go func() {
 		fg := startForegroundWatcher(func(fg bool) {
-			if a.ctx != nil {
-				runtime.EventsEmit(a.ctx, "window:foreground", fg)
+			if c := a.getCtx(); c != nil {
+				runtime.EventsEmit(c, "window:foreground", fg)
 			}
 		})
 		a.mu.Lock()
@@ -144,6 +201,7 @@ func (a *App) startup(ctx context.Context) {
 		a.mu.Unlock()
 	}()
 	go func() {
+		a.refreshTrayStateCache()
 		tr := startTrayIcon("PlumeDesk", trayCallbacks{
 			OnShow: a.showWindow,
 			OnHide: a.hideWindow,
@@ -157,8 +215,8 @@ func (a *App) startup(ctx context.Context) {
 				a.mu.RUnlock()
 				if tc.serverURL == "" || tc.hostToken == "" {
 					a.showWindow()
-					if a.ctx != nil {
-						runtime.EventsEmit(a.ctx, "tray:action", "open-devices")
+					if c := a.getCtx(); c != nil {
+						runtime.EventsEmit(c, "tray:action", "open-devices")
 					}
 					return
 				}
@@ -174,8 +232,8 @@ func (a *App) startup(ctx context.Context) {
 				a.mu.RUnlock()
 				if tc.serverURL == "" || tc.hostToken == "" {
 					a.showWindow()
-					if a.ctx != nil {
-						runtime.EventsEmit(a.ctx, "tray:action", "open-devices")
+					if c := a.getCtx(); c != nil {
+						runtime.EventsEmit(c, "tray:action", "open-devices")
 					}
 					return
 				}
@@ -183,34 +241,31 @@ func (a *App) startup(ctx context.Context) {
 			},
 			OnToggleAutoRun: func() {
 				cur := getAutoStartEnabled()
-				setAutoStartEnabled(!cur)
+				next := setAutoStartEnabled(!cur)
+				a.mu.Lock()
+				a.trayState.AutoStartEnabled = next
+				a.mu.Unlock()
 			},
 			OnCheckUpdate: func() {
 				a.showWindow()
-				if a.ctx != nil {
-					runtime.EventsEmit(a.ctx, "tray:action", "check-update")
+				if c := a.getCtx(); c != nil {
+					runtime.EventsEmit(c, "tray:action", "check-update")
 				}
 			},
 			OnOpenSettings: func() {
 				a.showWindow()
-				if a.ctx != nil {
-					runtime.EventsEmit(a.ctx, "tray:action", "open-settings")
+				if c := a.getCtx(); c != nil {
+					runtime.EventsEmit(c, "tray:action", "open-settings")
 				}
 			},
 			OnExit: a.WindowQuit,
 			GetState: func() trayMenuState {
-				st := a.host.Status()
 				a.mu.RLock()
-				vis := a.windowVisible
+				st := a.trayState
+				st.Version = Version
+				st.WindowVisible = a.windowVisible
 				a.mu.RUnlock()
-				return trayMenuState{
-					Version:          Version,
-					WindowVisible:    vis,
-					HostRunning:      st.Running,
-					ServiceInstalled: st.ServiceInstalled,
-					ServiceRunning:   st.ServiceRunning,
-					AutoStartEnabled: getAutoStartEnabled(),
-				}
+				return st
 			},
 		})
 		a.mu.Lock()
@@ -256,7 +311,7 @@ func (a *App) shutdown(ctx context.Context) {
 		a.hotkeys.Close()
 	}
 	if a.host != nil {
-		_, _ = a.host.Stop()
+		a.host.StopUserProcess()
 	}
 	if tr != nil {
 		tr.Stop()
@@ -271,30 +326,31 @@ func (a *App) GetVersion() string {
 }
 
 func (a *App) WindowMinimize() {
-	if a.ctx != nil {
-		runtime.WindowMinimise(a.ctx)
+	if ctx := a.getCtx(); ctx != nil {
+		runtime.WindowMinimise(ctx)
 	}
 }
 
 func (a *App) WindowToggleMaximize() {
-	if a.ctx != nil {
-		runtime.WindowToggleMaximise(a.ctx)
+	if ctx := a.getCtx(); ctx != nil {
+		runtime.WindowToggleMaximise(ctx)
 	}
 }
 
 func (a *App) WindowSetSizeMode(mode string) {
-	if a.ctx == nil {
+	ctx := a.getCtx()
+	if ctx == nil {
 		return
 	}
-	if runtime.WindowIsMaximised(a.ctx) {
-		runtime.WindowUnmaximise(a.ctx)
+	if runtime.WindowIsMaximised(ctx) {
+		runtime.WindowUnmaximise(ctx)
 	}
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "small":
-		runtime.WindowSetSize(a.ctx, 420, 680)
+		runtime.WindowSetSize(ctx, 420, 680)
 	default:
-		runtime.WindowSetSize(a.ctx, 1180, 740)
-		runtime.WindowCenter(a.ctx)
+		runtime.WindowSetSize(ctx, 1180, 740)
+		runtime.WindowCenter(ctx)
 	}
 }
 
@@ -316,20 +372,10 @@ func (a *App) SyncTrayContext(serverURL, hostToken, deviceName string, insecure 
 func (a *App) WindowQuit() {
 	a.mu.Lock()
 	a.quitting = true
-	fg := a.fgWatch
-	a.fgWatch = nil
+	ctx := a.ctx
 	a.mu.Unlock()
-	if fg != nil {
-		fg.Close()
-	}
-	if a.hotkeys != nil {
-		a.hotkeys.Close()
-	}
-	if a.host != nil {
-		_, _ = a.host.Stop()
-	}
-	if a.ctx != nil {
-		runtime.Quit(a.ctx)
+	if ctx != nil {
+		runtime.Quit(ctx)
 	}
 }
 
@@ -366,7 +412,11 @@ func (a *App) GetAutoStart() bool {
 }
 
 func (a *App) SetAutoStart(enabled bool) bool {
-	return setAutoStartEnabled(enabled)
+	res := setAutoStartEnabled(enabled)
+	a.mu.Lock()
+	a.trayState.AutoStartEnabled = res
+	a.mu.Unlock()
+	return res
 }
 
 func (a *App) GetLocalPrivacyConfig() LocalPrivacyConfig {
@@ -386,11 +436,11 @@ func (a *App) ClearLocalPrivacyImage() (LocalPrivacyConfig, error) {
 }
 
 func (a *App) DownloadAndApplyUpdate(url, sha256Hex string) error {
-	return downloadAndApplyUpdate(a.ctx, a.host, url, sha256Hex)
+	return downloadAndApplyUpdate(a.getCtx(), a.host, url, sha256Hex)
 }
 
 func (a *App) DownloadAndApplyUpdateCandidates(urls []string, sha256Hex string) error {
-	return downloadAndApplyUpdateCandidates(a.ctx, a.host, urls, sha256Hex)
+	return downloadAndApplyUpdateCandidates(a.getCtx(), a.host, urls, sha256Hex)
 }
 
 func (a *App) FetchUpdateManifest(urls []string) (ManifestFetchResult, error) {
@@ -424,7 +474,8 @@ func (a *App) ResolveServerURL(rawURL string) string {
 }
 
 func (a *App) OpenExternal(rawURL string) {
-	if a.ctx == nil {
+	ctx := a.getCtx()
+	if ctx == nil {
 		return
 	}
 	u, err := url.Parse(strings.TrimSpace(rawURL))
@@ -435,5 +486,5 @@ func (a *App) OpenExternal(rawURL string) {
 	if scheme != "http" && scheme != "https" {
 		return
 	}
-	runtime.BrowserOpenURL(a.ctx, u.String())
+	runtime.BrowserOpenURL(ctx, u.String())
 }

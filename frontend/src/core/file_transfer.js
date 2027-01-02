@@ -178,6 +178,44 @@ function uint8ToBase64(u8) {
   return btoa(binary);
 }
 
+const pendingFileSaveCallbacks = new Map();
+
+function dispatchFileSaveResult(reqId, resultJson) {
+  const cb = pendingFileSaveCallbacks.get(reqId);
+  if (!cb) return;
+  pendingFileSaveCallbacks.delete(reqId);
+  cb(resultJson);
+}
+
+function finishFileSaveNative(id, expectedSize, expectedSha256) {
+  const android = globalThis.window?.PlumeAndroid;
+  if (android?.finishFileSaveAsync) {
+    if (globalThis.window.__plumeOnFileSaveResult !== dispatchFileSaveResult) {
+      globalThis.window.__plumeOnFileSaveResult = dispatchFileSaveResult;
+    }
+    const reqId = genID('fs');
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (pendingFileSaveCallbacks.delete(reqId)) {
+          resolve(JSON.stringify({ ok: false, error: '保存文件超时' }));
+        }
+      }, 60000);
+      pendingFileSaveCallbacks.set(reqId, (rawJson) => {
+        clearTimeout(timer);
+        resolve(rawJson);
+      });
+      try {
+        android.finishFileSaveAsync(reqId, id, expectedSize, expectedSha256);
+      } catch (e) {
+        clearTimeout(timer);
+        pendingFileSaveCallbacks.delete(reqId);
+        resolve(JSON.stringify({ ok: false, error: e instanceof Error ? e.message : '原生保存异常' }));
+      }
+    });
+  }
+  return Promise.resolve(android?.finishFileSave?.(id, expectedSize, expectedSha256) || '');
+}
+
 export class FileTransferClient {
   constructor(handlers = {}) {
     this.h = handlers;
@@ -202,8 +240,8 @@ export class FileTransferClient {
       this.listDir('');
     };
     dc.onclose = () => {
+      this._cleanupActiveTransfers('连接已断开');
       this.h.onReady?.(false);
-      this._flushLowResolvers();
     };
     dc.onbufferedamountlow = () => {
       this._flushLowResolvers();
@@ -224,7 +262,7 @@ export class FileTransferClient {
     }
   }
 
-  detachChannel() {
+  _cleanupActiveTransfers(errMsg = '连接已断开') {
     this._flushLowResolvers();
     for (const up of this.uploads.values()) {
       up.cancelled = true;
@@ -239,6 +277,20 @@ export class FileTransferClient {
     }
     this.uploads.clear();
     this.downloads.clear();
+    let changed = false;
+    for (const [id, task] of this.tasks.entries()) {
+      if (task.status === 'active') {
+        this.tasks.set(id, { ...task, status: 'error', error: errMsg });
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.h.onTasks?.([...this.tasks.values()]);
+    }
+  }
+
+  detachChannel() {
+    this._cleanupActiveTransfers('连接已断开');
     if (this.dc) {
       this.dc.onopen = null;
       this.dc.onclose = null;
@@ -311,12 +363,45 @@ export class FileTransferClient {
         const size = msg.size || 0;
         let nativeSave = false;
         const android = globalThis.window?.PlumeAndroid;
-        if (android?.startFileSave && android?.writeFileChunk && android?.finishFileSave) {
+        const hasNativeSave = Boolean(
+          android?.startFileSave && android?.writeFileChunk && (android?.finishFileSaveAsync || android?.finishFileSave),
+        );
+        if (!hasNativeSave && size > MAX_BROWSER_DOWNLOAD_BYTES) {
+          this._sendJSON({ type: 'cancel', id: msg.id });
+          this._upsertTask({
+            id: msg.id,
+            dir: 'down',
+            name,
+            done: 0,
+            total: size,
+            speedMBs: 0,
+            status: 'error',
+            error: '文件超出浏览器下载大小限制 (1 GiB)',
+          });
+          this.h.onToast?.(`无法下载：文件超出浏览器安全大小限制 (${name})`);
+          break;
+        }
+        if (hasNativeSave) {
           try {
             nativeSave = Boolean(android.startFileSave(msg.id, name));
           } catch {
             nativeSave = false;
           }
+        }
+        if (!nativeSave && size > MAX_BROWSER_DOWNLOAD_BYTES) {
+          this._sendJSON({ type: 'cancel', id: msg.id });
+          this._upsertTask({
+            id: msg.id,
+            dir: 'down',
+            name,
+            done: 0,
+            total: size,
+            speedMBs: 0,
+            status: 'error',
+            error: '文件超出浏览器下载大小限制 (1 GiB)',
+          });
+          this.h.onToast?.(`无法下载：文件超出浏览器安全大小限制 (${name})`);
+          break;
         }
         const dl = {
           id: msg.id,
@@ -417,7 +502,7 @@ export class FileTransferClient {
       dl.nativeBuf = null;
       let res = { ok: false, error: '原生保存失败', path: '' };
       try {
-        const raw = globalThis.window?.PlumeAndroid?.finishFileSave?.(
+        const raw = await finishFileSaveNative(
           dl.id,
           expectedSize > 0 ? expectedSize : -1,
           msg.sha256 || '',
@@ -497,7 +582,7 @@ export class FileTransferClient {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
     this._upsertTask({
       id: dl.id,
       dir: 'down',
@@ -624,8 +709,24 @@ export class FileTransferClient {
       status: 'active',
     });
 
+    let ackTimer = null;
+    let ackTimedOut = false;
     const ackPromise = new Promise((resolve) => {
-      up.ackResolve = resolve;
+      let settled = false;
+      const done = (val) => {
+        if (settled) return;
+        settled = true;
+        if (ackTimer) {
+          clearTimeout(ackTimer);
+          ackTimer = null;
+        }
+        resolve(val);
+      };
+      up.ackResolve = done;
+      ackTimer = setTimeout(() => {
+        ackTimedOut = true;
+        done(false);
+      }, 15000);
     });
     this._sendJSON({
       type: 'upload_meta',
@@ -637,6 +738,20 @@ export class FileTransferClient {
 
     const ok = await ackPromise;
     if (!ok || up.cancelled || !this.isOpen()) {
+      if (ackTimedOut && !up.cancelled) {
+        this._sendJSON({ type: 'cancel', id });
+        this._upsertTask({
+          id,
+          dir: 'up',
+          name: file.name,
+          done: 0,
+          total: file.size,
+          speedMBs: 0,
+          status: 'error',
+          error: '等待主机响应超时',
+        });
+        this.h.onToast?.(`上传超时：${file.name}`);
+      }
       this.uploads.delete(id);
       return;
     }
@@ -752,7 +867,9 @@ export class FileTransferClient {
     if (up) {
       up.cancelled = true;
       up.ackResolve?.(false);
+      this.uploads.delete(id);
     }
+    this._flushLowResolvers();
     const dl = this.downloads.get(id);
     if (dl) {
       dl.nativeBuf = null;

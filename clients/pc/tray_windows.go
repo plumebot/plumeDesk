@@ -15,6 +15,7 @@ import (
 const (
 	wmClose       = 0x0010
 	wmDestroy     = 0x0002
+	wmCancelMode  = 0x001F
 	wmCommand     = 0x0111
 	wmLButtonUp   = 0x0202
 	wmLButtonDbl  = 0x0203
@@ -234,6 +235,7 @@ type trayController struct {
 	icon    syscall.Handle
 	ownIcon bool
 	closed  bool
+	deleted bool
 	nid     notifyIconDataW
 	done    chan struct{}
 	cb      trayCallbacks
@@ -247,6 +249,7 @@ func (t *trayController) addIcon(hwnd syscall.Handle) {
 	}
 	t.icon = icon
 	t.ownIcon = own
+	t.deleted = false
 	nid := notifyIconDataW{
 		CbSize:           uint32(unsafe.Sizeof(notifyIconDataW{})),
 		HWnd:             hwnd,
@@ -262,12 +265,35 @@ func (t *trayController) addIcon(hwnd syscall.Handle) {
 	procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
 }
 
+func (t *trayController) deleteIcon() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	if t.deleted || t.nid.HWnd == 0 {
+		t.mu.Unlock()
+		return
+	}
+	t.deleted = true
+	nid := t.nid
+	icon := t.icon
+	own := t.ownIcon
+	t.hwnd = 0
+	t.icon = 0
+	t.ownIcon = false
+	t.mu.Unlock()
+	procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+	if own && icon != 0 {
+		procDestroyIcon.Call(uintptr(icon))
+	}
+}
+
 func (t *trayController) UpdateTooltip(tip string) {
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
-	if t.closed || t.hwnd == 0 {
+	if t.closed {
 		t.mu.Unlock()
 		return
 	}
@@ -277,6 +303,10 @@ func (t *trayController) UpdateTooltip(tip string) {
 	if u16, err := syscall.UTF16FromString(tip); err == nil {
 		copy(t.nid.SzTip[:len(t.nid.SzTip)-1], u16)
 		t.nid.SzTip[len(t.nid.SzTip)-1] = 0
+	}
+	if t.hwnd == 0 {
+		t.mu.Unlock()
+		return
 	}
 	nid := t.nid
 	nid.UFlags = nifTip
@@ -466,6 +496,14 @@ func startTrayIcon(tip string, cb trayCallbacks) *trayController {
 		tc.mu.Unlock()
 
 		tc.addIcon(syscall.Handle(hwnd))
+		// Refresh tooltip once ready in case an update arrived before hwnd existed.
+		tc.mu.Lock()
+		tipNid := tc.nid
+		tipNid.UFlags = nifTip
+		tc.mu.Unlock()
+		if tipNid.HWnd != 0 {
+			procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&tipNid)))
+		}
 
 		var m winMsg
 		for {
@@ -476,18 +514,7 @@ func startTrayIcon(tip string, cb trayCallbacks) *trayController {
 			procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
 			procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
 		}
-		tc.mu.Lock()
-		nid := tc.nid
-		icon := tc.icon
-		own := tc.ownIcon
-		tc.hwnd = 0
-		tc.icon = 0
-		tc.ownIcon = false
-		tc.mu.Unlock()
-		procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
-		if own && icon != 0 {
-			procDestroyIcon.Call(uintptr(icon))
-		}
+		tc.deleteIcon()
 	}()
 	return tc
 }
@@ -504,6 +531,7 @@ func (t *trayController) Stop() {
 		case <-done:
 		case <-time.After(1 * time.Second):
 		}
+		t.deleteIcon()
 		return
 	}
 	t.closed = true
@@ -513,10 +541,12 @@ func (t *trayController) Stop() {
 
 	activeTray.CompareAndSwap(t, nil)
 	if hwnd != 0 {
+		procPostMessageW.Call(uintptr(hwnd), wmCancelMode, 0, 0)
 		procPostMessageW.Call(uintptr(hwnd), wmClose, 0, 0)
 	}
 	select {
 	case <-done:
 	case <-time.After(1 * time.Second):
 	}
+	t.deleteIcon()
 }

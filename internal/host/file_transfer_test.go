@@ -377,3 +377,107 @@ func TestFileManagerConcurrentBufferedUploads(t *testing.T) {
 		}
 	}
 }
+
+func TestFileManagerListTruncationAndSameNameConcurrency(t *testing.T) {
+	dir := t.TempDir()
+	tr := newMockFileTransport()
+	fm := NewFileManager(tr, dir)
+	defer fm.Close()
+
+	// Create more than maxListEntries files to verify truncation.
+	for i := 0; i < maxListEntries+25; i++ {
+		name := filepath.Join(dir, "f_"+strings.Repeat("0", 4)+string(rune('a'+(i%26)))+"_"+time.Now().Format("")+intToStr(i)+".txt")
+		if err := os.WriteFile(name, []byte("x"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	fm.HandleText(mustJSON(t, proto.FileMsg{
+		Type: proto.FileListReq,
+		ID:   "ls_big",
+		Path: dir,
+	}))
+	select {
+	case resp := <-tr.textCh:
+		if !resp.OK {
+			t.Fatalf("expected list ok, got err=%q", resp.Error)
+		}
+		if len(resp.Entries) > maxListEntries {
+			t.Fatalf("expected <= %d entries, got %d", maxListEntries, len(resp.Entries))
+		}
+		if resp.Error == "" {
+			t.Fatalf("expected truncation hint in Error field")
+		}
+		raw, _ := json.Marshal(resp)
+		if len(raw) > maxListRespBytes {
+			t.Fatalf("expected list response <= %d bytes, got %d", maxListRespBytes, len(raw))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timeout waiting for list_resp")
+	}
+
+	// Concurrent same-name uploads must produce distinct saved files.
+	const sameName = "dup.txt"
+	const numDup = 6
+	for i := 0; i < numDup; i++ {
+		id := "dup_" + intToStr(i)
+		fm.HandleText(mustJSON(t, proto.FileMsg{
+			Type: proto.FileUploadMeta,
+			ID:   id,
+			Dir:  dir,
+			Name: sameName,
+			Size: 3,
+		}))
+	}
+	for i := 0; i < numDup; i++ {
+		ack := <-tr.textCh
+		if ack.Type != proto.FileUploadAck || !ack.OK {
+			t.Fatalf("expected upload ack, got %+v", ack)
+		}
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < numDup; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			id := "dup_" + intToStr(idx)
+			frame, _ := proto.EncodeFileChunk(id, []byte("abc"))
+			fm.HandleBinary(frame)
+			fm.HandleText(mustJSON(t, proto.FileMsg{
+				Type: proto.FileUploadDone,
+				ID:   id,
+			}))
+		}(i)
+	}
+	wg.Wait()
+
+	saved := make(map[string]bool, numDup)
+	deadline := time.After(5 * time.Second)
+	for len(saved) < numDup {
+		select {
+		case msg := <-tr.textCh:
+			if msg.Type != proto.FileResult || !msg.OK {
+				t.Fatalf("unexpected dup upload result: %+v", msg)
+			}
+			if saved[msg.SavedPath] {
+				t.Fatalf("duplicate saved path %q overwritten", msg.SavedPath)
+			}
+			saved[msg.SavedPath] = true
+		case <-deadline:
+			t.Fatalf("timeout waiting for dup uploads, got %d/%d", len(saved), numDup)
+		}
+	}
+}
+
+func intToStr(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/hex"
@@ -296,10 +297,16 @@ func main() {
 	}
 
 	pw := *password
-	if explicit["password"] {
+	switch {
+	case explicit["password-hash"]:
+		pw = ""
 		fileCfg.MustChangePassword = false
-	} else if pw == "" && *passwordHash == "" && envPW != "" {
+	case explicit["password"]:
+		*passwordHash = ""
+		fileCfg.MustChangePassword = false
+	case envPW != "":
 		pw = envPW
+		*passwordHash = ""
 		fileCfg.MustChangePassword = false
 	}
 	if pw == "" && *passwordHash == "" {
@@ -312,9 +319,16 @@ func main() {
 		log.Printf("[server] WARNING: 未配置访问密码，使用默认初始密码 %s（首次登录强制修改）", server.DefaultInitialPassword)
 	}
 
+	envHT := os.Getenv("PLUME_HOST_TOKEN")
 	ht := *hostToken
-	if ht == "" {
-		ht = os.Getenv("PLUME_HOST_TOKEN")
+	switch {
+	case explicit["host-token-hash"]:
+		ht = ""
+	case explicit["host-token"]:
+		*hostTokenHash = ""
+	case envHT != "":
+		ht = envHT
+		*hostTokenHash = ""
 	}
 
 	audit, err := server.NewAuditLogger(*auditLog)
@@ -337,22 +351,47 @@ func main() {
 
 	var turnMu sync.Mutex
 	var turnSrv *server.TURNServer
+	var activeTurnIP string
+	var hub *server.Hub
 	reloadTURN := func(publicIP string) error {
 		turnMu.Lock()
 		defer turnMu.Unlock()
+		newIP := strings.TrimSpace(publicIP)
+		prevIP := activeTurnIP
 		if turnSrv != nil {
 			_ = turnSrv.Close()
 			turnSrv = nil
 		}
-		if strings.TrimSpace(publicIP) == "" {
+		if newIP == "" {
+			activeTurnIP = ""
 			log.Printf("[server] embedded TURN disabled")
 			return nil
 		}
-		srv, terr := server.StartTURN(publicIP, *turnPort, *turnMinPort, *turnMaxPort, "plumedesk", secret)
+		srv, terr := server.StartTURN(newIP, *turnPort, *turnMinPort, *turnMaxPort, "plumedesk", secret)
 		if terr != nil {
+			if prevIP != "" && prevIP != newIP {
+				if rbSrv, rbErr := server.StartTURN(prevIP, *turnPort, *turnMinPort, *turnMaxPort, "plumedesk", secret); rbErr == nil {
+					turnSrv = rbSrv
+					activeTurnIP = prevIP
+					log.Printf("[server] TURN reload to %s failed (%v); rolled back to %s", newIP, terr, prevIP)
+					return terr
+				} else {
+					activeTurnIP = ""
+					if hub != nil {
+						hub.ClearTURNIP()
+					}
+					log.Printf("[server] TURN reload to %s failed (%v) and rollback to %s failed (%v)", newIP, terr, prevIP, rbErr)
+					return fmt.Errorf("%w: new=%v rollback=%v", server.ErrTURNReloadRollbackFailed, terr, rbErr)
+				}
+			}
+			activeTurnIP = ""
+			if hub != nil {
+				hub.ClearTURNIP()
+			}
 			return terr
 		}
 		turnSrv = srv
+		activeTurnIP = newIP
 		return nil
 	}
 	if *turnPublicIP != "" {
@@ -372,25 +411,29 @@ func main() {
 
 	var cfgSaveMu sync.Mutex
 	var onDevicesChange func([]server.KnownDevice)
-	var onConfigChange func(func(*server.FileConfig))
+	var onConfigChangeErr func(func(*server.FileConfig)) error
 	if *configPath != "" {
 		cfgPath := *configPath
-		onConfigChange = func(mutator func(*server.FileConfig)) {
+		onConfigChangeErr = func(mutator func(*server.FileConfig)) error {
 			cfgSaveMu.Lock()
 			defer cfgSaveMu.Unlock()
-			mutator(&fileCfg)
-			if err := server.SaveFileConfig(cfgPath, fileCfg); err != nil {
+			next := fileCfg
+			mutator(&next)
+			if err := server.SaveFileConfig(cfgPath, next); err != nil {
 				log.Printf("[server] save config failed: %v", err)
+				return err
 			}
+			fileCfg = next
+			return nil
 		}
 		onDevicesChange = func(devs []server.KnownDevice) {
-			onConfigChange(func(fc *server.FileConfig) {
+			_ = onConfigChangeErr(func(fc *server.FileConfig) {
 				fc.Devices = devs
 			})
 		}
 	}
 
-	hub := server.NewHub(server.Config{
+	hub = server.NewHub(server.Config{
 		ServerName:         *serverName,
 		AccountName:        fileCfg.AccountName,
 		Version:            Version,
@@ -413,7 +456,7 @@ func main() {
 		Audit:              audit,
 		KnownDevices:       fileCfg.Devices,
 		OnDevicesChange:    onDevicesChange,
-		OnConfigChange:     onConfigChange,
+		OnConfigChangeErr:  onConfigChangeErr,
 	})
 
 	mux := http.NewServeMux()
@@ -467,12 +510,20 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
+	shutdownDone := make(chan struct{})
 	go func() {
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 		<-sigCh
+		signal.Stop(sigCh)
 		log.Printf("[server] shutting down...")
-		_ = srv.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if serr := srv.Shutdown(ctx); serr != nil {
+			log.Printf("[server] graceful shutdown error: %v", serr)
+			_ = srv.Close()
+		}
+		close(shutdownDone)
 	}()
 
 	switch *tlsMode {
@@ -512,4 +563,8 @@ func main() {
 	if err != nil && err != http.ErrServerClosed {
 		log.Fatalf("[server] fatal: %v", err)
 	}
+	if err == http.ErrServerClosed {
+		<-shutdownDone
+	}
+	hub.Wait()
 }

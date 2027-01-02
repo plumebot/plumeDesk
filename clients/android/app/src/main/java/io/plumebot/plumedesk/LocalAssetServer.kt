@@ -2,16 +2,22 @@ package io.plumebot.plumedesk
 
 import android.content.res.AssetManager
 import android.net.Uri
-import java.io.BufferedReader
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.IOException
-import java.io.InputStreamReader
+import java.io.InputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+
+private const val MAX_HEADER_LINE_BYTES = 8 * 1024
+private const val MAX_HEADER_LINES = 100
+private const val HEADER_READ_TIMEOUT_MS = 5000
 
 /**
  * Serves embedded assets/www over http://127.0.0.1:<port>/ so WebView has a
@@ -83,16 +89,75 @@ class LocalAssetServer(private val assets: AssetManager) {
         pool = null
     }
 
+    private fun readLineBounded(
+        input: InputStream,
+        maxBytes: Int,
+        deadlineNanos: Long,
+        sock: Socket,
+    ): String? {
+        val buf = ByteArrayOutputStream(256)
+        var sawAny = false
+        var totalRead = 0
+        while (true) {
+            val remainingMs = ((deadlineNanos - System.nanoTime()) / 1_000_000L).toInt()
+            if (remainingMs <= 0) {
+                throw SocketTimeoutException("Request header read timeout")
+            }
+            sock.soTimeout = remainingMs
+            val b = input.read()
+            if (b == -1) {
+                return if (sawAny) buf.toString(Charsets.US_ASCII.name()) else null
+            }
+            sawAny = true
+            totalRead++
+            if (b == '\n'.code) {
+                break
+            }
+            if (totalRead > maxBytes + 2) {
+                throw IOException("Request header line too large")
+            }
+            if (b == '\r'.code) {
+                continue
+            }
+            if (buf.size() >= maxBytes) {
+                throw IOException("Request header line too large")
+            }
+            buf.write(b)
+        }
+        return buf.toString(Charsets.US_ASCII.name())
+    }
+
     private fun handleClient(sock: Socket) {
         try {
             sock.use { s ->
-                s.soTimeout = 5000
-                val reader = BufferedReader(InputStreamReader(s.getInputStream()))
-                val reqLine = reader.readLine() ?: return
+                val deadlineNanos = System.nanoTime() + HEADER_READ_TIMEOUT_MS * 1_000_000L
+                s.soTimeout = HEADER_READ_TIMEOUT_MS
+                val input = BufferedInputStream(s.getInputStream(), 2048)
+                val reqLine = try {
+                    readLineBounded(input, MAX_HEADER_LINE_BYTES, deadlineNanos, s)
+                } catch (_: SocketTimeoutException) {
+                    return
+                } catch (_: IOException) {
+                    val out = s.getOutputStream()
+                    val resp = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    out.write(resp.toByteArray(Charsets.US_ASCII))
+                    out.flush()
+                    return
+                } ?: return
                 // Drain remaining request headers before responding so close() never triggers TCP RST.
                 var headerLines = 0
-                while (headerLines < 100) {
-                    val line = reader.readLine() ?: break
+                while (headerLines < MAX_HEADER_LINES) {
+                    val line = try {
+                        readLineBounded(input, MAX_HEADER_LINE_BYTES, deadlineNanos, s)
+                    } catch (_: SocketTimeoutException) {
+                        return
+                    } catch (_: IOException) {
+                        val out = s.getOutputStream()
+                        val resp = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        out.write(resp.toByteArray(Charsets.US_ASCII))
+                        out.flush()
+                        return
+                    } ?: break
                     if (line.isEmpty()) break
                     headerLines++
                 }

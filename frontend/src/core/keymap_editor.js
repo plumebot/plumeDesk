@@ -74,11 +74,13 @@ export class VirtualGamepadManager {
     this.pendingTapReleases = new Set();
     this.camTouchId = null;
     this.camLast = { x: 0, y: 0 };
+    this._camDx = 0;
+    this._camDy = 0;
+    this._camTimer = null;
+    this._camRafId = null;
+    this._abort = new AbortController();
 
     this._initCameraZone();
-    if (this.editorBarEl) {
-      this._bindEditorBar();
-    }
     this.render();
   }
 
@@ -208,6 +210,7 @@ export class VirtualGamepadManager {
 
   setProfile(profileId) {
     if (!this.profiles.some((p) => p.id === profileId)) return;
+    this.releaseAll();
     this.activeProfileId = profileId;
     this.selectedId = null;
     this.render();
@@ -327,7 +330,55 @@ export class VirtualGamepadManager {
     this.camZone.classList.toggle('disabled', !enabled);
   }
 
+  _clearCamFlush() {
+    this._camDx = 0;
+    this._camDy = 0;
+    if (this._camTimer !== null) {
+      clearTimeout(this._camTimer);
+      this._camTimer = null;
+    }
+    if (this._camRafId !== null) {
+      cancelAnimationFrame(this._camRafId);
+      this._camRafId = null;
+    }
+  }
+
+  _flushCamMove() {
+    if (this._camTimer !== null) {
+      clearTimeout(this._camTimer);
+      this._camTimer = null;
+    }
+    if (this._camRafId !== null) {
+      cancelAnimationFrame(this._camRafId);
+      this._camRafId = null;
+    }
+    const dx = this._camDx;
+    const dy = this._camDy;
+    this._camDx = 0;
+    this._camDy = 0;
+    if (dx !== 0 || dy !== 0) {
+      this.client.sendMouseRel(dx, dy);
+    }
+  }
+
+  _queueCamMove(dx, dy) {
+    this._camDx += dx || 0;
+    this._camDy += dy || 0;
+    if (this._camTimer !== null || this._camRafId !== null) return;
+    this._camTimer = setTimeout(() => {
+      this._camTimer = null;
+      this._flushCamMove();
+    }, 6);
+    if (typeof requestAnimationFrame === 'function') {
+      this._camRafId = requestAnimationFrame(() => {
+        this._camRafId = null;
+        this._flushCamMove();
+      });
+    }
+  }
+
   releaseAll() {
+    this._flushCamMove();
     for (const k of Object.keys(this.activeWASD)) {
       if (this.activeWASD[k]) {
         this.activeWASD[k] = false;
@@ -345,12 +396,28 @@ export class VirtualGamepadManager {
     this.camTouchId = null;
   }
 
+  destroy() {
+    this._clearCamFlush();
+    this.releaseAll();
+    this._abort.abort();
+    if (this.camZone) {
+      this.camZone.remove();
+      this.camZone = null;
+    }
+    if (this.itemsLayer) {
+      this.itemsLayer.innerHTML = '';
+      this.itemsLayer.remove();
+      this.itemsLayer = null;
+    }
+  }
+
   _initCameraZone() {
     const cam = document.createElement('div');
     cam.className = 'pad-camera-zone';
     cam.id = 'pad-camera-zone';
     this.overlayEl.appendChild(cam);
     this.camZone = cam;
+    const sig = this._abort.signal;
 
     cam.addEventListener('touchstart', (e) => {
       const prof = this.getActiveProfile();
@@ -361,7 +428,7 @@ export class VirtualGamepadManager {
       e.preventDefault();
       this.camTouchId = t.identifier;
       this.camLast = { x: t.clientX, y: t.clientY };
-    }, { passive: false });
+    }, { passive: false, signal: sig });
 
     cam.addEventListener('touchmove', (e) => {
       const prof = this.getActiveProfile();
@@ -373,19 +440,20 @@ export class VirtualGamepadManager {
         const dx = (t.clientX - this.camLast.x) * sens;
         const dy = (t.clientY - this.camLast.y) * sens;
         this.camLast = { x: t.clientX, y: t.clientY };
-        this.client.sendMouseRel(dx, dy);
+        this._queueCamMove(dx, dy);
       }
-    }, { passive: false });
+    }, { passive: false, signal: sig });
 
     const endCam = (e) => {
       for (const t of e.changedTouches) {
         if (t.identifier === this.camTouchId) {
+          this._flushCamMove();
           this.camTouchId = null;
         }
       }
     };
-    cam.addEventListener('touchend', endCam);
-    cam.addEventListener('touchcancel', endCam);
+    cam.addEventListener('touchend', endCam, { signal: sig });
+    cam.addEventListener('touchcancel', endCam, { signal: sig });
 
     this.itemsLayer = document.createElement('div');
     this.itemsLayer.className = 'pad-items-layer';
@@ -453,6 +521,7 @@ export class VirtualGamepadManager {
       wrap.addEventListener('touchstart', (e) => {
         e.preventDefault();
         e.stopPropagation();
+        if (joyId !== null) return;
         const t = e.changedTouches[0];
         if (!t) return;
         joyId = t.identifier;
@@ -656,155 +725,6 @@ export class VirtualGamepadManager {
     });
   }
 
-  _bindEditorBar() {
-    const bar = this.editorBarEl;
-    if (!bar) return;
-    const $b = (id) => bar.querySelector(`#${id}`);
-    const on = (id, ev, fn) => {
-      const el = $b(id);
-      if (el) el.addEventListener(ev, fn);
-    };
-
-    on('pad-profile-select', 'change', (e) => {
-      this.activeProfileId = e.target.value;
-      this.selectedId = null;
-      this.render();
-    });
-
-    on('pad-profile-new', 'click', () => {
-      const name = prompt('输入新键位方案名称：', `自定义方案 ${this.profiles.length + 1}`);
-      if (!name) return;
-      const cur = clone(this.getActiveProfile());
-      cur.id = `custom_${Date.now().toString(36)}`;
-      cur.name = name.trim();
-      this.profiles.push(cur);
-      this.activeProfileId = cur.id;
-      this._saveProfiles();
-      this.render();
-    });
-
-    on('pad-profile-del', 'click', () => {
-      if (this.profiles.length <= 1) {
-        this.onToast('至少保留一个方案');
-        return;
-      }
-      this.profiles = this.profiles.filter((p) => p.id !== this.activeProfileId);
-      this.activeProfileId = this.profiles[0].id;
-      this.selectedId = null;
-      this._saveProfiles();
-      this.render();
-    });
-
-    on('pad-profile-reset', 'click', () => {
-      this.profiles = defaultProfiles();
-      this.activeProfileId = this.profiles[0].id;
-      this.selectedId = null;
-      this._saveProfiles();
-      this.render();
-      this.onToast('已恢复默认键位');
-    });
-
-    on('pad-export-btn', 'click', () => {
-      const data = JSON.stringify(this.profiles, null, 2);
-      const blob = new Blob([data], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'plumedesk-gamepad-profiles.json';
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 2000);
-    });
-
-    on('pad-import-input', 'change', async (e) => {
-      const file = e.target.files?.[0];
-      e.target.value = '';
-      if (!file) return;
-      try {
-        const sanitized = this._sanitizeProfiles(JSON.parse(await file.text()));
-        if (sanitized.length > 0) {
-          this.profiles = sanitized;
-          this.activeProfileId = sanitized[0].id;
-          this._saveProfiles();
-          this.render();
-          this.onToast('已导入键位方案');
-        } else {
-          this.onToast('未找到有效的键位方案');
-        }
-      } catch {
-        this.onToast('JSON 文件格式错误');
-      }
-    });
-
-    on('pad-add-btn', 'click', () => {
-      const form = $b('pad-add-form');
-      if (form) form.classList.toggle('hidden');
-    });
-
-    on('pad-add-confirm', 'click', () => {
-      const kind = $b('pad-add-kind')?.value || 'key';
-      const label = $b('pad-add-label')?.value.trim() || 'Key';
-      const bind = $b('pad-add-bind')?.value.trim() || '';
-      const item = {
-        id: `item_${Date.now().toString(36)}`,
-        kind,
-        label,
-        x: 50,
-        y: 50,
-        scale: 1.0,
-        opacity: 0.85,
-      };
-      if (kind === 'key') item.code = bind || 'KeyG';
-      else if (kind === 'mouse') item.mouse = Number(bind) || 0;
-      else if (kind === 'macro') item.macro = bind || 'ControlLeft+KeyC';
-      const prof = this.getActiveProfile();
-      prof.items.push(item);
-      this.selectedId = item.id;
-      const form = $b('pad-add-form');
-      if (form) form.classList.add('hidden');
-      this._saveProfiles();
-      this.render();
-    });
-
-    on('pad-item-scale', 'input', (e) => {
-      const item = this._getSelectedItem();
-      if (!item) return;
-      item.scale = Number(e.target.value);
-      const el = Array.from(this.itemsLayer.children).find((n) => n.dataset.id === item.id);
-      if (el) el.style.transform = `translate(-50%, -50%) scale(${item.scale})`;
-      this._saveProfiles();
-    });
-
-    on('pad-item-opacity', 'input', (e) => {
-      const item = this._getSelectedItem();
-      if (!item) return;
-      item.opacity = Number(e.target.value);
-      const el = Array.from(this.itemsLayer.children).find((n) => n.dataset.id === item.id);
-      if (el) el.style.opacity = String(item.opacity);
-      this._saveProfiles();
-    });
-
-    on('pad-cam-sens', 'input', (e) => {
-      const prof = this.getActiveProfile();
-      if (!prof) return;
-      prof.camSens = Number(e.target.value);
-      this._saveProfiles();
-    });
-
-    on('pad-item-del', 'click', () => {
-      if (!this.selectedId) return;
-      const prof = this.getActiveProfile();
-      prof.items = prof.items.filter((i) => i.id !== this.selectedId);
-      this.selectedId = null;
-      this._saveProfiles();
-      this.render();
-    });
-
-    on('pad-edit-done', 'click', () => {
-      this.setEditing(false);
-      this.onToast('键位布局已保存');
-    });
-  }
-
   _getSelectedItem() {
     if (!this.selectedId) return null;
     return this.getActiveProfile()?.items.find((i) => i.id === this.selectedId) || null;
@@ -812,39 +732,5 @@ export class VirtualGamepadManager {
 
   _syncEditorControls() {
     this._emitChange();
-    const bar = this.editorBarEl;
-    if (!bar) return;
-    const $b = (id) => bar.querySelector(`#${id}`);
-    const sel = $b('pad-profile-select');
-    if (sel) {
-      sel.innerHTML = '';
-      for (const p of this.profiles) {
-        const opt = document.createElement('option');
-        opt.value = p.id;
-        opt.textContent = p.name;
-        sel.appendChild(opt);
-      }
-      sel.value = this.activeProfileId;
-    }
-
-    const prof = this.getActiveProfile();
-    const camSens = $b('pad-cam-sens');
-    if (prof && camSens) {
-      camSens.value = String(prof.camSens ?? 1.4);
-    }
-
-    const item = this._getSelectedItem();
-    const selName = $b('pad-selected-name');
-    if (selName) selName.textContent = item ? `已选: ${item.label}` : '点选控件可调整';
-    const scaleEl = $b('pad-item-scale');
-    const opacityEl = $b('pad-item-opacity');
-    const delEl = $b('pad-item-del');
-    if (scaleEl) scaleEl.disabled = !item;
-    if (opacityEl) opacityEl.disabled = !item;
-    if (delEl) delEl.disabled = !item;
-    if (item) {
-      if (scaleEl) scaleEl.value = String(item.scale ?? 1);
-      if (opacityEl) opacityEl.value = String(item.opacity ?? 0.85);
-    }
   }
 }

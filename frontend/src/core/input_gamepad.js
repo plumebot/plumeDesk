@@ -163,8 +163,12 @@ export class PhysicalGamepadController {
   }
 
   _pollOnce() {
-    if (!this.enabled || !this.isActiveFn()) {
+    if (!this.enabled) {
       if (this.lastState.size > 0) this.resetAll();
+      return;
+    }
+    if (!this.isActiveFn()) {
+      if (this.lastState.size > 0) this.zeroAll();
       return;
     }
     if (!this.client.inputDC || this.client.inputDC.readyState !== 'open') {
@@ -230,6 +234,16 @@ export class PhysicalGamepadController {
     this.lastState.delete(slot);
     this.client.sendGamepadState(slot, 0, 0, 0, 0, 0, 0, 0);
     this.client.sendCtrl({ type: 'gamepad_disconnect', gamepad_index: slot });
+  }
+
+  zeroAll() {
+    const zeroSig = '0|0|0|0|0|0|0';
+    for (const [slot, sig] of this.lastState.entries()) {
+      if (sig !== zeroSig) {
+        this.lastState.set(slot, zeroSig);
+        this.client.sendGamepadState(slot, 0, 0, 0, 0, 0, 0, 0);
+      }
+    }
   }
 
   resetAll() {

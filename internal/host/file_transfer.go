@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -27,6 +28,9 @@ const (
 	defaultMaxConcurrent   int    = 8
 	maxTransferIDLen       int    = 64
 	maxFilenameBytes       int    = 200
+	maxListEntries         int    = 500
+	maxListRespBytes       int    = 180 * 1024
+	maxConcurrentLists     int    = 2
 )
 
 // FileManagerOptions configures security boundaries and limits for FileManager.
@@ -84,6 +88,8 @@ type FileManager struct {
 	maxConcurrent  int
 
 	mu        sync.Mutex
+	renameMu  sync.Mutex
+	listSem   chan struct{}
 	closed    bool
 	uploads   map[string]*uploadState
 	downloads map[string]*downloadState
@@ -123,6 +129,7 @@ func NewFileManagerWithOptions(tr FileTransport, opts FileManagerOptions) *FileM
 		disabled:       opts.Disabled,
 		maxUploadBytes: maxUpload,
 		maxConcurrent:  maxConc,
+		listSem:        make(chan struct{}, maxConcurrentLists),
 		uploads:        make(map[string]*uploadState),
 		downloads:      make(map[string]*downloadState),
 	}
@@ -168,6 +175,9 @@ func resolveEvalSymlinksAllowMissing(path string) (string, error) {
 			}
 			return resolved, nil
 		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
 			return "", err
@@ -180,10 +190,16 @@ func resolveEvalSymlinksAllowMissing(path string) (string, error) {
 func isPathWithinRoot(root, target string) bool {
 	realRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
 		realRoot = filepath.Clean(root)
 	}
 	realTarget, err := resolveEvalSymlinksAllowMissing(target)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
 		realTarget = filepath.Clean(target)
 	}
 	rRoot := realRoot
@@ -307,7 +323,9 @@ func (m *FileManager) sendJSON(msg proto.FileMsg) {
 	if err != nil {
 		return
 	}
-	_ = m.tr.SendText(string(raw))
+	if err := m.tr.SendText(string(raw)); err != nil {
+		log.Printf("[file] sendJSON(%s, id=%s) failed: %v", msg.Type, msg.ID, err)
+	}
 }
 
 // HandleText processes a JSON control message from the "file" DataChannel.
@@ -318,7 +336,7 @@ func (m *FileManager) HandleText(data []byte) {
 	}
 	switch msg.Type {
 	case proto.FileListReq:
-		m.handleList(msg)
+		m.dispatchList(msg)
 	case proto.FileUploadMeta:
 		m.handleUploadMeta(msg)
 	case proto.FileUploadDone:
@@ -327,6 +345,29 @@ func (m *FileManager) HandleText(data []byte) {
 		m.handleDownloadReq(msg)
 	case proto.FileCancel:
 		m.handleCancel(msg.ID)
+	}
+}
+
+func (m *FileManager) dispatchList(msg proto.FileMsg) {
+	m.mu.Lock()
+	closed := m.closed
+	m.mu.Unlock()
+	if closed {
+		return
+	}
+	select {
+	case m.listSem <- struct{}{}:
+		go func() {
+			defer func() { <-m.listSem }()
+			m.handleList(msg)
+		}()
+	default:
+		m.sendJSON(proto.FileMsg{
+			Type:  proto.FileListResp,
+			ID:    msg.ID,
+			OK:    false,
+			Error: "目录浏览请求过于频繁，请稍后重试",
+		})
 	}
 }
 
@@ -438,7 +479,13 @@ func (m *FileManager) handleList(msg proto.FileMsg) {
 	if parent == target || (m.allowedRoot != "" && !isPathWithinRoot(m.allowedRoot, parent)) {
 		parent = ""
 	}
-	m.sendJSON(proto.FileMsg{
+	totalItems := len(items)
+	truncated := false
+	if len(items) > maxListEntries {
+		items = items[:maxListEntries]
+		truncated = true
+	}
+	resp := proto.FileMsg{
 		Type:      proto.FileListResp,
 		ID:        msg.ID,
 		Path:      target,
@@ -446,7 +493,26 @@ func (m *FileManager) handleList(msg proto.FileMsg) {
 		OK:        true,
 		Entries:   items,
 		Shortcuts: listShortcuts(m.defaultDir, m.allowedRoot),
-	})
+	}
+	for len(resp.Entries) > 0 {
+		raw, merr := json.Marshal(resp)
+		if merr != nil {
+			break
+		}
+		if len(raw) <= maxListRespBytes {
+			break
+		}
+		truncated = true
+		nextLen := len(resp.Entries) / 2
+		if nextLen == len(resp.Entries) {
+			nextLen--
+		}
+		resp.Entries = resp.Entries[:nextLen]
+	}
+	if truncated {
+		resp.Error = fmt.Sprintf("目录条目过多，已截断显示前 %d/%d 项", len(resp.Entries), totalItems)
+	}
+	m.sendJSON(resp)
 }
 
 var windowsReservedNames = map[string]bool{
@@ -717,8 +783,11 @@ func (m *FileManager) handleUploadDone(msg proto.FileMsg) {
 		return
 	}
 
+	m.renameMu.Lock()
 	dest := uniqueDestPath(dir, name)
-	if err := os.Rename(tempPath, dest); err != nil {
+	err := os.Rename(tempPath, dest)
+	m.renameMu.Unlock()
+	if err != nil {
 		_ = os.Remove(tempPath)
 		m.sendJSON(proto.FileMsg{Type: proto.FileResult, ID: msg.ID, OK: false, Error: err.Error()})
 		return

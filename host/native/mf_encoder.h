@@ -28,11 +28,12 @@ public:
 
     void RequestIDR();
     void SetBitrate(int bitrate_kbps);
-    void SetFPS(int fps);
+    bool SetFPS(int fps);
 
     const std::string& EncoderName() const { return encoder_name_; }
     bool IsHardware() const { return is_hardware_; }
     bool UsingZeroCopy() const { return using_zero_copy_; }
+    bool LastInputSent() const { return last_input_sent_; }
     int ActiveCodec() const { return codec_; }
     int Width() const { return width_; }
     int Height() const { return height_; }
@@ -41,7 +42,8 @@ private:
     bool InitExact(int width, int height, int fps, int bitrate_kbps, int codec, ID3D11Device* d3d11_device);
     bool TryCreateMFT(UINT32 flags, bool hardware, int codec, ID3D11Device* d3d11_device);
     bool ConfigureTypes();
-    void ConfigureCodecAPI();
+    void ConfigureCodecAPISession();
+    void ConfigureCodecAPIDynamic();
     void ExtractSeqHeaderFromOutputType();
     void ParseAndCacheParamSets(const uint8_t* data, size_t len, bool& has_vps, bool& has_sps, bool& has_pps, bool& has_idr);
     bool PullOutput(std::vector<uint8_t>& out_annexb, bool& out_keyframe);
@@ -60,6 +62,7 @@ private:
     bool using_zero_copy_ = false;
     bool streaming_started_ = false;
     bool need_idr_ = true;
+    bool last_input_sent_ = false;
     int pending_inputs_ = 0;
 
     int codec_ = 0; // 0 = H.264, 1 = H.265/HEVC
@@ -91,5 +94,4 @@ private:
     std::vector<uint8_t> cached_vps_;
     std::vector<uint8_t> cached_sps_;
     std::vector<uint8_t> cached_pps_;
-    std::vector<uint8_t> tmp_buf_;
 };

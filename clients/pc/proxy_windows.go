@@ -11,11 +11,14 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	xproxy "golang.org/x/net/proxy"
 	"golang.org/x/sys/windows/registry"
 )
+
+const proxySettingsCacheTTL = 3 * time.Second
 
 type winProxySettings struct {
 	Enabled  bool
@@ -23,7 +26,16 @@ type winProxySettings struct {
 	Override string
 }
 
-func readWindowsProxySettings() winProxySettings {
+var (
+	proxyCacheMu       sync.Mutex
+	proxyCacheAt       time.Time
+	proxyCacheSettings winProxySettings
+
+	socksDialerCacheMu sync.Mutex
+	socksDialerCache   = make(map[string]xproxy.Dialer)
+)
+
+func readWindowsProxySettingsUncached() winProxySettings {
 	k, err := registry.OpenKey(
 		registry.CURRENT_USER,
 		`Software\Microsoft\Windows\CurrentVersion\Internet Settings`,
@@ -45,6 +57,24 @@ func readWindowsProxySettings() winProxySettings {
 		Server:   strings.TrimSpace(srv),
 		Override: strings.TrimSpace(ovr),
 	}
+}
+
+func readWindowsProxySettings() winProxySettings {
+	proxyCacheMu.Lock()
+	if !proxyCacheAt.IsZero() && time.Since(proxyCacheAt) < proxySettingsCacheTTL {
+		s := proxyCacheSettings
+		proxyCacheMu.Unlock()
+		return s
+	}
+	proxyCacheMu.Unlock()
+
+	s := readWindowsProxySettingsUncached()
+
+	proxyCacheMu.Lock()
+	proxyCacheSettings = s
+	proxyCacheAt = time.Now()
+	proxyCacheMu.Unlock()
+	return s
 }
 
 func parseProxyServerValue(raw, scheme string) string {
@@ -210,6 +240,22 @@ func windowsSystemProxyURL(req *http.Request) (*url.URL, error) {
 	return windowsSystemProxyURLFrom(req.URL, readWindowsProxySettings())
 }
 
+// windowsHTTPProxyURL returns the HTTP/HTTPS proxy URL, returning nil for Windows system SOCKS5
+// proxies because newProxyAwareDialContext handles SOCKS5 routing dynamically via ContextDialer.
+func windowsHTTPProxyURL(req *http.Request) (*url.URL, error) {
+	if req == nil || req.URL == nil {
+		return nil, nil
+	}
+	pu, err := windowsSystemProxyURLFrom(req.URL, readWindowsProxySettings())
+	if err != nil || pu == nil {
+		return nil, err
+	}
+	if !hasEnvProxy() && strings.HasPrefix(strings.ToLower(pu.Scheme), "socks") {
+		return nil, nil
+	}
+	return pu, nil
+}
+
 func hasEnvProxy() bool {
 	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
 		if strings.TrimSpace(os.Getenv(k)) != "" {
@@ -260,43 +306,73 @@ func isVPNOrProxyActive() bool {
 	return false
 }
 
+func getOrCreateSOCKSDialer(pu *url.URL, baseDialer *net.Dialer) (xproxy.Dialer, error) {
+	key := pu.String()
+	socksDialerCacheMu.Lock()
+	if sd, ok := socksDialerCache[key]; ok {
+		socksDialerCacheMu.Unlock()
+		return sd, nil
+	}
+	socksDialerCacheMu.Unlock()
+
+	var auth *xproxy.Auth
+	if pu.User != nil {
+		pw, _ := pu.User.Password()
+		auth = &xproxy.Auth{User: pu.User.Username(), Password: pw}
+	}
+	sd, err := xproxy.SOCKS5("tcp", pu.Host, auth, baseDialer)
+	if err != nil {
+		return nil, err
+	}
+	socksDialerCacheMu.Lock()
+	if len(socksDialerCache) > 8 {
+		clear(socksDialerCache)
+	}
+	socksDialerCache[key] = sd
+	socksDialerCacheMu.Unlock()
+	return sd, nil
+}
+
+func newProxyAwareDialContext(baseDialer *net.Dialer) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if !hasEnvProxy() {
+			settings := readWindowsProxySettings()
+			if settings.Enabled {
+				if raw := parseProxyServerValue(settings.Server, "https"); strings.HasPrefix(strings.ToLower(raw), "socks") {
+					host, _, err := net.SplitHostPort(addr)
+					if err != nil {
+						host = addr
+					}
+					if !shouldBypassProxy(host, settings.Override) {
+						if pu, perr := url.Parse(raw); perr == nil && pu.Host != "" {
+							if sd, serr := getOrCreateSOCKSDialer(pu, baseDialer); serr == nil {
+								if cd, ok := sd.(xproxy.ContextDialer); ok {
+									return cd.DialContext(ctx, network, addr)
+								}
+								return sd.Dial(network, addr)
+							}
+						}
+					}
+				}
+			}
+		}
+		return baseDialer.DialContext(ctx, network, addr)
+	}
+}
+
 func newProxyAwareTransport(tlsCfg *tls.Config) *http.Transport {
 	baseDialer := &net.Dialer{
 		Timeout:   10 * time.Second,
 		KeepAlive: 30 * time.Second,
 	}
-	tr := &http.Transport{
+	return &http.Transport{
 		TLSClientConfig:     tlsCfg,
 		MaxIdleConnsPerHost: 16,
 		IdleConnTimeout:     60 * time.Second,
 		TLSHandshakeTimeout: 10 * time.Second,
-		Proxy:               windowsSystemProxyURL,
-		DialContext:         baseDialer.DialContext,
+		Proxy:               windowsHTTPProxyURL,
+		DialContext:         newProxyAwareDialContext(baseDialer),
 	}
-	// If Windows system proxy is explicitly configured as SOCKS5, route DialContext through SOCKS5.
-	settings := readWindowsProxySettings()
-	if !hasEnvProxy() && settings.Enabled {
-		if raw := parseProxyServerValue(settings.Server, "https"); strings.HasPrefix(strings.ToLower(raw), "socks") {
-			if pu, err := url.Parse(raw); err == nil && pu.Host != "" {
-				var auth *xproxy.Auth
-				if pu.User != nil {
-					pw, _ := pu.User.Password()
-					auth = &xproxy.Auth{User: pu.User.Username(), Password: pw}
-				}
-				if sd, err := xproxy.SOCKS5("tcp", pu.Host, auth, baseDialer); err == nil {
-					tr.Proxy = nil
-					tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-						host, _, _ := net.SplitHostPort(addr)
-						if shouldBypassProxy(host, settings.Override) {
-							return baseDialer.DialContext(ctx, network, addr)
-						}
-						return sd.Dial(network, addr)
-					}
-				}
-			}
-		}
-	}
-	return tr
 }
 
 func newProxyAwareHTTPClient(timeout time.Duration) *http.Client {
@@ -326,6 +402,7 @@ func newDirectHTTPClient(timeout time.Duration) *http.Client {
 			Proxy:               nil,
 			DialContext:         dialer.DialContext,
 			TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
+			IdleConnTimeout:     30 * time.Second,
 			TLSHandshakeTimeout: 10 * time.Second,
 		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {

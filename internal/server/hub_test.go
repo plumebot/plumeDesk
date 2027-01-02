@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -853,4 +854,73 @@ func TestBroadcastDevicesPreparedAndNonBlocking(t *testing.T) {
 		t.Fatalf("expected lastBroadcastSeq to stay 100, got %d", blocked.lastBroadcastSeq)
 	}
 	blocked.writeMu.Unlock()
+}
+
+func TestStopSessionConcurrentRace(t *testing.T) {
+	hub := NewHub(Config{Password: "secret123"})
+	ts := httptest.NewServer(http.HandlerFunc(hub.ServeWS))
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	hostConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial host: %v", err)
+	}
+	defer hostConn.Close()
+	_ = hostConn.WriteJSON(proto.SignalMsg{Type: proto.MsgAuth, Token: "secret123", Role: proto.RoleHost})
+	var hAuth proto.SignalMsg
+	if err := hostConn.ReadJSON(&hAuth); err != nil || hAuth.Type != proto.MsgAuthOK {
+		t.Fatalf("host auth failed: err=%v msg=%+v", err, hAuth)
+	}
+	_ = hostConn.WriteJSON(proto.SignalMsg{Type: proto.MsgHostRegister, DeviceName: "RaceHost", Width: 1280, Height: 720})
+
+	clientConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial client: %v", err)
+	}
+	defer clientConn.Close()
+	_ = clientConn.WriteJSON(proto.SignalMsg{Type: proto.MsgAuth, Token: "secret123", Role: proto.RoleClient})
+	var cAuth proto.SignalMsg
+	if err := clientConn.ReadJSON(&cAuth); err != nil || cAuth.Type != proto.MsgAuthOK {
+		t.Fatalf("client auth failed: err=%v msg=%+v", err, cAuth)
+	}
+
+	// Wait until host registration is complete.
+	var hostID string
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		devs := hub.snapshotDevices()
+		if len(devs) == 1 && devs[0].DeviceName == "RaceHost" {
+			hostID = devs[0].DeviceID
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if hostID == "" {
+		t.Fatalf("host did not register in time")
+	}
+
+	hub.mu.RLock()
+	hostPeer := hub.hosts[hostID]
+	clientPeer := hub.clients[cAuth.DeviceID]
+	hub.mu.RUnlock()
+
+	for iter := 0; iter < 50; iter++ {
+		hub.startSession(clientPeer, hostID, proto.CodecH264, "", true)
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			hub.stopSession("", clientPeer, "client_stop")
+		}()
+		go func() {
+			defer wg.Done()
+			hub.stopSession("", hostPeer, "host_stop")
+		}()
+		go func() {
+			defer wg.Done()
+			hub.stopSession("", clientPeer, "client_stop_2")
+		}()
+		wg.Wait()
+	}
 }

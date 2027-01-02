@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -64,8 +66,10 @@ type shellExecuteInfoW struct {
 }
 
 type hostManager struct {
+	opMu       sync.Mutex
 	mu         sync.Mutex
 	cmd        *exec.Cmd
+	job        windows.Handle
 	waitDone   chan struct{}
 	starting   bool
 	running    bool
@@ -78,9 +82,83 @@ type hostManager struct {
 }
 
 func newHostManager() *hostManager {
-	return &hostManager{
-		lastLog: "未启动本机被控",
+	return &hostManager{}
+}
+
+func createKillOnCloseJob() (windows.Handle, error) {
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return 0, err
 	}
+	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	_, err = windows.SetInformationJobObject(
+		job,
+		windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&info)),
+		uint32(unsafe.Sizeof(info)),
+	)
+	if err != nil {
+		_ = windows.CloseHandle(job)
+		return 0, err
+	}
+	return job, nil
+}
+
+func assignProcessToJob(job windows.Handle, pid int) error {
+	hProc, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(pid))
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(hProc)
+	return windows.AssignProcessToJobObject(job, hProc)
+}
+
+func restrictHostTokenACL(path string) error {
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;SY)(A;;FA;;;BA)")
+	if err != nil {
+		return err
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil || dacl == nil {
+		return fmt.Errorf("解析 host.token DACL 失败: %v", err)
+	}
+	return windows.SetNamedSecurityInfo(
+		path,
+		windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil,
+		nil,
+		dacl,
+		nil,
+	)
+}
+
+func removeHostToken(path string) {
+	if err := os.Remove(path); err == nil || os.IsNotExist(err) {
+		return
+	}
+	// Owner can still adjust DACL to clean up a token file after elevated launch failure.
+	if tok, err := windows.OpenCurrentProcessToken(); err == nil {
+		defer tok.Close()
+		if tu, err := tok.GetTokenUser(); err == nil && tu.User.Sid != nil {
+			sddl := fmt.Sprintf("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;%s)", tu.User.Sid.String())
+			if sd, err := windows.SecurityDescriptorFromString(sddl); err == nil {
+				if dacl, _, err := sd.DACL(); err == nil && dacl != nil {
+					_ = windows.SetNamedSecurityInfo(
+						path,
+						windows.SE_FILE_OBJECT,
+						windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+						nil,
+						nil,
+						dacl,
+						nil,
+					)
+				}
+			}
+		}
+	}
+	_ = os.Remove(path)
 }
 
 func (m *hostManager) SetStatusHandler(fn func(LocalHostStatus)) {
@@ -192,15 +270,20 @@ func (m *hostManager) Status() LocalHostStatus {
 	serverURL := m.serverURL
 	deviceName := m.deviceName
 	lastErr := m.lastErr
+	rawLog := strings.TrimSpace(m.lastLog)
 	m.mu.Unlock()
 
-	lastLog := "未启动本机被控"
-	if !running && svcRunning {
-		lastLog = "无人值守服务运行中"
-	} else if !running && svcInstalled && !svcRunning {
-		lastLog = "无人值守服务已暂停"
-	} else if running {
-		lastLog = "本机被控运行中"
+	lastLog := rawLog
+	if lastLog == "" {
+		if !running && svcRunning {
+			lastLog = "无人值守服务运行中"
+		} else if !running && svcInstalled && !svcRunning {
+			lastLog = "无人值守服务已暂停"
+		} else if running {
+			lastLog = "本机被控运行中"
+		} else {
+			lastLog = "未启动本机被控"
+		}
 	}
 
 	return LocalHostStatus{
@@ -216,6 +299,9 @@ func (m *hostManager) Status() LocalHostStatus {
 }
 
 func (m *hostManager) Start(serverURL, hostToken, deviceName string, insecure bool) (LocalHostStatus, error) {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
 	svcInstalled, svcRunning := queryHostServiceState()
 	if svcRunning {
 		// Never spawn a competing user-mode host when the SYSTEM unattended service is active.
@@ -279,10 +365,20 @@ func (m *hostManager) Start(serverURL, hostToken, deviceName string, insecure bo
 		return m.Status(), err
 	}
 
+	var job windows.Handle
+	if j, jerr := createKillOnCloseJob(); jerr == nil {
+		if aerr := assignProcessToJob(j, cmd.Process.Pid); aerr == nil {
+			job = j
+		} else {
+			_ = windows.CloseHandle(j)
+		}
+	}
+
 	waitDone := make(chan struct{})
 	m.mu.Lock()
 	m.starting = false
 	m.cmd = cmd
+	m.job = job
 	m.waitDone = waitDone
 	m.running = true
 	m.pid = cmd.Process.Pid
@@ -299,17 +395,29 @@ func (m *hostManager) Start(serverURL, hostToken, deviceName string, insecure bo
 		if r == nil {
 			return
 		}
-		sc := bufio.NewScanner(r)
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			if line == "" {
-				continue
+		br := bufio.NewReaderSize(r, 16*1024)
+		for {
+			chunk, isPrefix, err := br.ReadLine()
+			if len(chunk) > 0 {
+				line := string(chunk)
+				// Drain overly long lines without allocating unbounded buffers or blocking child output.
+				for isPrefix && err == nil {
+					_, isPrefix, err = br.ReadLine()
+				}
+				if s := strings.TrimSpace(line); s != "" {
+					if len(s) > 4096 {
+						s = s[:4096]
+					}
+					m.mu.Lock()
+					if m.cmd == cmd {
+						m.lastLog = s
+					}
+					m.mu.Unlock()
+				}
 			}
-			m.mu.Lock()
-			if m.cmd == cmd {
-				m.lastLog = line
+			if err != nil {
+				return
 			}
-			m.mu.Unlock()
 		}
 	}
 	logWG.Add(2)
@@ -320,8 +428,11 @@ func (m *hostManager) Start(serverURL, hostToken, deviceName string, insecure bo
 		defer close(waitDone)
 		logWG.Wait()
 		werr := cmd.Wait()
+		var jobToClose windows.Handle
 		m.mu.Lock()
 		if m.cmd == cmd {
+			jobToClose = m.job
+			m.job = 0
 			m.cmd = nil
 			m.waitDone = nil
 			m.running = false
@@ -334,23 +445,31 @@ func (m *hostManager) Start(serverURL, hostToken, deviceName string, insecure bo
 			}
 		}
 		m.mu.Unlock()
+		if jobToClose != 0 {
+			_ = windows.CloseHandle(jobToClose)
+		}
 		m.emitStatus()
 	}()
 
 	return m.Status(), nil
 }
 
-func (m *hostManager) stopUserProcess() {
+func (m *hostManager) stopUserProcessLocked() {
 	m.mu.Lock()
 	cmd := m.cmd
+	job := m.job
 	waitDone := m.waitDone
 	m.cmd = nil
+	m.job = 0
 	m.waitDone = nil
 	m.running = false
 	m.pid = 0
-	m.lastLog = "未启动本机被控"
+	m.lastLog = ""
 	m.mu.Unlock()
 
+	if job != 0 {
+		_ = windows.CloseHandle(job)
+	}
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
 		if waitDone != nil {
@@ -362,7 +481,17 @@ func (m *hostManager) stopUserProcess() {
 	}
 }
 
+func (m *hostManager) StopUserProcess() {
+	m.opMu.Lock()
+	m.stopUserProcessLocked()
+	m.opMu.Unlock()
+	m.emitStatus()
+}
+
 func (m *hostManager) Stop() (LocalHostStatus, error) {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
 	m.mu.Lock()
 	hasUserProc := m.cmd != nil
 	m.mu.Unlock()
@@ -377,7 +506,7 @@ func (m *hostManager) Stop() (LocalHostStatus, error) {
 		return m.Status(), err
 	}
 
-	m.stopUserProcess()
+	m.stopUserProcessLocked()
 	m.emitStatus()
 	return m.Status(), nil
 }
@@ -428,10 +557,23 @@ func shellExecuteRunAsWait(exe, params string) error {
 	}
 	if sei.HProcess != 0 {
 		defer syscall.CloseHandle(sei.HProcess)
-		_, _ = syscall.WaitForSingleObject(sei.HProcess, 60000)
-		var exitCode uint32
-		if err := syscall.GetExitCodeProcess(sei.HProcess, &exitCode); err == nil && exitCode != 0 {
-			return fmt.Errorf("提权操作失败 (exit=%d)", exitCode)
+		ev, werr := syscall.WaitForSingleObject(sei.HProcess, 60000)
+		if werr != nil {
+			return fmt.Errorf("等待提权操作失败: %v", werr)
+		}
+		switch ev {
+		case syscall.WAIT_OBJECT_0:
+			var exitCode uint32
+			if err := syscall.GetExitCodeProcess(sei.HProcess, &exitCode); err != nil {
+				return fmt.Errorf("获取提权操作退出码失败: %v", err)
+			}
+			if exitCode != 0 {
+				return fmt.Errorf("提权操作失败 (exit=%d)", exitCode)
+			}
+		case syscall.WAIT_TIMEOUT:
+			return fmt.Errorf("提权操作超时")
+		default:
+			return fmt.Errorf("等待提权操作异常 (event=%d)", ev)
 		}
 	}
 	return nil
@@ -484,18 +626,25 @@ func (m *hostManager) InstallService(serverURL, hostToken, deviceName string, in
 	if err := rejectControlChars(deviceName); err != nil {
 		return "", err
 	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
 	hostExe, err := findHostExe()
 	if err != nil {
 		return "", err
 	}
 	// Stop user-mode local host first to avoid duplicate agents competing for capture/signaling.
-	m.stopUserProcess()
+	m.stopUserProcessLocked()
 
 	tokFile := resolveServiceTokenPath()
 	if err := os.MkdirAll(filepath.Dir(tokFile), 0700); err != nil {
 		return "", err
 	}
 	if err := os.WriteFile(tokFile, []byte(hostToken), 0600); err != nil {
+		return "", err
+	}
+	if err := restrictHostTokenACL(tokFile); err != nil {
+		removeHostToken(tokFile)
 		return "", err
 	}
 	wsURL := toWSURL(serverURL)
@@ -511,6 +660,7 @@ func (m *hostManager) InstallService(serverURL, hostToken, deviceName string, in
 		parts = append(parts, "-insecure")
 	}
 	if err := shellExecuteRunAsWait(hostExe, strings.Join(parts, " ")); err != nil {
+		removeHostToken(tokFile)
 		return "", err
 	}
 	m.emitStatus()
@@ -518,6 +668,9 @@ func (m *hostManager) InstallService(serverURL, hostToken, deviceName string, in
 }
 
 func (m *hostManager) UninstallService() (string, error) {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
 	hostExe, err := findHostExe()
 	if err != nil {
 		return "", err
@@ -525,9 +678,9 @@ func (m *hostManager) UninstallService() (string, error) {
 	if err := shellExecuteRunAsWait(hostExe, "uninstall"); err != nil {
 		return "", err
 	}
-	_ = os.Remove(resolveServiceTokenPath())
+	removeHostToken(resolveServiceTokenPath())
 	if la := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); la != "" {
-		_ = os.Remove(filepath.Join(la, "PlumeDesk", "host.token"))
+		removeHostToken(filepath.Join(la, "PlumeDesk", "host.token"))
 	}
 	m.emitStatus()
 	return "PlumeDeskHost 系统服务已卸载", nil

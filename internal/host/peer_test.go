@@ -52,17 +52,28 @@ func TestVideoFrameQueuePublishAcquireAndDropOldest(t *testing.T) {
 
 func TestVideoFrameQueueGrowProducerBuf(t *testing.T) {
 	q := newVideoFrameQueue(16)
+	b1 := q.ProducerBuf()
+	copy(b1, []byte("hello"))
+	_ = q.Publish(5, 16*time.Millisecond, true)
 	if !q.GrowProducerBuf(48) {
 		t.Fatalf("expected first grow 16 -> 32 to succeed")
 	}
-	if len(q.ProducerBuf()) != 32 {
-		t.Fatalf("got len=%d, want 32", len(q.ProducerBuf()))
+	for i, s := range q.slots {
+		if len(s) != 32 {
+			t.Fatalf("slot[%d] len=%d, want 32", i, len(s))
+		}
+	}
+	got, _, ok := q.Acquire()
+	if !ok || !bytes.Equal(got, []byte("hello")) {
+		t.Fatalf("pending frame corrupted across grow: ok=%v got=%q", ok, got)
 	}
 	if !q.GrowProducerBuf(48) {
 		t.Fatalf("expected second grow 32 -> 48 to succeed")
 	}
-	if len(q.ProducerBuf()) != 48 {
-		t.Fatalf("got len=%d, want 48", len(q.ProducerBuf()))
+	for i, s := range q.slots {
+		if len(s) != 48 {
+			t.Fatalf("slot[%d] len=%d, want 48", i, len(s))
+		}
 	}
 	if q.GrowProducerBuf(48) {
 		t.Fatalf("expected grow at maxSize to return false")

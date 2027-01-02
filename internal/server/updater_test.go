@@ -147,17 +147,18 @@ func TestRunSelfUpdateWithMirrorFallbackAndAtomicReplace(t *testing.T) {
 
 	var logBuf bytes.Buffer
 	res, err := RunSelfUpdate(UpdateOptions{
-		Channel:         "stable",
-		CNAccel:         true,
-		CurrentVersion:  "1.0.0",
-		TargetPath:      target,
-		NoRestart:       true,
-		GOOS:            "linux",
-		GOARCH:          "amd64",
-		HTTPClient:      client,
-		Out:             &logBuf,
-		ManifestBaseURL: "https://github.invalid/releases/latest/download/update-manifest.json",
-		AssetBaseURL:    "https://github.invalid/releases/download/v1.2.3",
+		Channel:             "stable",
+		CNAccel:             true,
+		CurrentVersion:      "1.0.0",
+		TargetPath:          target,
+		NoRestart:           true,
+		GOOS:                "linux",
+		GOARCH:              "amd64",
+		HTTPClient:          client,
+		Out:                 &logBuf,
+		ManifestBaseURL:     "https://github.invalid/releases/latest/download/update-manifest.json",
+		AssetBaseURL:        "https://github.invalid/releases/download/v1.2.3",
+		allowPrivateForTest: true,
 	})
 	if err != nil {
 		t.Fatalf("RunSelfUpdate failed: %v\nlog:\n%s", err, logBuf.String())
@@ -219,17 +220,18 @@ func TestRunSelfUpdateRejectsBadSHA256(t *testing.T) {
 
 	var logBuf bytes.Buffer
 	_, err := RunSelfUpdate(UpdateOptions{
-		Channel:         "stable",
-		CNAccel:         true,
-		CurrentVersion:  "1.0.0",
-		TargetPath:      realBin,
-		NoRestart:       true,
-		GOOS:            "linux",
-		GOARCH:          "amd64",
-		HTTPClient:      srv.Client(),
-		Out:             &logBuf,
-		ManifestBaseURL: srv.URL + "/update-manifest.json",
-		AssetBaseURL:    srv.URL,
+		Channel:             "stable",
+		CNAccel:             true,
+		CurrentVersion:      "1.0.0",
+		TargetPath:          realBin,
+		NoRestart:           true,
+		GOOS:                "linux",
+		GOARCH:              "amd64",
+		HTTPClient:          srv.Client(),
+		Out:                 &logBuf,
+		ManifestBaseURL:     srv.URL + "/update-manifest.json",
+		AssetBaseURL:        srv.URL,
+		allowPrivateForTest: true,
 	})
 	if err == nil || !strings.Contains(err.Error(), "SHA-256") {
 		t.Fatalf("expected SHA-256 failure, got: %v", err)
@@ -274,18 +276,19 @@ func TestRunSelfUpdateCheckOnlyAndUpToDate(t *testing.T) {
 
 	var logBuf bytes.Buffer
 	res, err := RunSelfUpdate(UpdateOptions{
-		Channel:         "stable",
-		CNAccel:         true,
-		CurrentVersion:  "1.0.0",
-		TargetPath:      realBin,
-		CheckOnly:       true,
-		NoRestart:       true,
-		GOOS:            "linux",
-		GOARCH:          "amd64",
-		HTTPClient:      srv.Client(),
-		Out:             &logBuf,
-		ManifestBaseURL: srv.URL + "/update-manifest.json",
-		AssetBaseURL:    srv.URL,
+		Channel:             "stable",
+		CNAccel:             true,
+		CurrentVersion:      "1.0.0",
+		TargetPath:          realBin,
+		CheckOnly:           true,
+		NoRestart:           true,
+		GOOS:                "linux",
+		GOARCH:              "amd64",
+		HTTPClient:          srv.Client(),
+		Out:                 &logBuf,
+		ManifestBaseURL:     srv.URL + "/update-manifest.json",
+		AssetBaseURL:        srv.URL,
+		allowPrivateForTest: true,
 	})
 	if err != nil {
 		t.Fatalf("check-only failed: %v", err)
@@ -300,17 +303,18 @@ func TestRunSelfUpdateCheckOnlyAndUpToDate(t *testing.T) {
 
 	// Up-to-date should skip download/replace
 	res2, err := RunSelfUpdate(UpdateOptions{
-		Channel:         "stable",
-		CNAccel:         true,
-		CurrentVersion:  "1.5.0",
-		TargetPath:      realBin,
-		NoRestart:       true,
-		GOOS:            "linux",
-		GOARCH:          "amd64",
-		HTTPClient:      srv.Client(),
-		Out:             &logBuf,
-		ManifestBaseURL: srv.URL + "/update-manifest.json",
-		AssetBaseURL:    srv.URL,
+		Channel:             "stable",
+		CNAccel:             true,
+		CurrentVersion:      "1.5.0",
+		TargetPath:          realBin,
+		NoRestart:           true,
+		GOOS:                "linux",
+		GOARCH:              "amd64",
+		HTTPClient:          srv.Client(),
+		Out:                 &logBuf,
+		ManifestBaseURL:     srv.URL + "/update-manifest.json",
+		AssetBaseURL:        srv.URL,
+		allowPrivateForTest: true,
 	})
 	if err != nil {
 		t.Fatalf("up-to-date failed: %v", err)
@@ -321,18 +325,19 @@ func TestRunSelfUpdateCheckOnlyAndUpToDate(t *testing.T) {
 
 	// Force should replace even when versions match
 	res3, err := RunSelfUpdate(UpdateOptions{
-		Channel:         "stable",
-		CNAccel:         true,
-		CurrentVersion:  "1.5.0",
-		TargetPath:      realBin,
-		Force:           true,
-		NoRestart:       true,
-		GOOS:            "linux",
-		GOARCH:          "amd64",
-		HTTPClient:      srv.Client(),
-		Out:             &logBuf,
-		ManifestBaseURL: srv.URL + "/update-manifest.json",
-		AssetBaseURL:    srv.URL,
+		Channel:             "stable",
+		CNAccel:             true,
+		CurrentVersion:      "1.5.0",
+		TargetPath:          realBin,
+		Force:               true,
+		NoRestart:           true,
+		GOOS:                "linux",
+		GOARCH:              "amd64",
+		HTTPClient:          srv.Client(),
+		Out:                 &logBuf,
+		ManifestBaseURL:     srv.URL + "/update-manifest.json",
+		AssetBaseURL:        srv.URL,
+		allowPrivateForTest: true,
 	})
 	if err != nil {
 		t.Fatalf("force update failed: %v", err)
@@ -343,5 +348,45 @@ func TestRunSelfUpdateCheckOnlyAndUpToDate(t *testing.T) {
 	got3, _ := os.ReadFile(realBin)
 	if !bytes.Equal(got3, []byte{0x7f, 'E', 'L', 'F', 'O', 'K'}) {
 		t.Fatalf("expected updated content after force, got %q", got3)
+	}
+}
+
+func TestUpdaterBlocksSSRFAndUntrustedAssetHost(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"version":"9.9.9"}`))
+	}))
+	defer srv.Close()
+
+	var logBuf bytes.Buffer
+	_, err := RunSelfUpdate(UpdateOptions{
+		Channel:         "stable",
+		CNAccel:         false,
+		CurrentVersion:  "1.0.0",
+		TargetPath:      filepath.Join(t.TempDir(), "plume-server"),
+		CheckOnly:       true,
+		NoRestart:       true,
+		GOOS:            "linux",
+		GOARCH:          "amd64",
+		HTTPClient:      srv.Client(),
+		Out:             &logBuf,
+		ManifestBaseURL: srv.URL + "/update-manifest.json",
+		// allowPrivateForTest deliberately false (production default)
+	})
+	if err == nil || !strings.Contains(err.Error(), "拒绝访问") {
+		t.Fatalf("expected SSRF block error for loopback server, got: %v", err)
+	}
+
+	if _, err := buildAssetRawURL(UpdateOptions{}, "1.2.3", &UpdateAsset{
+		URL: "https://evil.example.com/plume-server.zip",
+	}); err == nil {
+		t.Fatalf("expected untrusted asset host to be rejected")
+	}
+	if got, err := buildAssetRawURL(UpdateOptions{}, "1.2.3", &UpdateAsset{
+		URL: "https://objects.githubusercontent.com/some/path.zip",
+	}); err != nil || !strings.HasPrefix(got, "https://objects.githubusercontent.com/") {
+		t.Fatalf("expected whitelisted asset host allowed, got=%q err=%v", got, err)
+	}
+	if _, err := BuildCandidateURLs("https://github.com/plumebot/plumeDesk/releases/latest/download/update-manifest.json", true, "https://user:pass@mirror.example.com/"); err == nil {
+		t.Fatalf("expected custom mirror with embedded credentials to be rejected")
 	}
 }

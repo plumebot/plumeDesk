@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue';
+import { ref, computed, nextTick, onMounted, onBeforeUnmount } from 'vue';
 import { ChevronDown, Hand, MousePointer2, RotateCcw, Settings2, X, ZoomIn, ZoomOut } from 'lucide-vue-next';
 import { hideAndroidSoftKeyboard } from '@/bridge/native';
 import {
@@ -396,7 +396,7 @@ function switchMode(next: KeyboardMode) {
     releaseAllMods();
   }
   mode.value = next;
-  emit('mode-change', next);
+  nextTick(() => emit('mode-change', next));
   if (next === 'phone') {
     nextTick(() => phoneInputEl.value?.focus());
   } else {
@@ -444,13 +444,6 @@ function getPanelHeight(): number {
 }
 
 defineExpose({ getPanelHeight, focusPhoneIfNeeded, releaseAllMods });
-
-watch(
-  () => mode.value,
-  () => {
-    nextTick(() => emit('mode-change', mode.value));
-  },
-);
 
 onMounted(() => {
   if (mode.value === 'phone') {
@@ -623,6 +616,7 @@ onBeforeUnmount(() => {
             @touchcancel.stop.prevent="onKeyCancel(k)"
             @mousedown.stop.prevent="onKeyDown(k)"
             @mouseup.stop.prevent="onKeyUp(k)"
+            @mouseleave="onKeyCancel(k)"
           >
             {{ shiftActive && k.shiftLabel ? k.shiftLabel : k.label }}
           </button>

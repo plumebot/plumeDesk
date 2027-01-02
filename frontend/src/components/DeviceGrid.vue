@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue';
+import { ref, computed, watch, onBeforeUnmount } from 'vue';
 import { Power, Edit3, Trash2, RefreshCw } from 'lucide-vue-next';
 import { state, activeServer, toast, type DeviceInfo } from '@/stores/app';
 import { updateDeviceMeta, deleteOfflineDevice } from '@/core/api';
@@ -36,9 +36,17 @@ function handleRefresh() {
   toast('正在刷新设备状态...');
   if (refreshTimer) clearTimeout(refreshTimer);
   refreshTimer = setTimeout(() => {
+    refreshTimer = null;
     refreshing.value = false;
   }, 900);
 }
+
+onBeforeUnmount(() => {
+  if (refreshTimer) {
+    clearTimeout(refreshTimer);
+    refreshTimer = null;
+  }
+});
 
 const wsStatusLabel = computed(() => {
   if (state.wsState === 'open') return '已连接';

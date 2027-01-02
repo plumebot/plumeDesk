@@ -125,6 +125,14 @@ type GamepadInjector struct {
 	devicePath string
 	handle     syscall.Handle
 	slots      map[uint8]uint32 // gamepad index (0..3) -> ViGEmBus SerialNo
+
+	pendMu     sync.Mutex
+	pending    [maxGamepadSlots]proto.GamepadState
+	hasPending [maxGamepadSlots]bool
+	pendNotify chan struct{}
+	workerOnce sync.Once
+	workerStop chan struct{}
+	workerDone chan struct{}
 }
 
 // NewGamepadInjector probes for ViGEmBus presence without plugging in any virtual device.
@@ -135,29 +143,52 @@ func NewGamepadInjector() *GamepadInjector {
 		devicePath: path,
 		handle:     syscall.InvalidHandle,
 		slots:      make(map[uint8]uint32),
+		pendNotify: make(chan struct{}, 1),
+		workerStop: make(chan struct{}),
+		workerDone: make(chan struct{}),
 	}
 }
 
-// Available reports whether ViGEmBus was detected on the host.
-func (g *GamepadInjector) Available() bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.available
+func (g *GamepadInjector) ensureWorker() {
+	g.workerOnce.Do(func() {
+		go g.workerLoop()
+	})
 }
 
-// Active reports whether at least one virtual Xbox 360 controller is currently plugged in.
-func (g *GamepadInjector) Active() bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return len(g.slots) > 0
-}
-
-// Update lazily plugs in a virtual Xbox 360 controller for state.Index and submits its report.
-func (g *GamepadInjector) Update(state proto.GamepadState) error {
-	if state.Index >= maxGamepadSlots {
-		return fmt.Errorf("gamepad index %d out of range", state.Index)
+func (g *GamepadInjector) workerLoop() {
+	defer close(g.workerDone)
+	for {
+		select {
+		case <-g.workerStop:
+			return
+		case <-g.pendNotify:
+		}
+		for {
+			var batch []proto.GamepadState
+			g.pendMu.Lock()
+			for idx := 0; idx < maxGamepadSlots; idx++ {
+				if g.hasPending[idx] {
+					batch = append(batch, g.pending[idx])
+					g.hasPending[idx] = false
+				}
+			}
+			g.pendMu.Unlock()
+			if len(batch) == 0 {
+				break
+			}
+			for _, st := range batch {
+				select {
+				case <-g.workerStop:
+					return
+				default:
+				}
+				_ = g.applyUpdate(st)
+			}
+		}
 	}
+}
 
+func (g *GamepadInjector) applyUpdate(state proto.GamepadState) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
@@ -190,8 +221,57 @@ func (g *GamepadInjector) Update(state proto.GamepadState) error {
 	})
 }
 
+// Available reports whether ViGEmBus was detected on the host.
+func (g *GamepadInjector) Available() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.available
+}
+
+// Active reports whether at least one virtual Xbox 360 controller is currently plugged in.
+func (g *GamepadInjector) Active() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.slots) > 0
+}
+
+// Update lazily plugs in a virtual Xbox 360 controller for state.Index and submits its report.
+// Uses a single-slot latest-state background worker so first plug-in never blocks the input DataChannel.
+func (g *GamepadInjector) Update(state proto.GamepadState) error {
+	if state.Index >= maxGamepadSlots {
+		return fmt.Errorf("gamepad index %d out of range", state.Index)
+	}
+
+	g.mu.Lock()
+	closed := g.closed
+	avail := g.available
+	g.mu.Unlock()
+	if closed {
+		return nil
+	}
+	if !avail {
+		return ErrViGEmUnavailable
+	}
+
+	g.ensureWorker()
+	g.pendMu.Lock()
+	g.pending[state.Index] = state
+	g.hasPending[state.Index] = true
+	g.pendMu.Unlock()
+	select {
+	case g.pendNotify <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
 // Disconnect zeros and unplugs a single virtual controller slot.
 func (g *GamepadInjector) Disconnect(index uint8) {
+	if index < maxGamepadSlots {
+		g.pendMu.Lock()
+		g.hasPending[index] = false
+		g.pendMu.Unlock()
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.unplugSlotLocked(index)
@@ -203,8 +283,18 @@ func (g *GamepadInjector) Disconnect(index uint8) {
 // Close zeros and unplugs all virtual controllers and closes the ViGEmBus handle.
 func (g *GamepadInjector) Close() {
 	g.mu.Lock()
-	defer g.mu.Unlock()
+	already := g.closed
 	g.closed = true
+	g.mu.Unlock()
+	if !already {
+		close(g.workerStop)
+		g.workerOnce.Do(func() {
+			close(g.workerDone)
+		})
+		<-g.workerDone
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	for idx := range g.slots {
 		g.unplugSlotLocked(idx)
 	}

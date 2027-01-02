@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -19,6 +20,18 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+const (
+	wsIOBufferSize    = 32 * 1024
+	maxWSMessageBytes = 16 << 20 // 16 MiB
+)
+
+var wsCopyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, wsIOBufferSize)
+		return &b
+	},
+}
+
 type tlsProxy struct {
 	addr      string
 	secret    string
@@ -28,6 +41,15 @@ type tlsProxy struct {
 	dialer    *websocket.Dialer
 	upgrader  websocket.Upgrader
 	closeOnce sync.Once
+}
+
+func isAllowedProxyOrigin(origin string) bool {
+	switch strings.ToLower(strings.TrimSpace(origin)) {
+	case "http://wails.localhost", "https://wails.localhost":
+		return true
+	default:
+		return false
+	}
 }
 
 func newTLSProxy(isTrusted func(host string) bool) (*tlsProxy, error) {
@@ -51,11 +73,16 @@ func newTLSProxy(isTrusted func(host string) bool) (*tlsProxy, error) {
 		isTrusted: isTrusted,
 		transport: tr,
 		dialer: &websocket.Dialer{
-			Proxy:            windowsSystemProxyURL,
+			Proxy:            tr.Proxy,
+			NetDialContext:   tr.DialContext,
 			TLSClientConfig:  tlsCfg,
 			HandshakeTimeout: 10 * time.Second,
+			ReadBufferSize:   wsIOBufferSize,
+			WriteBufferSize:  wsIOBufferSize,
 		},
 		upgrader: websocket.Upgrader{
+			ReadBufferSize:  wsIOBufferSize,
+			WriteBufferSize: wsIOBufferSize,
 			CheckOrigin: func(r *http.Request) bool {
 				origin := strings.TrimSpace(r.Header.Get("Origin"))
 				if origin == "" {
@@ -121,12 +148,11 @@ func (p *tlsProxy) ResolveURL(rawURL string) string {
 
 func setProxyCORS(w http.ResponseWriter, r *http.Request) {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
-	if origin != "" {
-		w.Header().Set("Access-Control-Allow-Origin", origin)
-		w.Header().Set("Vary", "Origin")
-	} else {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+	if !isAllowedProxyOrigin(origin) {
+		return
 	}
+	w.Header().Set("Access-Control-Allow-Origin", origin)
+	w.Header().Set("Vary", "Origin")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 	w.Header().Set("Access-Control-Max-Age", "600")
@@ -140,8 +166,10 @@ func (p *tlsProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Expected path: /t/<secret>/<scheme>/<targetHostPort>/<rest...>
-	trimmed := strings.TrimPrefix(r.URL.Path, "/t/")
-	if trimmed == r.URL.Path {
+	// Use EscapedPath so %2F inside path segments is preserved.
+	rawPath := r.URL.EscapedPath()
+	trimmed := strings.TrimPrefix(rawPath, "/t/")
+	if trimmed == rawPath {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -151,9 +179,14 @@ func (p *tlsProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tok, scheme, targetHostPort := parts[0], strings.ToLower(parts[1]), parts[2]
-	restPath := "/"
+	restEscaped := "/"
 	if len(parts) == 4 && parts[3] != "" {
-		restPath = "/" + parts[3]
+		restEscaped = "/" + parts[3]
+	}
+	restDecoded, uerr := url.PathUnescape(restEscaped)
+	if uerr != nil {
+		http.Error(w, "bad proxy path encoding", http.StatusBadRequest)
+		return
 	}
 
 	if subtle.ConstantTimeCompare([]byte(tok), []byte(p.secret)) != 1 {
@@ -176,7 +209,7 @@ func (p *tlsProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if websocket.IsWebSocketUpgrade(r) {
-		p.proxyWebSocket(w, r, parsedTarget.Host, restPath)
+		p.proxyWebSocket(w, r, parsedTarget.Host, restEscaped)
 		return
 	}
 
@@ -188,7 +221,12 @@ func (p *tlsProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		Transport: p.transport,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
-			pr.Out.URL.Path = restPath
+			pr.Out.URL.Path = restDecoded
+			if restEscaped != restDecoded {
+				pr.Out.URL.RawPath = restEscaped
+			} else {
+				pr.Out.URL.RawPath = ""
+			}
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 			pr.Out.Host = parsedTarget.Host
 		},
@@ -205,14 +243,15 @@ func (p *tlsProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	rp.ServeHTTP(w, r)
 }
 
-func (p *tlsProxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, hostPort, restPath string) {
+func (p *tlsProxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, hostPort, restEscaped string) {
 	clientConn, err := p.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
 	defer clientConn.Close()
+	clientConn.SetReadLimit(maxWSMessageBytes)
 
-	upstreamURL := "wss://" + hostPort + restPath
+	upstreamURL := "wss://" + hostPort + restEscaped
 	if r.URL.RawQuery != "" {
 		upstreamURL += "?" + r.URL.RawQuery
 	}
@@ -224,16 +263,25 @@ func (p *tlsProxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, hostPo
 		return
 	}
 	defer upstreamConn.Close()
+	upstreamConn.SetReadLimit(maxWSMessageBytes)
 
 	done := make(chan struct{}, 2)
 	pump := func(dst, src *websocket.Conn) {
 		defer func() { done <- struct{}{} }()
+		bufPtr := wsCopyBufPool.Get().(*[]byte)
+		defer wsCopyBufPool.Put(bufPtr)
 		for {
-			mt, data, rerr := src.ReadMessage()
+			mt, reader, rerr := src.NextReader()
 			if rerr != nil {
 				return
 			}
-			if werr := dst.WriteMessage(mt, data); werr != nil {
+			writer, werr := dst.NextWriter(mt)
+			if werr != nil {
+				return
+			}
+			_, cerr := io.CopyBuffer(writer, reader, *bufPtr)
+			wcloseErr := writer.Close()
+			if cerr != nil || wcloseErr != nil {
 				return
 			}
 		}

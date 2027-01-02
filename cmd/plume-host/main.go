@@ -3,12 +3,15 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"runtime"
@@ -19,6 +22,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"plumedesk/internal/host"
 	"plumedesk/proto"
@@ -90,7 +94,7 @@ func main() {
 
 	workerThreadLocked := false
 	if *worker {
-		initServiceFileLog()
+		initWorkerFileLog()
 		runtime.LockOSThread()
 		workerThreadLocked = true
 		if err := host.SyncInputDesktop(); err != nil {
@@ -99,6 +103,7 @@ func main() {
 	}
 	defer func() {
 		if workerThreadLocked {
+			host.ReleaseThreadInputDesktop()
 			runtime.UnlockOSThread()
 		}
 	}()
@@ -183,6 +188,7 @@ func main() {
 	}
 	defer capturer.Close()
 	if workerThreadLocked {
+		host.ReleaseThreadInputDesktop()
 		runtime.UnlockOSThread()
 		workerThreadLocked = false
 	}
@@ -218,12 +224,47 @@ func main() {
 	}()
 
 	stopCh := make(chan struct{})
+	var stopOnce sync.Once
+	triggerStop := func() {
+		stopOnce.Do(func() {
+			close(stopCh)
+		})
+	}
 	go func() {
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-		<-sigCh
-		close(stopCh)
+		select {
+		case <-sigCh:
+			triggerStop()
+		case <-stopCh:
+		}
 	}()
+	if *worker {
+		if evName := strings.TrimSpace(os.Getenv(host.WorkerStopEventEnv)); evName != "" {
+			if evPtr, perr := windows.UTF16PtrFromString(evName); perr == nil {
+				if h, oerr := windows.OpenEvent(windows.SYNCHRONIZE, false, evPtr); oerr == nil && h != 0 {
+					go func() {
+						defer windows.CloseHandle(h)
+						for {
+							res, _ := windows.WaitForSingleObject(h, 500)
+							if res == windows.WAIT_OBJECT_0 {
+								log.Printf("[worker] stop event signaled, shutting down gracefully")
+								triggerStop()
+								return
+							}
+							select {
+							case <-stopCh:
+								return
+							default:
+							}
+						}
+					}()
+				} else {
+					log.Printf("[worker] OpenEvent(%q) warning: %v", evName, oerr)
+				}
+			}
+		}
+	}
 
 	backoff := time.Second
 	for {
@@ -240,11 +281,16 @@ func main() {
 		if err == nil {
 			return
 		}
-		log.Printf("[host] signaling disconnected: %v (reconnecting in %v)", err, backoff)
+		// Apply ±20% jitter to avoid thundering-herd reconnects.
+		jitterFactor := 0.8 + rand.Float64()*0.4
+		wait := time.Duration(float64(backoff) * jitterFactor)
+		log.Printf("[host] signaling disconnected: %v (reconnecting in %v)", err, wait.Round(time.Millisecond))
+		t := time.NewTimer(wait)
 		select {
 		case <-stopCh:
+			t.Stop()
 			return
-		case <-time.After(backoff):
+		case <-t.C:
 		}
 		if backoff < 15*time.Second {
 			backoff *= 2
@@ -418,8 +464,30 @@ func runSignalingLoop(
 	stopCh <-chan struct{},
 	onAuthOK func(),
 ) error {
+	dialCtx, dialCancel := context.WithCancel(context.Background())
+	dialWatchDone := make(chan struct{})
+	go func() {
+		defer close(dialWatchDone)
+		select {
+		case <-stopCh:
+			dialCancel()
+		case <-dialCtx.Done():
+		}
+	}()
+	stopDialWatch := func() {
+		dialCancel()
+		<-dialWatchDone
+	}
+
+	usedProxy := false
 	dialer := websocket.Dialer{
-		Proxy:            host.WindowsSystemProxyURL,
+		Proxy: func(req *http.Request) (*url.URL, error) {
+			u, perr := host.WindowsSystemProxyURL(req)
+			if perr == nil && u != nil {
+				usedProxy = true
+			}
+			return u, perr
+		},
 		HandshakeTimeout: 10 * time.Second,
 		TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12,
@@ -429,17 +497,23 @@ func runSignalingLoop(
 		log.Printf("[host] WARNING: -insecure 已开启，跳过 TLS 证书校验（仅建议用于局域网自签证书测试）")
 		dialer.TLSClientConfig.InsecureSkipVerify = true
 	}
-	conn, _, err := dialer.Dial(serverURL, http.Header{})
-	if err != nil {
-		// Fallback to direct connection if a stale VPN/system proxy refused the dial.
+	conn, _, err := dialer.DialContext(dialCtx, serverURL, http.Header{})
+	if err != nil && usedProxy && dialCtx.Err() == nil {
+		// Fallback to direct connection only when a system/env proxy was actually used.
 		directDialer := dialer
 		directDialer.Proxy = nil
-		if dconn, _, derr := directDialer.Dial(serverURL, http.Header{}); derr == nil {
+		if dconn, _, derr := directDialer.DialContext(dialCtx, serverURL, http.Header{}); derr == nil {
 			conn = dconn
 			err = nil
 		}
 	}
+	stopDialWatch()
 	if err != nil {
+		select {
+		case <-stopCh:
+			return nil
+		default:
+		}
 		return fmt.Errorf("dial %s: %w", serverURL, err)
 	}
 	defer conn.Close()
@@ -501,7 +575,7 @@ func runSignalingLoop(
 
 	var sessMu sync.Mutex
 	var active activeSession
-	var pendingCloseSID string
+	pendingCloseSID := make(map[string]struct{})
 	closeActive := func(sid string) bool {
 		sessMu.Lock()
 		if active != nil && (sid == "" || active.SessionID() == sid) {
@@ -512,7 +586,7 @@ func runSignalingLoop(
 			return true
 		}
 		if sid != "" {
-			pendingCloseSID = sid
+			pendingCloseSID[sid] = struct{}{}
 		}
 		sessMu.Unlock()
 		return false
@@ -612,8 +686,8 @@ func runSignalingLoop(
 				continue
 			}
 			sessMu.Lock()
-			if pendingCloseSID == msg.SessionID {
-				pendingCloseSID = ""
+			if _, pending := pendingCloseSID[msg.SessionID]; pending {
+				delete(pendingCloseSID, msg.SessionID)
 				sessMu.Unlock()
 				ps.Close()
 				_ = sendSig(proto.SignalMsg{

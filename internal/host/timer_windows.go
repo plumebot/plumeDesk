@@ -5,11 +5,12 @@ package host
 import (
 	"log"
 	"sync"
-	"syscall"
+
+	"golang.org/x/sys/windows"
 )
 
 var (
-	modWinMM            = syscall.NewLazyDLL("winmm.dll")
+	modWinMM            = windows.NewLazySystemDLL("winmm.dll")
 	procTimeBeginPeriod = modWinMM.NewProc("timeBeginPeriod")
 	procTimeEndPeriod   = modWinMM.NewProc("timeEndPeriod")
 )

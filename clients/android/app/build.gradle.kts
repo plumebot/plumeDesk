@@ -5,8 +5,9 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val appVersionName = (project.findProperty("versionName") as String?) ?: "0.1.10"
-val appVersionCode = ((project.findProperty("versionCode") as String?)?.toIntOrNull()) ?: 11
+val appVersionName = (project.findProperty("versionName") as String?) ?: "0.1.11"
+val appVersionCode = ((project.findProperty("versionCode") as String?)?.toIntOrNull()) ?: 12
+val requireReleaseSigning = (project.findProperty("requireReleaseSigning") as String?)?.toBoolean() ?: false
 
 val keystoreProps = Properties().apply {
     val f = rootProject.file("keystore.properties")
@@ -60,9 +61,12 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             signingConfig = if (hasReleaseKey) {
                 signingConfigs.getByName("release")
+            } else if (requireReleaseSigning) {
+                throw GradleException("Release keystore is required when -PrequireReleaseSigning=true is specified.")
             } else {
                 logger.warn("WARNING: Release keystore not configured; falling back to debug signing. Overwrite updates will fail across different build environments.")
                 signingConfigs.getByName("debug")

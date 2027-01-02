@@ -1,4 +1,4 @@
-const CACHE_NAME = 'plumedesk-shell-v2';
+const CACHE_NAME = 'plumedesk-shell-v0.1.11';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -25,6 +25,46 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname.startsWith('/ws') || url.pathname.startsWith('/api/') || url.pathname === '/healthz') {
     return;
   }
+
+  // Hashed build assets: Cache-First
+  if (url.pathname.startsWith('/assets/')) {
+    event.respondWith(
+      caches.match(req).then((cached) => {
+        if (cached) return cached;
+        return fetch(req).then((res) => {
+          if (res && res.status === 200 && res.type === 'basic') {
+            const clone = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => {});
+          }
+          return res;
+        });
+      })
+    );
+    return;
+  }
+
+  // Navigation requests: Network-First, fallback to cache on 5xx or network error
+  if (req.mode === 'navigate') {
+    event.respondWith(
+      fetch(req)
+        .then((res) => {
+          if (res && res.status >= 500) {
+            return caches.match(req).then((cached) => cached || caches.match('./index.html').then((idx) => idx || res));
+          }
+          if (res && res.status === 200 && res.type === 'basic') {
+            const clone = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => {});
+          }
+          return res;
+        })
+        .catch(() =>
+          caches.match(req).then((r) => r || caches.match('./index.html').then((idx) => idx || Response.error()))
+        )
+    );
+    return;
+  }
+
+  // Other same-origin static resources: Network-First with cache fallback
   event.respondWith(
     fetch(req)
       .then((res) => {
@@ -34,12 +74,6 @@ self.addEventListener('fetch', (event) => {
         }
         return res;
       })
-      .catch(() =>
-        caches.match(req).then((r) => {
-          if (r) return r;
-          if (req.mode === 'navigate') return caches.match('./index.html');
-          return Response.error();
-        })
-      )
+      .catch(() => caches.match(req).then((r) => r || Response.error()))
   );
 });

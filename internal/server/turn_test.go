@@ -127,3 +127,31 @@ func TestScopedRelaySSRFAndLoopbackRelayToRelay(t *testing.T) {
 		t.Fatalf("expected closed relay port %d to be blocked, got err=%v", udpB.Port, err)
 	}
 }
+
+func TestTURNPeerIPBlocksZeroNetAndIPv6TransitionsAndRejectsIPv6PublicIP(t *testing.T) {
+	relayIP := net.ParseIP("203.0.113.10")
+	blocked := []string{
+		"0.0.0.0",
+		"0.1.2.3",
+		"0.255.255.255",
+		"127.0.0.1",
+		"169.254.169.254",
+		"10.0.0.1",
+		"100.64.0.1",
+		"64:ff9b::192.0.2.1",
+		"2002:cb00:710a::1",
+		"2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+	}
+	for _, s := range blocked {
+		ip := net.ParseIP(s)
+		if IsAllowedTURNPeerIP(relayIP, ip) {
+			t.Errorf("expected peer IP %s to be blocked", s)
+		}
+	}
+	if !IsAllowedTURNPeerIP(relayIP, net.ParseIP("8.8.8.8")) {
+		t.Errorf("expected public IP 8.8.8.8 to be allowed")
+	}
+	if _, err := StartTURN("2001:db8::1", 0, 49160, 49259, "plumedesk", "sec"); err == nil {
+		t.Fatalf("expected StartTURN to reject IPv6 publicIP")
+	}
+}

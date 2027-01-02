@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pion/interceptor"
 	"github.com/pion/rtcp"
@@ -27,7 +28,47 @@ import (
 const (
 	disconnectGracePeriod = 8 * time.Second
 	udpSocketBufferBytes  = 4 * 1024 * 1024 // 4 MB for high-bitrate keyframe bursts
+	connectWaitTimeout    = 3 * time.Second
+	dropIDRThrottle       = time.Second
+	maxClipboardGetBytes  = 200 * 1024
+	cursorActiveInterval  = 33 * time.Millisecond
+	cursorIdleInterval    = 100 * time.Millisecond
+	cursorIdleThreshold   = 500 * time.Millisecond
+	maxCtrlWorkQueue      = 128
 )
+
+var (
+	sharedCursorMonOnce sync.Once
+	sharedCursorMon     *CursorMonitor
+
+	sharedUnlockMgrOnce sync.Once
+	sharedUnlockMgr     *UnlockManager
+)
+
+func getSharedCursorMonitor() *CursorMonitor {
+	sharedCursorMonOnce.Do(func() {
+		sharedCursorMon = NewCursorMonitor()
+	})
+	return sharedCursorMon
+}
+
+func getSharedUnlockManager() *UnlockManager {
+	sharedUnlockMgrOnce.Do(func() {
+		sharedUnlockMgr = NewUnlockManager()
+	})
+	return sharedUnlockMgr
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
 
 // tunedUDPNet wraps stdnet.Net to enlarge kernel UDP send/receive socket buffers.
 type tunedUDPNet struct {
@@ -104,6 +145,7 @@ func (n *tunedUDPNet) CreateListenConfig(d *net.ListenConfig) transport.ListenCo
 type videoFrameQueue struct {
 	mu         sync.Mutex
 	slots      [3][]byte
+	targetSize int
 	prodIdx    int
 	pendIdx    int
 	consIdx    int
@@ -121,10 +163,11 @@ func newVideoFrameQueue(initialSize int) *videoFrameQueue {
 			make([]byte, initialSize),
 			make([]byte, initialSize),
 		},
-		prodIdx:  0,
-		pendIdx:  1,
-		consIdx:  2,
-		notifyCh: make(chan struct{}, 1),
+		targetSize: initialSize,
+		prodIdx:    0,
+		pendIdx:    1,
+		consIdx:    2,
+		notifyCh:   make(chan struct{}, 1),
 	}
 }
 
@@ -139,6 +182,9 @@ func (q *videoFrameQueue) GrowProducerBuf(maxSize int) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	cur := len(q.slots[q.prodIdx])
+	if q.targetSize > cur {
+		cur = q.targetSize
+	}
 	if cur >= maxSize {
 		return false
 	}
@@ -146,7 +192,16 @@ func (q *videoFrameQueue) GrowProducerBuf(maxSize int) bool {
 	if newSize > maxSize {
 		newSize = maxSize
 	}
-	q.slots[q.prodIdx] = make([]byte, newSize)
+	q.targetSize = newSize
+	for idx := range q.slots {
+		if len(q.slots[idx]) < newSize {
+			grown := make([]byte, newSize)
+			if q.hasPending && idx == q.pendIdx && q.pendLen > 0 {
+				copy(grown, q.slots[idx][:q.pendLen])
+			}
+			q.slots[idx] = grown
+		}
+	}
 	return true
 }
 
@@ -188,25 +243,26 @@ func (q *videoFrameQueue) Notify() <-chan struct{} {
 
 // PeerSession owns one active WebRTC connection from a viewer.
 type PeerSession struct {
-	sessionID string
-	capturer    *Capturer
-	audioCap    *AudioCapturer
-	injector    *InputInjector
-	gamepad        *GamepadInjector
-	privacy        *PrivacyScreen
-	privUploadMu   sync.Mutex
+	sessionID        string
+	capturer         *Capturer
+	audioCap         *AudioCapturer
+	injector         *InputInjector
+	gamepadMu        sync.Mutex
+	gamepad          *GamepadInjector
+	privacy          *PrivacyScreen
+	privUploadMu     sync.Mutex
 	privUploadChunks []string
-	privUploadFit  string
-	displayCtrl    *DisplayController
-	unlockMgr      *UnlockManager
-	cursorMon      *CursorMonitor
-	clipMu         sync.Mutex
-	clipWatch      *ClipboardWatcher
-	fileMgr        *FileManager
-	abr            *ABRController
-	hiResTimer     *HighResTimer
-	virtualDisplay bool
-	sendSig        func(proto.SignalMsg) error
+	privUploadFit    string
+	displayCtrl      *DisplayController
+	unlockMgr        *UnlockManager
+	cursorMon        *CursorMonitor
+	clipMu           sync.Mutex
+	clipWatch        *ClipboardWatcher
+	fileMgr          *FileManager
+	abr              *ABRController
+	hiResTimer       *HighResTimer
+	virtualDisplay   atomic.Bool
+	sendSig          func(proto.SignalMsg) error
 
 	pc       *webrtc.PeerConnection
 	videoTrk *webrtc.TrackLocalStaticSample
@@ -232,22 +288,122 @@ type PeerSession struct {
 	lastPongInfoSeq   uint64
 	lastPongPadActive bool
 
-	stopOnce       sync.Once
-	stopCh          chan struct{}
-	mode            atomic.Int32 // 1 = office, 0 = game
-	fps             atomic.Int32
-	codec           atomic.Int32 // 0 = H.264, 1 = H.265
-	monitorIndex    atomic.Int32
-	scaleHeight     atomic.Int32
-	hevcSupported   atomic.Bool
-	audioAvailable  atomic.Bool
-	audioEnabled    atomic.Bool
-	gamepadErrLog   atomic.Bool
+	ctx            context.Context
+	cancel         context.CancelFunc
+	wgMu           sync.Mutex
+	wg             sync.WaitGroup
+	ctrlWorkMu     sync.Mutex
+	ctrlWorkQueue  []func()
+	ctrlWorkNotify chan struct{}
+	connectedOnce  sync.Once
+	connectedCh    chan struct{}
+
+	stopOnce               sync.Once
+	stopCh                 chan struct{}
+	mode                   atomic.Int32 // 1 = office, 0 = game
+	fps                    atomic.Int32
+	codec                  atomic.Int32 // 0 = H.264, 1 = H.265
+	monitorIndex           atomic.Int32
+	scaleHeight            atomic.Int32
+	hevcSupported          atomic.Bool
+	audioAvailable         atomic.Bool
+	audioEnabled           atomic.Bool
+	gamepadErrLog          atomic.Bool
 	encFPS                 atomic.Int64 // stored as fps * 10
 	mouseInputSeq          atomic.Uint64
 	autoUnlockTriedForLock atomic.Bool
 	lastLocked             atomic.Bool
 	closed                 atomic.Bool
+}
+
+func (ps *PeerSession) goTask(fn func()) bool {
+	ps.wgMu.Lock()
+	if ps.closed.Load() {
+		ps.wgMu.Unlock()
+		return false
+	}
+	ps.wg.Add(1)
+	ps.wgMu.Unlock()
+	go func() {
+		defer ps.wg.Done()
+		fn()
+	}()
+	return true
+}
+
+func (ps *PeerSession) enqueueCtrlWork(fn func()) {
+	if fn == nil || ps.closed.Load() {
+		return
+	}
+	ps.ctrlWorkMu.Lock()
+	if ps.closed.Load() {
+		ps.ctrlWorkMu.Unlock()
+		return
+	}
+	if len(ps.ctrlWorkQueue) >= maxCtrlWorkQueue {
+		ps.ctrlWorkQueue = ps.ctrlWorkQueue[1:]
+	}
+	ps.ctrlWorkQueue = append(ps.ctrlWorkQueue, fn)
+	ps.ctrlWorkMu.Unlock()
+	select {
+	case ps.ctrlWorkNotify <- struct{}{}:
+	default:
+	}
+}
+
+func (ps *PeerSession) ctrlWorkLoop() {
+	for {
+		select {
+		case <-ps.stopCh:
+			return
+		case <-ps.ctrlWorkNotify:
+		}
+		for {
+			select {
+			case <-ps.stopCh:
+				return
+			default:
+			}
+			ps.ctrlWorkMu.Lock()
+			if len(ps.ctrlWorkQueue) == 0 {
+				ps.ctrlWorkMu.Unlock()
+				break
+			}
+			fn := ps.ctrlWorkQueue[0]
+			ps.ctrlWorkQueue[0] = nil
+			ps.ctrlWorkQueue = ps.ctrlWorkQueue[1:]
+			ps.ctrlWorkMu.Unlock()
+			if fn != nil {
+				fn()
+			}
+		}
+	}
+}
+
+func (ps *PeerSession) getGamepad() *GamepadInjector {
+	ps.gamepadMu.Lock()
+	gp := ps.gamepad
+	ps.gamepadMu.Unlock()
+	return gp
+}
+
+func (ps *PeerSession) markConnected() {
+	ps.connectedOnce.Do(func() {
+		close(ps.connectedCh)
+	})
+}
+
+func (ps *PeerSession) waitForConnected() bool {
+	t := time.NewTimer(connectWaitTimeout)
+	defer t.Stop()
+	select {
+	case <-ps.stopCh:
+		return false
+	case <-ps.connectedCh:
+		return true
+	case <-t.C:
+		return !ps.closed.Load()
+	}
 }
 
 // SessionID returns the signaling session identifier for this PeerSession.
@@ -394,21 +550,24 @@ func NewPeerSession(
 		initBitrate = 4000
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
 	ps := &PeerSession{
 		sessionID:      sessionID,
 		capturer:       capturer,
 		injector:       injector,
-		gamepad:        NewGamepadInjector(),
 		privacy:        NewPrivacyScreen(),
 		displayCtrl:    NewDisplayController(),
-		unlockMgr:      NewUnlockManager(),
-		cursorMon:      NewCursorMonitor(),
+		unlockMgr:      getSharedUnlockManager(),
+		cursorMon:      getSharedCursorMonitor(),
 		abr:            NewABRController(initBitrate),
 		hiResTimer:     NewHighResTimer(),
-		virtualDisplay: DetectVirtualDisplay(),
 		sendSig:        sendSig,
 		pc:             pc,
 		videoTrk:       videoTrack,
+		ctx:            ctx,
+		cancel:         cancel,
+		ctrlWorkNotify: make(chan struct{}, 1),
+		connectedCh:    make(chan struct{}),
 		stopCh:         make(chan struct{}),
 	}
 	initOK := false
@@ -423,7 +582,33 @@ func NewPeerSession(
 	ps.monitorIndex.Store(initialCfg.MonitorIndex)
 	ps.scaleHeight.Store(initialCfg.Height)
 	ps.hevcSupported.Store(hevcSupported)
-	log.Printf("[gamepad:%s] ViGEmBus available=%v", sessionID, ps.gamepad.Available())
+	ps.goTask(ps.ctrlWorkLoop)
+	// Lazy/async probe for ViGEmBus and virtual display drivers so session setup stays fast.
+	ps.goTask(func() {
+		gp := NewGamepadInjector()
+		ps.gamepadMu.Lock()
+		if ps.closed.Load() {
+			ps.gamepadMu.Unlock()
+			gp.Close()
+			return
+		}
+		ps.gamepad = gp
+		ps.gamepadMu.Unlock()
+		log.Printf("[gamepad:%s] ViGEmBus available=%v", sessionID, gp.Available())
+		if ps.ctrlDC != nil && ps.ctrlDC.ReadyState() == webrtc.DataChannelStateOpen {
+			ps.sendStatusPong(0)
+		}
+	})
+	ps.goTask(func() {
+		vdd := DetectVirtualDisplay()
+		if ps.closed.Load() {
+			return
+		}
+		ps.virtualDisplay.Store(vdd)
+		if ps.ctrlDC != nil && ps.ctrlDC.ReadyState() == webrtc.DataChannelStateOpen {
+			ps.sendStatusPong(0)
+		}
+	})
 
 	// Optional WASAPI loopback + Opus audio track (graceful fallback if unavailable).
 	if audioCap, aerr := NewAudioCapturer(capturer.DLLPath(), 96000); aerr == nil {
@@ -442,14 +627,14 @@ func NewPeerSession(
 				ps.audioTrk = audioTrack
 				ps.audioAvailable.Store(true)
 				ps.audioEnabled.Store(true)
-				go func() {
+				ps.goTask(func() {
 					rtcpBuf := make([]byte, 1500)
 					for {
 						if _, _, rerr := audioSender.Read(rtcpBuf); rerr != nil {
 							return
 						}
 					}
-				}()
+				})
 				ai := audioCap.Info()
 				log.Printf("[audio:%s] ready: %s (%dHz %dch %dbps)", sessionID, ai.DeviceName, ai.SampleRate, ai.Channels, ai.BitrateBps)
 			} else {
@@ -495,7 +680,7 @@ func NewPeerSession(
 		}
 		ps.sendStatusPong(0)
 		ps.maybeTriggerAutoUnlock()
-		go ps.cursorLoop()
+		ps.goTask(ps.cursorLoop)
 		cw := NewClipboardWatcher(func(text string) {
 			if ps.closed.Load() {
 				return
@@ -547,7 +732,7 @@ func NewPeerSession(
 	})
 
 	// Listen for RTCP PLI/FIR to request immediate IDR keyframes.
-	go func() {
+	ps.goTask(func() {
 		rtcpBuf := make([]byte, 1500)
 		for {
 			n, _, rerr := sender.Read(rtcpBuf)
@@ -565,7 +750,7 @@ func NewPeerSession(
 				}
 			}
 		}
-	}()
+	})
 
 	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
 		if c == nil {
@@ -597,6 +782,7 @@ func NewPeerSession(
 		switch state {
 		case webrtc.PeerConnectionStateConnected:
 			ps.cancelDisconnectTimer()
+			ps.markConnected()
 			ps.capturer.RequestIDR()
 		case webrtc.PeerConnectionStateDisconnected:
 			log.Printf("[rtc:%s] disconnected, waiting %s for recovery", sessionID, disconnectGracePeriod)
@@ -637,10 +823,10 @@ func NewPeerSession(
 	}
 	initOK = true
 	vfq := newVideoFrameQueue(2 * 1024 * 1024)
-	go ps.videoSendLoop(vfq)
-	go ps.captureLoop(vfq)
+	ps.goTask(func() { ps.videoSendLoop(vfq) })
+	ps.goTask(func() { ps.captureLoop(vfq) })
 	if ps.audioCap != nil && ps.audioTrk != nil {
-		go ps.audioLoop()
+		ps.goTask(ps.audioLoop)
 	}
 	return ps, nil
 }
@@ -701,14 +887,15 @@ func (ps *PeerSession) sendStatusPong(ts int64) {
 	locked := IsSessionLocked()
 	prevLocked := ps.lastLocked.Swap(locked)
 	if prevLocked != locked && ps.injector != nil {
-		go func() {
+		ps.goTask(func() {
 			_ = ps.injector.SyncDesktopNow()
-		}()
+		})
 	}
 	if !locked {
 		ps.autoUnlockTriedForLock.Store(false)
 	}
-	padActive := ps.gamepad != nil && ps.gamepad.Active()
+	gp := ps.getGamepad()
+	padActive := gp != nil && gp.Active()
 
 	seq, hasSeq := ps.capturer.InfoSeq()
 	needFull := ts == 0 || !hasSeq || seq == 0
@@ -738,11 +925,11 @@ func (ps *PeerSession) sendStatusPong(ts int64) {
 	hevcAvail := ps.hevcSupported.Load()
 	audioAvail := ps.audioAvailable.Load()
 	audioOn := ps.audioEnabled.Load()
-	padAvail := ps.gamepad != nil && ps.gamepad.Available()
+	padAvail := gp != nil && gp.Available()
 	privOn := ps.privacy != nil && ps.privacy.Enabled()
 	privCfg := LoadPrivacyConfig()
 	privHasImg := HasPrivacyImage()
-	vddAvail := ps.virtualDisplay
+	vddAvail := ps.virtualDisplay.Load()
 	unlockCfg := ps.unlockMgr != nil && ps.unlockMgr.Configured()
 	autoUnlockOn := ps.unlockMgr != nil && ps.unlockMgr.AutoUnlockEnabled()
 	secDeskOK := CanAccessSecureDesktop()
@@ -800,8 +987,11 @@ func (ps *PeerSession) maybeTriggerAutoUnlock() {
 	if !ps.autoUnlockTriedForLock.CompareAndSwap(false, true) {
 		return
 	}
-	go func() {
-		ok, msg := ps.unlockMgr.UnlockNow(ps.injector, "")
+	ps.goTask(func() {
+		ok, msg := ps.unlockMgr.UnlockNowContext(ps.ctx, ps.injector, "")
+		if ps.closed.Load() {
+			return
+		}
 		okFlag := ok
 		ps.sendCtrl(proto.CtrlMsg{
 			Type:    proto.CtrlUnlockResult,
@@ -809,10 +999,13 @@ func (ps *PeerSession) maybeTriggerAutoUnlock() {
 			Message: msg,
 		})
 		ps.sendStatusPong(0)
-	}()
+	})
 }
 
 func (ps *PeerSession) audioLoop() {
+	if !ps.waitForConnected() {
+		return
+	}
 	buf := make([]byte, 4096)
 	for {
 		select {
@@ -854,19 +1047,22 @@ func (ps *PeerSession) cursorLoop() {
 	defer runtime.UnlockOSThread()
 
 	var desk ThreadDesktopSwitcher
+	defer desk.Close()
 	_ = desk.Sync(false)
 	lastDeskSync := time.Now()
 
-	ticker := time.NewTicker(33 * time.Millisecond)
+	curInterval := cursorActiveInterval
+	ticker := time.NewTicker(curInterval)
 	defer ticker.Stop()
 
 	lastShape := ""
 	var lastX, lastY uint16
 	hasLastPos := false
 	lastReportedSeq := uint64(0)
+	lastActivityAt := time.Now()
 	first := true
 
-	sendCurrent := func() {
+	sendCurrent := func() bool {
 		if time.Since(lastDeskSync) >= 200*time.Millisecond {
 			_ = desk.Sync(false)
 			lastDeskSync = time.Now()
@@ -882,7 +1078,7 @@ func (ps *PeerSession) cursorLoop() {
 		seqChanged := validPos && curSeq != lastReportedSeq
 		shapeChanged := first || st.Shape != lastShape
 		if !shapeChanged && !posChanged && !seqChanged {
-			return
+			return false
 		}
 		first = false
 		lastShape = st.Shape
@@ -892,7 +1088,7 @@ func (ps *PeerSession) cursorLoop() {
 			lastReportedSeq = curSeq
 			pkt := proto.EncodeCursorPos(nx, ny)
 			if ps.sendInputBinary(pkt[:]) {
-				return
+				return true
 			}
 		}
 		msg := proto.CtrlMsg{
@@ -908,6 +1104,7 @@ func (ps *PeerSession) cursorLoop() {
 			msg.Y = &cy
 		}
 		ps.sendCtrl(msg)
+		return true
 	}
 
 	sendCurrent()
@@ -919,7 +1116,16 @@ func (ps *PeerSession) cursorLoop() {
 			if ps.closed.Load() {
 				return
 			}
-			sendCurrent()
+			if sendCurrent() {
+				lastActivityAt = time.Now()
+				if curInterval != cursorActiveInterval {
+					curInterval = cursorActiveInterval
+					ticker.Reset(curInterval)
+				}
+			} else if curInterval != cursorIdleInterval && time.Since(lastActivityAt) >= cursorIdleThreshold {
+				curInterval = cursorIdleInterval
+				ticker.Reset(curInterval)
+			}
 		}
 	}
 }
@@ -964,11 +1170,15 @@ func (ps *PeerSession) videoSendLoop(vfq *videoFrameQueue) {
 }
 
 func (ps *PeerSession) captureLoop(vfq *videoFrameQueue) {
+	if !ps.waitForConnected() {
+		return
+	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
 	const maxBufSize = 8 * 1024 * 1024
 	lastFrameAt := time.Now()
+	var lastDropIDR time.Time
 	frames := 0
 	windowStart := time.Now()
 
@@ -1003,7 +1213,7 @@ func (ps *PeerSession) captureLoop(vfq *videoFrameQueue) {
 
 		n, keyframe, err := ps.capturer.NextFrame(vfq.ProducerBuf(), timeoutMs)
 		if err != nil {
-			if err.Error() == "capture buffer too small" || containsStr(err.Error(), "buffer too small") {
+			if strings.Contains(err.Error(), "buffer too small") {
 				if vfq.GrowProducerBuf(maxBufSize) {
 					ps.capturer.RequestIDR()
 					continue
@@ -1025,7 +1235,10 @@ func (ps *PeerSession) captureLoop(vfq *videoFrameQueue) {
 		}
 
 		if dropped := vfq.Publish(n, dur, keyframe); dropped {
-			ps.capturer.RequestIDR()
+			if now.Sub(lastDropIDR) >= dropIDRThrottle {
+				lastDropIDR = now
+				ps.capturer.RequestIDR()
+			}
 		}
 		if ps.syncMonitorRect() {
 			ps.sendStatusPong(0)
@@ -1053,19 +1266,6 @@ func (ps *PeerSession) captureLoop(vfq *videoFrameQueue) {
 	}
 }
 
-func containsStr(s, sub string) bool {
-	return len(s) >= len(sub) && (s == sub || indexSub(s, sub) >= 0)
-}
-
-func indexSub(s, sub string) int {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return i
-		}
-	}
-	return -1
-}
-
 func (ps *PeerSession) handleInputBinary(data []byte) {
 	if ps.closed.Load() {
 		return
@@ -1084,8 +1284,8 @@ func (ps *PeerSession) handleInputBinary(data []byte) {
 	case proto.InputMouseWheel:
 		ps.injector.Wheel(pkt.DX, pkt.DY)
 	case proto.InputGamepad:
-		if ps.gamepad != nil {
-			if err := ps.gamepad.Update(pkt.Gamepad); err != nil && !ps.gamepadErrLog.Swap(true) {
+		if gp := ps.getGamepad(); gp != nil {
+			if err := gp.Update(pkt.Gamepad); err != nil && !ps.gamepadErrLog.Swap(true) {
 				log.Printf("[gamepad:%s] update failed: %v", ps.sessionID, err)
 			}
 		}
@@ -1112,91 +1312,106 @@ func (ps *PeerSession) handleCtrlJSON(data []byte) {
 	case proto.CtrlKey:
 		ps.injector.Key(msg.Code, msg.Down)
 		if msg.Down && msg.Code == "Delete" && ps.injector.IsCtrlAltDown() {
-			go func() {
+			ps.goTask(func() {
 				_ = SendSAS()
-			}()
+			})
 		}
 	case proto.CtrlTypeText:
 		if msg.Text != "" {
-			ps.injector.TypeText(msg.Text)
+			text := msg.Text
+			ps.enqueueCtrlWork(func() {
+				ps.injector.TypeText(text)
+			})
 		}
 	case proto.CtrlRequestIDR:
 		ps.capturer.RequestIDR()
 
 	case proto.CtrlMode:
-		office := ps.mode.Load()
-		if msg.Mode == proto.ModeGame {
-			office = 0
-		} else if msg.Mode == proto.ModeOffice {
-			office = 1
-		}
-		fps := ps.fps.Load()
-		if msg.FPS > 0 {
-			f := msg.FPS
-			if f > 240 {
-				f = 240
+		m := msg
+		ps.enqueueCtrlWork(func() {
+			if ps.closed.Load() {
+				return
 			}
-			fps = int32(f)
-		}
-		if msg.BitrateKbps >= 300 {
-			br := msg.BitrateKbps
-			if br > 100000 {
-				br = 100000
+			office := ps.mode.Load()
+			if m.Mode == proto.ModeGame {
+				office = 0
+			} else if m.Mode == proto.ModeOffice {
+				office = 1
 			}
-			ps.abr.SetMaxKbps(br)
-		}
-		if msg.AutoBitrate != nil {
-			ps.abr.SetEnabled(*msg.AutoBitrate)
-		}
-		ps.mode.Store(office)
-		ps.fps.Store(fps)
-		if office == 0 {
-			ps.hiResTimer.Enable()
-		} else {
-			ps.hiResTimer.Disable()
-		}
-		cfg := ps.currentConfig()
-		if err := ps.capturer.UpdateConfig(cfg); err != nil {
-			log.Printf("[rtc:%s] UpdateConfig mode failed: %v", ps.sessionID, err)
-		}
-		ps.capturer.RequestIDR()
-		ps.sendStatusPong(0)
-		log.Printf("[rtc:%s] mode=%s fps=%d max_br=%dkbps cur_br=%dkbps",
-			ps.sessionID, msg.Mode, fps, ps.abr.MaxKbps(), ps.abr.CurrentKbps())
+			fps := ps.fps.Load()
+			if m.FPS > 0 {
+				f := m.FPS
+				if f > 240 {
+					f = 240
+				}
+				fps = int32(f)
+			}
+			if m.BitrateKbps >= 300 {
+				br := m.BitrateKbps
+				if br > 100000 {
+					br = 100000
+				}
+				ps.abr.SetMaxKbps(br)
+			}
+			if m.AutoBitrate != nil {
+				ps.abr.SetEnabled(*m.AutoBitrate)
+			}
+			ps.mode.Store(office)
+			ps.fps.Store(fps)
+			if office == 0 {
+				ps.hiResTimer.Enable()
+			} else {
+				ps.hiResTimer.Disable()
+			}
+			cfg := ps.currentConfig()
+			if err := ps.capturer.UpdateConfig(cfg); err != nil {
+				log.Printf("[rtc:%s] UpdateConfig mode failed: %v", ps.sessionID, err)
+			}
+			ps.capturer.RequestIDR()
+			ps.sendStatusPong(0)
+			log.Printf("[rtc:%s] mode=%s fps=%d max_br=%dkbps cur_br=%dkbps",
+				ps.sessionID, m.Mode, fps, ps.abr.MaxKbps(), ps.abr.CurrentKbps())
+		})
 
 	case proto.CtrlDisplay:
-		if msg.MonitorIndex != nil && *msg.MonitorIndex >= 0 {
-			idx := *msg.MonitorIndex
-			if idx > 31 {
-				idx = 31
+		m := msg
+		ps.enqueueCtrlWork(func() {
+			if ps.closed.Load() {
+				return
 			}
-			ps.monitorIndex.Store(int32(idx))
-		}
-		if msg.ScaleHeight != nil && *msg.ScaleHeight >= 0 {
-			sh := *msg.ScaleHeight
-			if sh > 0 && sh < 144 {
-				sh = 144
-			} else if sh > 8640 {
-				sh = 8640
+			if m.MonitorIndex != nil && *m.MonitorIndex >= 0 {
+				idx := *m.MonitorIndex
+				if idx > 31 {
+					idx = 31
+				}
+				ps.monitorIndex.Store(int32(idx))
 			}
-			ps.scaleHeight.Store(int32(sh))
-		}
-		cfg := ps.currentConfig()
-		if err := ps.capturer.UpdateConfig(cfg); err != nil {
-			log.Printf("[rtc:%s] UpdateConfig display failed: %v", ps.sessionID, err)
-		}
-		info := ps.capturer.Info()
-		ps.monitorIndex.Store(int32(info.MonitorIndex))
-		ps.syncMonitorRect()
-		ps.capturer.RequestIDR()
-		ps.sendStatusPong(0)
-		log.Printf("[rtc:%s] display monitor=%d scaleH=%d -> %dx%d encoder=%q",
-			ps.sessionID, info.MonitorIndex, ps.scaleHeight.Load(), info.Width, info.Height, info.Encoder)
+			if m.ScaleHeight != nil && *m.ScaleHeight >= 0 {
+				sh := *m.ScaleHeight
+				if sh > 0 && sh < 144 {
+					sh = 144
+				} else if sh > 8640 {
+					sh = 8640
+				}
+				ps.scaleHeight.Store(int32(sh))
+			}
+			cfg := ps.currentConfig()
+			if err := ps.capturer.UpdateConfig(cfg); err != nil {
+				log.Printf("[rtc:%s] UpdateConfig display failed: %v", ps.sessionID, err)
+			}
+			info := ps.capturer.Info()
+			ps.monitorIndex.Store(int32(info.MonitorIndex))
+			ps.syncMonitorRect()
+			ps.capturer.RequestIDR()
+			ps.sendStatusPong(0)
+			log.Printf("[rtc:%s] display monitor=%d scaleH=%d -> %dx%d encoder=%q",
+				ps.sessionID, info.MonitorIndex, ps.scaleHeight.Load(), info.Width, info.Height, info.Encoder)
+		})
 
 	case proto.CtrlClientStats:
 		if _, changed := ps.abr.OnFeedback(msg.LossPct, msg.JitterMs, msg.RTTMs, time.Now()); changed {
 			lossPct, jitterMs, rttMs := msg.LossPct, msg.JitterMs, msg.RTTMs
-			go func() {
+			ps.enqueueCtrlWork(func() {
 				if ps.closed.Load() {
 					return
 				}
@@ -1214,7 +1429,7 @@ func (ps *PeerSession) handleCtrlJSON(data []byte) {
 					log.Printf("[abr:%s] adjusted bitrate=%dkbps (loss=%.1f%% jitter=%.1fms rtt=%dms)",
 						ps.sessionID, targetBr, lossPct, jitterMs, rttMs)
 				}
-			}()
+			})
 		}
 
 	case proto.CtrlPing:
@@ -1228,208 +1443,243 @@ func (ps *PeerSession) handleCtrlJSON(data []byte) {
 		ps.sendStatusPong(0)
 
 	case proto.CtrlGamepadDisconnect:
-		if ps.gamepad != nil {
+		if gp := ps.getGamepad(); gp != nil {
 			idx := uint8(0)
 			if msg.GamepadIndex != nil && *msg.GamepadIndex >= 0 && *msg.GamepadIndex < maxGamepadSlots {
 				idx = uint8(*msg.GamepadIndex)
 			}
-			ps.gamepad.Disconnect(idx)
+			gp.Disconnect(idx)
 		}
 		ps.sendStatusPong(0)
 
 	case proto.CtrlPrivacy:
-		if ps.privacy != nil && msg.PrivacyEnabled != nil {
-			if err := ps.privacy.SetEnabled(*msg.PrivacyEnabled); err != nil {
-				log.Printf("[privacy:%s] failed: %v", ps.sessionID, err)
-			} else {
-				log.Printf("[privacy:%s] enabled=%v", ps.sessionID, *msg.PrivacyEnabled)
+		m := msg
+		ps.enqueueCtrlWork(func() {
+			if ps.closed.Load() {
+				return
 			}
-		}
-		ps.sendStatusPong(0)
+			if ps.privacy != nil && m.PrivacyEnabled != nil {
+				if err := ps.privacy.SetEnabled(*m.PrivacyEnabled); err != nil {
+					log.Printf("[privacy:%s] failed: %v", ps.sessionID, err)
+				} else {
+					log.Printf("[privacy:%s] enabled=%v", ps.sessionID, *m.PrivacyEnabled)
+				}
+			}
+			ps.sendStatusPong(0)
+		})
 
 	case proto.CtrlPrivacyImage:
-		if msg.PrivacyClear {
-			if err := ClearPrivacyImage(); err != nil {
-				log.Printf("[privacy:%s] clear image failed: %v", ps.sessionID, err)
-			} else if ps.privacy != nil {
-				ps.privacy.ReloadImage()
+		m := msg
+		ps.enqueueCtrlWork(func() {
+			if ps.closed.Load() {
+				return
 			}
-			ps.privUploadMu.Lock()
-			ps.privUploadChunks = nil
-			ps.privUploadMu.Unlock()
-			ps.sendStatusPong(0)
-			return
-		}
-		if msg.PrivacyImageB64 != "" && msg.PrivacyTotal > 0 {
-			const maxChunks = 256
-			const maxChunkChars = 64 * 1024
-			const maxTotalChars = (MaxPrivacyImageBytes*4)/3 + 1024
-			if msg.PrivacyTotal > maxChunks || msg.PrivacySeq < 0 || msg.PrivacySeq >= msg.PrivacyTotal || len(msg.PrivacyImageB64) > maxChunkChars {
+			if m.PrivacyClear {
+				if err := ClearPrivacyImage(); err != nil {
+					log.Printf("[privacy:%s] clear image failed: %v", ps.sessionID, err)
+				} else if ps.privacy != nil {
+					ps.privacy.ReloadImage()
+				}
 				ps.privUploadMu.Lock()
 				ps.privUploadChunks = nil
 				ps.privUploadMu.Unlock()
 				ps.sendStatusPong(0)
 				return
 			}
-			ps.privUploadMu.Lock()
-			if msg.PrivacySeq == 0 || len(ps.privUploadChunks) != msg.PrivacyTotal {
-				ps.privUploadChunks = make([]string, msg.PrivacyTotal)
-				ps.privUploadFit = msg.PrivacyFit
-			}
-			ps.privUploadChunks[msg.PrivacySeq] = msg.PrivacyImageB64
-			complete := true
-			totalChars := 0
-			for _, ch := range ps.privUploadChunks {
-				if ch == "" {
-					complete = false
-					break
+			if m.PrivacyImageB64 != "" && m.PrivacyTotal > 0 {
+				const maxChunks = 256
+				const maxChunkChars = 64 * 1024
+				const maxTotalChars = (MaxPrivacyImageBytes*4)/3 + 1024
+				if m.PrivacyTotal > maxChunks || m.PrivacySeq < 0 || m.PrivacySeq >= m.PrivacyTotal || len(m.PrivacyImageB64) > maxChunkChars {
+					ps.privUploadMu.Lock()
+					ps.privUploadChunks = nil
+					ps.privUploadMu.Unlock()
+					ps.sendStatusPong(0)
+					return
 				}
-				totalChars += len(ch)
-			}
-			if !complete {
-				ps.privUploadMu.Unlock()
-				return
-			}
-			fit := ps.privUploadFit
-			if totalChars > maxTotalChars {
+				ps.privUploadMu.Lock()
+				if m.PrivacySeq == 0 || len(ps.privUploadChunks) != m.PrivacyTotal {
+					ps.privUploadChunks = make([]string, m.PrivacyTotal)
+					ps.privUploadFit = m.PrivacyFit
+				}
+				ps.privUploadChunks[m.PrivacySeq] = m.PrivacyImageB64
+				complete := true
+				totalChars := 0
+				for _, ch := range ps.privUploadChunks {
+					if ch == "" {
+						complete = false
+						break
+					}
+					totalChars += len(ch)
+				}
+				if !complete {
+					ps.privUploadMu.Unlock()
+					return
+				}
+				fit := ps.privUploadFit
+				if totalChars > maxTotalChars {
+					ps.privUploadChunks = nil
+					ps.privUploadMu.Unlock()
+					log.Printf("[privacy:%s] upload rejected: total base64 length %d exceeds limit", ps.sessionID, totalChars)
+					ps.sendStatusPong(0)
+					return
+				}
+				joined := strings.Join(ps.privUploadChunks, "")
 				ps.privUploadChunks = nil
 				ps.privUploadMu.Unlock()
-				log.Printf("[privacy:%s] upload rejected: total base64 length %d exceeds limit", ps.sessionID, totalChars)
+
+				if idx := strings.Index(joined, ","); idx >= 0 && strings.HasPrefix(joined[:idx], "data:") {
+					joined = joined[idx+1:]
+				}
+				if raw, err := base64.StdEncoding.DecodeString(joined); err != nil {
+					log.Printf("[privacy:%s] decode image failed: %v", ps.sessionID, err)
+				} else if err := SavePrivacyImageBytes(raw, fit); err != nil {
+					log.Printf("[privacy:%s] save image failed: %v", ps.sessionID, err)
+				} else {
+					log.Printf("[privacy:%s] custom privacy image saved (%d bytes, fit=%s)", ps.sessionID, len(raw), fit)
+					if ps.privacy != nil {
+						ps.privacy.ReloadImage()
+					}
+				}
 				ps.sendStatusPong(0)
 				return
 			}
-			joined := strings.Join(ps.privUploadChunks, "")
-			ps.privUploadChunks = nil
-			ps.privUploadMu.Unlock()
-
-			if idx := strings.Index(joined, ","); idx >= 0 && strings.HasPrefix(joined[:idx], "data:") {
-				joined = joined[idx+1:]
-			}
-			if raw, err := base64.StdEncoding.DecodeString(joined); err != nil {
-				log.Printf("[privacy:%s] decode image failed: %v", ps.sessionID, err)
-			} else if err := SavePrivacyImageBytes(raw, fit); err != nil {
-				log.Printf("[privacy:%s] save image failed: %v", ps.sessionID, err)
-			} else {
-				log.Printf("[privacy:%s] custom privacy image saved (%d bytes, fit=%s)", ps.sessionID, len(raw), fit)
-				if ps.privacy != nil {
+			if m.PrivacyMode != "" || m.PrivacyFit != "" {
+				cfg := LoadPrivacyConfig()
+				if m.PrivacyMode != "" {
+					cfg.Mode = m.PrivacyMode
+				}
+				if m.PrivacyFit != "" {
+					cfg.Fit = m.PrivacyFit
+				}
+				if err := SavePrivacyConfig(cfg); err != nil {
+					log.Printf("[privacy:%s] save config failed: %v", ps.sessionID, err)
+				} else if ps.privacy != nil {
 					ps.privacy.ReloadImage()
 				}
 			}
 			ps.sendStatusPong(0)
-			return
-		}
-		if msg.PrivacyMode != "" || msg.PrivacyFit != "" {
-			cfg := LoadPrivacyConfig()
-			if msg.PrivacyMode != "" {
-				cfg.Mode = msg.PrivacyMode
-			}
-			if msg.PrivacyFit != "" {
-				cfg.Fit = msg.PrivacyFit
-			}
-			if err := SavePrivacyConfig(cfg); err != nil {
-				log.Printf("[privacy:%s] save config failed: %v", ps.sessionID, err)
-			} else if ps.privacy != nil {
-				ps.privacy.ReloadImage()
-			}
-		}
-		ps.sendStatusPong(0)
+		})
 
 	case proto.CtrlMatchRes:
-		if ps.displayCtrl != nil {
-			if msg.Restore {
-				if err := ps.displayCtrl.Restore(); err != nil {
-					log.Printf("[display:%s] restore resolution failed: %v", ps.sessionID, err)
-				} else {
-					log.Printf("[display:%s] restored original resolution", ps.sessionID)
-				}
-			} else if msg.Width > 0 && msg.Height > 0 {
-				w, h := msg.Width, msg.Height
-				if w < 640 {
-					w = 640
-				} else if w > 16384 {
-					w = 16384
-				}
-				if h < 480 {
-					h = 480
-				} else if h > 16384 {
-					h = 16384
-				}
-				info := ps.capturer.Info()
-				devName := FindDisplayDeviceByRect(info.MonitorLeft, info.MonitorTop)
-				if mode, err := ps.displayCtrl.MatchResolution(devName, w, h); err != nil {
-					log.Printf("[display:%s] match resolution failed: %v", ps.sessionID, err)
-				} else {
-					log.Printf("[display:%s] matched resolution %dx%d@%dHz on %q", ps.sessionID, mode.Width, mode.Height, mode.Refresh, devName)
-				}
+		m := msg
+		ps.enqueueCtrlWork(func() {
+			if ps.closed.Load() {
+				return
 			}
-			_ = ps.capturer.UpdateConfig(ps.currentConfig())
-			ps.syncMonitorRect()
-			ps.capturer.RequestIDR()
-		}
-		ps.sendStatusPong(0)
+			if ps.displayCtrl != nil {
+				if m.Restore {
+					if err := ps.displayCtrl.Restore(); err != nil {
+						log.Printf("[display:%s] restore resolution failed: %v", ps.sessionID, err)
+					} else {
+						log.Printf("[display:%s] restored original resolution", ps.sessionID)
+					}
+				} else if m.Width > 0 && m.Height > 0 {
+					w, h := m.Width, m.Height
+					if w < 640 {
+						w = 640
+					} else if w > 16384 {
+						w = 16384
+					}
+					if h < 480 {
+						h = 480
+					} else if h > 16384 {
+						h = 16384
+					}
+					info := ps.capturer.Info()
+					devName := FindDisplayDeviceByRect(info.MonitorLeft, info.MonitorTop)
+					if mode, err := ps.displayCtrl.MatchResolution(devName, w, h); err != nil {
+						log.Printf("[display:%s] match resolution failed: %v", ps.sessionID, err)
+					} else {
+						log.Printf("[display:%s] matched resolution %dx%d@%dHz on %q", ps.sessionID, mode.Width, mode.Height, mode.Refresh, devName)
+					}
+				}
+				_ = ps.capturer.UpdateConfig(ps.currentConfig())
+				ps.syncMonitorRect()
+				ps.capturer.RequestIDR()
+			}
+			ps.sendStatusPong(0)
+		})
 
 	case proto.CtrlPower:
 		action := msg.Action
 		log.Printf("[power:%s] executing action=%q", ps.sessionID, action)
-		go func() {
+		ps.goTask(func() {
 			if action == "restart" || action == "shutdown" {
 				time.Sleep(150 * time.Millisecond)
 			}
 			if err := ExecutePowerAction(action); err != nil {
 				log.Printf("[power:%s] action %q failed: %v", ps.sessionID, action, err)
 			}
-		}()
+		})
 
 	case proto.CtrlClipboardSet:
-		ps.clipMu.Lock()
-		cw := ps.clipWatch
-		ps.clipMu.Unlock()
-		if cw != nil {
-			cw.MarkRemoteSet(msg.Text)
-		}
-		SetClipboardText(msg.Text)
+		text := msg.Text
+		ps.enqueueCtrlWork(func() {
+			if ps.closed.Load() {
+				return
+			}
+			ps.clipMu.Lock()
+			cw := ps.clipWatch
+			ps.clipMu.Unlock()
+			if cw != nil {
+				cw.MarkRemoteSet(text)
+			}
+			SetClipboardText(text)
+		})
 
 	case proto.CtrlClipboardGet:
-		text := GetClipboardText()
-		ps.sendCtrl(proto.CtrlMsg{
-			Type: proto.CtrlClipboardDat,
-			Text: text,
+		ps.enqueueCtrlWork(func() {
+			if ps.closed.Load() {
+				return
+			}
+			text := truncateUTF8Bytes(GetClipboardText(), maxClipboardGetBytes)
+			ps.sendCtrl(proto.CtrlMsg{
+				Type: proto.CtrlClipboardDat,
+				Text: text,
+			})
 		})
 
 	case proto.CtrlSAS:
-		go func() {
+		ps.goTask(func() {
 			if err := SendSAS(); err != nil {
 				log.Printf("[sas:%s] SendSAS failed: %v", ps.sessionID, err)
 			} else {
 				log.Printf("[sas:%s] SendSAS triggered", ps.sessionID)
 			}
-		}()
+		})
 
 	case proto.CtrlUnlockConfig:
 		if ps.unlockMgr == nil {
 			break
 		}
-		if msg.Clear {
-			err := ps.unlockMgr.Clear()
+		m := msg
+		ps.enqueueCtrlWork(func() {
+			if ps.closed.Load() {
+				return
+			}
+			if m.Clear {
+				err := ps.unlockMgr.Clear()
+				okFlag := err == nil
+				resMsg := "已清除本地自动解锁凭证"
+				if err != nil {
+					resMsg = "清除凭证失败: " + err.Error()
+				}
+				ps.sendCtrl(proto.CtrlMsg{Type: proto.CtrlUnlockResult, OK: &okFlag, Message: resMsg})
+				ps.sendStatusPong(0)
+				return
+			}
+			err := ps.unlockMgr.Save(m.Text, m.AutoUnlock)
 			okFlag := err == nil
-			resMsg := "已清除本地自动解锁凭证"
+			resMsg := "已更新自动解锁设置"
 			if err != nil {
-				resMsg = "清除凭证失败: " + err.Error()
+				resMsg = "保存自动解锁设置失败: " + err.Error()
+			} else if m.Text != "" {
+				resMsg = "解锁密码已使用 Windows DPAPI 加密保存于本机"
 			}
 			ps.sendCtrl(proto.CtrlMsg{Type: proto.CtrlUnlockResult, OK: &okFlag, Message: resMsg})
 			ps.sendStatusPong(0)
-			break
-		}
-		err := ps.unlockMgr.Save(msg.Text, msg.AutoUnlock)
-		okFlag := err == nil
-		resMsg := "已更新自动解锁设置"
-		if err != nil {
-			resMsg = "保存自动解锁设置失败: " + err.Error()
-		} else if msg.Text != "" {
-			resMsg = "解锁密码已使用 Windows DPAPI 加密保存于本机"
-		}
-		ps.sendCtrl(proto.CtrlMsg{Type: proto.CtrlUnlockResult, OK: &okFlag, Message: resMsg})
-		ps.sendStatusPong(0)
+		})
 
 	case proto.CtrlUnlockNow:
 		if ps.unlockMgr == nil {
@@ -1438,13 +1688,19 @@ func (ps *PeerSession) handleCtrlJSON(data []byte) {
 		secret := msg.Text
 		save := msg.Save
 		autoFlag := msg.AutoUnlock
-		go func() {
+		ps.goTask(func() {
+			if ps.closed.Load() {
+				return
+			}
 			if save && secret != "" {
 				if err := ps.unlockMgr.Save(secret, autoFlag); err != nil {
 					log.Printf("[unlock:%s] save credential failed: %v", ps.sessionID, err)
 				}
 			}
-			ok, resMsg := ps.unlockMgr.UnlockNow(ps.injector, secret)
+			ok, resMsg := ps.unlockMgr.UnlockNowContext(ps.ctx, ps.injector, secret)
+			if ps.closed.Load() {
+				return
+			}
 			okFlag := ok
 			ps.sendCtrl(proto.CtrlMsg{
 				Type:    proto.CtrlUnlockResult,
@@ -1452,7 +1708,7 @@ func (ps *PeerSession) handleCtrlJSON(data []byte) {
 				Message: resMsg,
 			})
 			ps.sendStatusPong(0)
-		}()
+		})
 	}
 }
 
@@ -1511,8 +1767,13 @@ func (ps *PeerSession) cancelDisconnectTimer() {
 // Close tears down the WebRTC session and releases any held keys/buttons.
 func (ps *PeerSession) Close() {
 	ps.stopOnce.Do(func() {
+		ps.wgMu.Lock()
 		ps.closed.Store(true)
+		ps.wgMu.Unlock()
 		ps.cancelDisconnectTimer()
+		if ps.cancel != nil {
+			ps.cancel()
+		}
 		if ps.hiResTimer != nil {
 			ps.hiResTimer.Close()
 		}
@@ -1520,6 +1781,16 @@ func (ps *PeerSession) Close() {
 		// Close PeerConnection first so no inbound DataChannel callbacks race with teardown.
 		if ps.pc != nil {
 			_ = ps.pc.Close()
+		}
+		wgDone := make(chan struct{})
+		go func() {
+			ps.wg.Wait()
+			close(wgDone)
+		}()
+		select {
+		case <-wgDone:
+		case <-time.After(2 * time.Second):
+			log.Printf("[rtc:%s] warning: session goroutines did not exit within 2s", ps.sessionID)
 		}
 		ps.injector.ReleaseAllKeys()
 		if ps.privacy != nil && ps.privacy.Enabled() {
@@ -1542,8 +1813,12 @@ func (ps *PeerSession) Close() {
 		if ps.displayCtrl != nil {
 			_ = ps.displayCtrl.Restore()
 		}
-		if ps.gamepad != nil {
-			ps.gamepad.Close()
+		ps.gamepadMu.Lock()
+		gp := ps.gamepad
+		ps.gamepad = nil
+		ps.gamepadMu.Unlock()
+		if gp != nil {
+			gp.Close()
 		}
 		ps.clipMu.Lock()
 		cw := ps.clipWatch
@@ -1796,12 +2071,15 @@ func (t *dcFileTransport) BufferedAmount() uint64 {
 }
 
 func (t *dcFileTransport) WaitLowBuffer(cancel <-chan struct{}) bool {
-	if t.dc.BufferedAmount() <= 256*1024 {
-		return true
-	}
 	t.mu.Lock()
 	ch := t.lowCh
 	t.mu.Unlock()
+	if t.dc.ReadyState() != webrtc.DataChannelStateOpen {
+		return false
+	}
+	if t.dc.BufferedAmount() <= 256*1024 {
+		return true
+	}
 	timer := time.NewTimer(2 * time.Second)
 	defer timer.Stop()
 	select {

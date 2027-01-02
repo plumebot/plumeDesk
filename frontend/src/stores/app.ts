@@ -190,13 +190,20 @@ function initialServers(): ServerProfile[] {
 }
 
 const initServers = initialServers();
-const initActiveId = localStorage.getItem(STORAGE_KEYS.activeServerId) || initServers[0].id;
+const savedActiveId = localStorage.getItem(STORAGE_KEYS.activeServerId) || '';
+const initActiveId = initServers.some((s) => s.id === savedActiveId) ? savedActiveId : initServers[0].id;
 const initTheme: ThemeMode =
   (localStorage.getItem(STORAGE_KEYS.theme) as ThemeMode) === 'light' ? 'light' : 'dark';
 
+if (typeof document !== 'undefined') {
+  document.documentElement.setAttribute('data-theme', initTheme);
+  const meta = document.getElementById('meta-theme-color');
+  if (meta) meta.setAttribute('content', initTheme === 'dark' ? '#09090b' : '#f4f4f5');
+}
+
 export const state = reactive({
   platform: detectPlatform(),
-  appVersion: '0.1.10',
+  appVersion: '0.1.11',
   theme: initTheme as ThemeMode,
   view: 'login' as ViewName,
   mainPane: 'devices' as MainPane,
@@ -278,7 +285,7 @@ export function clearSavedToken(serverId: string): void {
 }
 
 export function setServerToken(serverId: string, token: string): void {
-  if (serverId === state.activeServerId) {
+  if (serverId === activeServer.value?.id) {
     state.token = token;
   }
   if (token) {

@@ -72,6 +72,7 @@ interface AndroidBridge {
   startFileSave?: (id: string, filename: string) => boolean;
   writeFileChunk?: (id: string, base64Chunk: string) => boolean;
   finishFileSave?: (id: string, expectedSize: number, expectedSha256: string) => string;
+  finishFileSaveAsync?: (reqId: string, id: string, expectedSize: number, expectedSha256: string) => void;
   cancelFileSave?: (id: string) => void;
 }
 
@@ -87,6 +88,7 @@ declare global {
     PlumeAndroid?: AndroidBridge;
     __plumeOnUpdateProgress?: (evt: UpdateProgressEvent) => void;
     __plumeOnManifestResult?: (reqId: string, rawJson: string) => void;
+    __plumeOnFileSaveResult?: (reqId: string, resultJson: string) => void;
     __plumeOnAppResume?: () => void;
     __plumeOnBackPressed?: () => boolean;
     __plumeOnImeHeight?: (heightPx: number, containerResized?: boolean) => void;
@@ -113,7 +115,7 @@ export async function getAppVersion(): Promise<string> {
       return window.PlumeAndroid.getVersion();
     } catch {}
   }
-  return '0.1.10';
+  return '0.1.11';
 }
 
 export function minimizeWindow(): void {
@@ -256,6 +258,22 @@ export function onTrayAction(cb: (action: string) => void): () => void {
   return () => off?.();
 }
 
+const pendingManifestCallbacks = new Map<string, (rawJson: string) => void>();
+
+function ensureManifestDispatcher(): void {
+  if (typeof window === 'undefined') return;
+  if (window.__plumeOnManifestResult !== dispatchManifestResult) {
+    window.__plumeOnManifestResult = dispatchManifestResult;
+  }
+}
+
+function dispatchManifestResult(reqId: string, rawJson: string): void {
+  const cb = pendingManifestCallbacks.get(reqId);
+  if (!cb) return;
+  pendingManifestCallbacks.delete(reqId);
+  cb(rawJson);
+}
+
 export async function fetchNativeUpdateManifest(
   urls: string[],
 ): Promise<{ body: string; usedUrl: string } | null> {
@@ -265,30 +283,23 @@ export async function fetchNativeUpdateManifest(
   }
   if (p === 'android' && window.PlumeAndroid) {
     if (window.PlumeAndroid.fetchUpdateManifestAsync) {
+      ensureManifestDispatcher();
       const reqId = `mf_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const raw = await new Promise<string>((resolve, reject) => {
-        const prev = window.__plumeOnManifestResult;
         const timer = setTimeout(() => {
-          if (window.__plumeOnManifestResult === handler) {
-            window.__plumeOnManifestResult = prev;
+          if (pendingManifestCallbacks.delete(reqId)) {
+            reject(new Error('拉取更新清单超时'));
           }
-          reject(new Error('拉取更新清单超时'));
         }, 25000);
-        const handler = (id: string, json: string) => {
-          if (id !== reqId) {
-            prev?.(id, json);
-            return;
-          }
+        pendingManifestCallbacks.set(reqId, (json: string) => {
           clearTimeout(timer);
-          window.__plumeOnManifestResult = prev;
           resolve(json);
-        };
-        window.__plumeOnManifestResult = handler;
+        });
         try {
           window.PlumeAndroid?.fetchUpdateManifestAsync?.(reqId, JSON.stringify(urls));
         } catch (err) {
           clearTimeout(timer);
-          window.__plumeOnManifestResult = prev;
+          pendingManifestCallbacks.delete(reqId);
           reject(err instanceof Error ? err : new Error('拉取更新清单失败'));
         }
       });

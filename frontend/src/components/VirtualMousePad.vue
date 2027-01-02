@@ -52,6 +52,10 @@ let wheelAccum = 0;
 let wheelMoved = false;
 let wheelMouseDragging = false;
 
+// Active window mouse drag listener cleanups
+let cleanupDragMouse: (() => void) | null = null;
+let cleanupWheelMouse: (() => void) | null = null;
+
 function clampPanelPos(x: number, y: number) {
   const el = padEl.value;
   const w = el?.offsetWidth || 158;
@@ -86,6 +90,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onHandleResize);
+  cleanupDragMouse?.();
+  cleanupWheelMouse?.();
   if (leftPressed.value) emit('mouse-btn', { button: 0, down: false });
   if (rightPressed.value) emit('mouse-btn', { button: 2, down: false });
   if (middlePressed.value) emit('mouse-btn', { button: 1, down: false });
@@ -113,12 +119,19 @@ function onDragMoveTouch(e: TouchEvent) {
   }
 }
 
-function onDragEndTouch() {
-  draggingPanel = false;
-  panelTouchId = null;
+function onDragEndTouch(e: TouchEvent) {
+  if (panelTouchId === null) return;
+  for (const t of Array.from(e.changedTouches)) {
+    if (t.identifier === panelTouchId) {
+      draggingPanel = false;
+      panelTouchId = null;
+      return;
+    }
+  }
 }
 
 function onDragStartMouse(e: MouseEvent) {
+  cleanupDragMouse?.();
   draggingPanel = true;
   panelStartX = e.clientX;
   panelStartY = e.clientY;
@@ -130,11 +143,16 @@ function onDragStartMouse(e: MouseEvent) {
     posX.value = p.x;
     posY.value = p.y;
   };
-  const onUp = () => {
+  const cleanup = () => {
     draggingPanel = false;
     window.removeEventListener('mousemove', onMove);
     window.removeEventListener('mouseup', onUp);
+    if (cleanupDragMouse === cleanup) cleanupDragMouse = null;
   };
+  const onUp = () => {
+    cleanup();
+  };
+  cleanupDragMouse = cleanup;
   window.addEventListener('mousemove', onMove);
   window.addEventListener('mouseup', onUp);
 }
@@ -192,8 +210,17 @@ function onWheelMove(e: TouchEvent) {
   }
 }
 
-function onWheelEnd() {
-  if (!wheelMoved && wheelTouchId !== null) {
+function onWheelEnd(e: TouchEvent) {
+  if (wheelTouchId === null) return;
+  let matched = false;
+  for (const t of Array.from(e.changedTouches)) {
+    if (t.identifier === wheelTouchId) {
+      matched = true;
+      break;
+    }
+  }
+  if (!matched) return;
+  if (!wheelMoved) {
     emit('mouse-btn', { button: 1, down: true });
     setTimeout(() => {
       middlePressed.value = false;
@@ -206,6 +233,7 @@ function onWheelEnd() {
 }
 
 function onWheelMouseDown(e: MouseEvent) {
+  cleanupWheelMouse?.();
   wheelMouseDragging = true;
   wheelStartY = e.clientY;
   wheelLastY = e.clientY;
@@ -226,10 +254,14 @@ function onWheelMouseDown(e: MouseEvent) {
       emit('wheel', { dx: 0, dy: -steps * 60 });
     }
   };
-  const onUp = () => {
+  const cleanup = () => {
     wheelMouseDragging = false;
     window.removeEventListener('mousemove', onMove);
     window.removeEventListener('mouseup', onUp);
+    if (cleanupWheelMouse === cleanup) cleanupWheelMouse = null;
+  };
+  const onUp = () => {
+    cleanup();
     if (!wheelMoved) {
       emit('mouse-btn', { button: 1, down: true });
       setTimeout(() => {
@@ -240,6 +272,7 @@ function onWheelMouseDown(e: MouseEvent) {
       middlePressed.value = false;
     }
   };
+  cleanupWheelMouse = cleanup;
   window.addEventListener('mousemove', onMove);
   window.addEventListener('mouseup', onUp);
 }

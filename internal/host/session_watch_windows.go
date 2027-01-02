@@ -3,11 +3,13 @@
 package host
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -191,6 +193,7 @@ func openInputDesktopForInput() (uintptr, error) {
 // ThreadDesktopSwitcher tracks an OS-locked thread's active input desktop handle so that
 // old handles are closed only after switching away (CloseDesktop fails with ERROR_BUSY while active).
 type ThreadDesktopSwitcher struct {
+	origDesk  uintptr
 	ownedDesk uintptr
 	synced    bool
 }
@@ -198,6 +201,10 @@ type ThreadDesktopSwitcher struct {
 // Sync attaches the calling OS thread to the current input desktop with input-capable rights.
 // When force is true, it always re-opens and re-attaches even if the desktop name matches.
 func (s *ThreadDesktopSwitcher) Sync(force bool) error {
+	if s.origDesk == 0 {
+		tid, _, _ := procGetCurrentThreadId.Call()
+		s.origDesk, _, _ = procGetThreadDesktop.Call(tid)
+	}
 	hDesk, err := openInputDesktopForInput()
 	if err != nil {
 		return err
@@ -221,6 +228,73 @@ func (s *ThreadDesktopSwitcher) Sync(force bool) error {
 	return nil
 }
 
+// Close restores the thread's original desktop (when known) and closes any owned desktop handle.
+func (s *ThreadDesktopSwitcher) Close() {
+	if s.ownedDesk == 0 {
+		return
+	}
+	if s.origDesk != 0 && s.origDesk != s.ownedDesk {
+		_, _, _ = procSetThreadDesktop.Call(s.origDesk)
+	}
+	_, _, _ = procCloseDesktop.Call(s.ownedDesk)
+	s.ownedDesk = 0
+	s.synced = false
+}
+
+var (
+	threadDeskMu     sync.Mutex
+	threadOwnedDesks = make(map[uint32]uintptr)
+	threadOrigDesks  = make(map[uint32]uintptr)
+)
+
+func attachThreadDesktopOwned(hDesk uintptr, inName string) error {
+	tidRaw, _, _ := procGetCurrentThreadId.Call()
+	tid := uint32(tidRaw)
+	threadDeskMu.Lock()
+	if _, exists := threadOrigDesks[tid]; !exists {
+		if orig, _, _ := procGetThreadDesktop.Call(tidRaw); orig != 0 {
+			threadOrigDesks[tid] = orig
+		}
+	}
+	prev := threadOwnedDesks[tid]
+	threadDeskMu.Unlock()
+
+	ok, _, serr := procSetThreadDesktop.Call(hDesk)
+	if ok == 0 {
+		_, _, _ = procCloseDesktop.Call(hDesk)
+		if inName != "" {
+			return fmt.Errorf("SetThreadDesktop(%s): %w", inName, serr)
+		}
+		return fmt.Errorf("SetThreadDesktop: %w", serr)
+	}
+
+	threadDeskMu.Lock()
+	threadOwnedDesks[tid] = hDesk
+	threadDeskMu.Unlock()
+	if prev != 0 && prev != hDesk {
+		_, _, _ = procCloseDesktop.Call(prev)
+	}
+	return nil
+}
+
+// ReleaseThreadInputDesktop restores the calling thread's original desktop and closes its owned handle.
+func ReleaseThreadInputDesktop() {
+	tidRaw, _, _ := procGetCurrentThreadId.Call()
+	tid := uint32(tidRaw)
+	threadDeskMu.Lock()
+	owned := threadOwnedDesks[tid]
+	orig := threadOrigDesks[tid]
+	delete(threadOwnedDesks, tid)
+	delete(threadOrigDesks, tid)
+	threadDeskMu.Unlock()
+	if owned != 0 {
+		if orig != 0 && orig != owned {
+			_, _, _ = procSetThreadDesktop.Call(orig)
+		}
+		_, _, _ = procCloseDesktop.Call(owned)
+	}
+}
+
 // GetInputDesktopName returns the name of the current active input desktop (Default/Winlogon/UAC).
 func GetInputDesktopName() (string, error) {
 	hDesk, _, err := procOpenInputDesktop.Call(0, 0, maximumAllowed)
@@ -241,12 +315,7 @@ func SyncInputDesktop() error {
 	if err != nil {
 		return err
 	}
-	ok, _, serr := procSetThreadDesktop.Call(hDesk)
-	_, _, _ = procCloseDesktop.Call(hDesk)
-	if ok == 0 {
-		return fmt.Errorf("SetThreadDesktop: %w", serr)
-	}
-	return nil
+	return attachThreadDesktopOwned(hDesk, "")
 }
 
 // SyncInputDesktopIfChanged switches the calling thread's desktop only when it differs from the input desktop.
@@ -261,12 +330,7 @@ func SyncInputDesktopIfChanged() error {
 		_, _, _ = procCloseDesktop.Call(hDesk)
 		return nil
 	}
-	ok, _, serr := procSetThreadDesktop.Call(hDesk)
-	_, _, _ = procCloseDesktop.Call(hDesk)
-	if ok == 0 {
-		return fmt.Errorf("SetThreadDesktop(%s): %w", inName, serr)
-	}
-	return nil
+	return attachThreadDesktopOwned(hDesk, inName)
 }
 
 // IsCADRequired reports whether Windows policy requires Ctrl+Alt+Del before showing the sign-in box.
@@ -284,7 +348,7 @@ func IsCADRequired() bool {
 // IsSessionLocked reports whether the current interactive console session is locked (Winlogon).
 func IsSessionLocked() bool {
 	if procWTSQuerySessionInfoW.Find() == nil {
-		var buf uintptr
+		var buf *byte
 		var bytesReturned uint32
 		ok, _, _ := procWTSQuerySessionInfoW.Call(
 			wtsCurrentServer,
@@ -293,14 +357,14 @@ func IsSessionLocked() bool {
 			uintptr(unsafe.Pointer(&buf)),
 			uintptr(unsafe.Pointer(&bytesReturned)),
 		)
-		if ok != 0 && buf != 0 {
-			defer procWTSFreeMemory.Call(buf)
+		if ok != 0 && buf != nil {
+			defer procWTSFreeMemory.Call(uintptr(unsafe.Pointer(buf)))
 			// WTSINFOEXW layout on amd64: Level (4B) + pad (4B) + WTSINFOEX_LEVEL1_W:
 			// SessionId (4B), SessionState (4B), SessionFlags (4B) -> offset 16.
 			if bytesReturned >= 20 {
 				level := *(*uint32)(unsafe.Pointer(buf))
 				if level == 1 {
-					sessionFlags := *(*int32)(unsafe.Pointer(buf + 16))
+					sessionFlags := *(*int32)(unsafe.Add(unsafe.Pointer(buf), 16))
 					if sessionFlags == wtsSessionStateLock {
 						return true
 					}
@@ -312,7 +376,7 @@ func IsSessionLocked() bool {
 	name, err := GetInputDesktopName()
 	if err != nil {
 		// Non-SYSTEM process gets ERROR_ACCESS_DENIED when Winlogon/UAC secure desktop is active.
-		if strings.Contains(strings.ToLower(err.Error()), "access is denied") {
+		if errors.Is(err, syscall.ERROR_ACCESS_DENIED) {
 			return true
 		}
 		return false
@@ -382,6 +446,67 @@ func calcWorkerRestartBackoff(quickExits int) time.Duration {
 	}
 }
 
+const WorkerStopEventEnv = "PLUME_WORKER_STOP_EVENT"
+
+var workerStopEventSeq atomic.Uint64
+
+func createWorkerStopEvent() (windows.Handle, string, error) {
+	var sa *windows.SecurityAttributes
+	if sd, err := windows.SecurityDescriptorFromString("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;AU)"); err == nil {
+		sa = &windows.SecurityAttributes{
+			Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+			SecurityDescriptor: sd,
+		}
+	}
+	seq := workerStopEventSeq.Add(1)
+	pid := os.Getpid()
+	for _, prefix := range []string{`Global\`, `Local\`} {
+		name := fmt.Sprintf("%sPlumeDeskWorkerStop_%d_%d", prefix, pid, seq)
+		namePtr, err := windows.UTF16PtrFromString(name)
+		if err != nil {
+			continue
+		}
+		h, err := windows.CreateEvent(sa, 1, 0, namePtr)
+		if err == nil && h != 0 {
+			return h, name, nil
+		}
+	}
+	return 0, "", errors.New("CreateEvent for worker stop failed")
+}
+
+func appendUnicodeEnvVar(base *uint16, kv string) []uint16 {
+	var out []uint16
+	if base != nil {
+		// Walk double-NUL-terminated UTF-16 environment block.
+		p := unsafe.Pointer(base)
+		offset := 0
+		const maxEnvUnits = 1 << 16
+		for offset < maxEnvUnits {
+			ch := *(*uint16)(unsafe.Add(p, offset*2))
+			if ch == 0 {
+				if offset == 0 {
+					break
+				}
+				prev := *(*uint16)(unsafe.Add(p, (offset-1)*2))
+				if prev == 0 {
+					break
+				}
+			}
+			out = append(out, ch)
+			offset++
+		}
+	}
+	if len(out) > 0 && out[len(out)-1] != 0 {
+		out = append(out, 0)
+	}
+	entry, err := windows.UTF16FromString(kv)
+	if err == nil {
+		out = append(out, entry...)
+	}
+	out = append(out, 0)
+	return out
+}
+
 // SessionSupervisor spawns and monitors a worker process inside the active console session
 // so the host works across lock screens (Winlogon), user switches, and UAC prompts.
 type SessionSupervisor struct {
@@ -390,6 +515,7 @@ type SessionSupervisor struct {
 
 	mu                    sync.Mutex
 	workerProc            windows.Handle
+	workerStopEvent       windows.Handle
 	workerSession         uint32
 	workerStartedAt       time.Time
 	consecutiveQuickExits int
@@ -482,8 +608,15 @@ func (s *SessionSupervisor) ensureWorker(stopCh <-chan struct{}) {
 		return
 	}
 
-	h, err := spawnInSession(s.exePath, s.args, active)
+	stopEv, stopEvName, evErr := createWorkerStopEvent()
+	if evErr != nil {
+		log.Printf("[service] create worker stop event warning: %v", evErr)
+	}
+	h, err := spawnInSession(s.exePath, s.args, active, stopEvName)
 	if err != nil {
+		if stopEv != 0 {
+			_ = windows.CloseHandle(stopEv)
+		}
 		s.mu.Lock()
 		s.consecutiveQuickExits++
 		delay := calcWorkerRestartBackoff(s.consecutiveQuickExits)
@@ -501,6 +634,7 @@ func (s *SessionSupervisor) ensureWorker(stopCh <-chan struct{}) {
 	}
 	s.mu.Lock()
 	s.workerProc = h
+	s.workerStopEvent = stopEv
 	s.workerSession = active
 	s.workerStartedAt = time.Now()
 	s.nextSpawnAfter = time.Time{}
@@ -511,14 +645,24 @@ func (s *SessionSupervisor) ensureWorker(stopCh <-chan struct{}) {
 func (s *SessionSupervisor) stopWorker() {
 	s.mu.Lock()
 	h := s.workerProc
+	ev := s.workerStopEvent
 	s.workerProc = 0
+	s.workerStopEvent = 0
 	s.workerSession = 0
 	s.workerStartedAt = time.Time{}
 	s.mu.Unlock()
 	if h != 0 {
-		_ = windows.TerminateProcess(h, 0)
-		_, _ = windows.WaitForSingleObject(h, 3000)
+		if ev != 0 {
+			_ = windows.SetEvent(ev)
+		}
+		if res, _ := windows.WaitForSingleObject(h, 2500); res != windows.WAIT_OBJECT_0 {
+			_ = windows.TerminateProcess(h, 0)
+			_, _ = windows.WaitForSingleObject(h, 3000)
+		}
 		_ = windows.CloseHandle(h)
+	}
+	if ev != 0 {
+		_ = windows.CloseHandle(ev)
 	}
 }
 
@@ -548,7 +692,7 @@ func destroyEnvBlock(env *uint16) {
 	}
 }
 
-func spawnInSession(exePath string, args []string, sessionID uint32) (windows.Handle, error) {
+func spawnInSession(exePath string, args []string, sessionID uint32, stopEventName string) (windows.Handle, error) {
 	isSystem := false
 	uiAccessOK := false
 	token, uiOK, err := duplicateSystemTokenForSession(sessionID)
@@ -580,6 +724,14 @@ func spawnInSession(exePath string, args []string, sessionID uint32) (windows.Ha
 
 	envBlock := createEnvBlockForToken(token)
 	defer destroyEnvBlock(envBlock)
+	var childEnv *uint16 = envBlock
+	var mergedEnv []uint16
+	if stopEventName != "" {
+		mergedEnv = appendUnicodeEnvVar(envBlock, WorkerStopEventEnv+"="+stopEventName)
+		if len(mergedEnv) > 0 {
+			childEnv = &mergedEnv[0]
+		}
+	}
 
 	var si windows.StartupInfo
 	si.Cb = uint32(unsafe.Sizeof(si))
@@ -597,7 +749,7 @@ func spawnInSession(exePath string, args []string, sessionID uint32) (windows.Ha
 		nil,
 		false,
 		flags,
-		envBlock,
+		childEnv,
 		workDirPtr,
 		&si,
 		&pi,

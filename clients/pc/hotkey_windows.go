@@ -127,6 +127,7 @@ func lowLevelKeyboardProc(nCode uintptr, wParam uintptr, lParam uintptr) uintptr
 }
 
 type hotkeyController struct {
+	opMu          sync.Mutex
 	mu            sync.Mutex
 	enabled       bool
 	threadID      uint32
@@ -147,6 +148,12 @@ func newHotkeyController() *hotkeyController {
 	}
 	go hc.dispatchLoop()
 	return hc
+}
+
+func (h *hotkeyController) resetSwallowedFlags() {
+	h.swallowedLWin.Store(false)
+	h.swallowedRWin.Store(false)
+	h.swallowedTab.Store(false)
 }
 
 func (h *hotkeyController) SetKeyHandler(fn func(code string, down bool)) {
@@ -179,8 +186,9 @@ func (h *hotkeyController) Close() {
 }
 
 func (h *hotkeyController) SetEnabled(enabled bool) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	h.opMu.Lock()
+	defer h.opMu.Unlock()
+
 	if enabled == h.enabled {
 		return h.enabled
 	}
@@ -191,17 +199,17 @@ func (h *hotkeyController) SetEnabled(enabled bool) bool {
 		h.done = nil
 		h.enabled = false
 		activeHotkeyController.CompareAndSwap(h, nil)
+		h.resetSwallowedFlags()
 		if tid != 0 {
 			procPostThreadMessageW.Call(uintptr(tid), wmQuit, 0, 0)
 		}
 		if done != nil {
-			h.mu.Unlock()
 			<-done
-			h.mu.Lock()
 		}
 		return false
 	}
 
+	h.resetSwallowedFlags()
 	type initResult struct {
 		tid uint32
 		ok  bool
@@ -243,6 +251,7 @@ func (h *hotkeyController) SetEnabled(enabled bool) bool {
 	res := <-ready
 	if !res.ok {
 		activeHotkeyController.CompareAndSwap(h, nil)
+		h.resetSwallowedFlags()
 		<-done
 		return false
 	}
@@ -265,6 +274,9 @@ type foregroundWatcher struct {
 	mu       sync.Mutex
 	threadID uint32
 	done     chan struct{}
+	dispDone chan struct{}
+	eventCh  chan bool
+	stopCh   chan struct{}
 	closed   bool
 	lastFg   atomic.Int32
 	onChange func(fg bool)
@@ -279,8 +291,21 @@ func (fw *foregroundWatcher) notifyCurrent() {
 	if fw.lastFg.Swap(next) == next {
 		return
 	}
-	if fw.onChange != nil {
-		go fw.onChange(fg)
+	if fw.onChange == nil {
+		return
+	}
+	select {
+	case fw.eventCh <- fg:
+	default:
+		// Drop stale queued state and enqueue the latest value without blocking the hook thread.
+		select {
+		case <-fw.eventCh:
+		default:
+		}
+		select {
+		case fw.eventCh <- fg:
+		default:
+		}
 	}
 }
 
@@ -288,9 +313,26 @@ func startForegroundWatcher(onChange func(fg bool)) *foregroundWatcher {
 	fw := &foregroundWatcher{
 		onChange: onChange,
 		done:     make(chan struct{}),
+		dispDone: make(chan struct{}),
+		eventCh:  make(chan bool, 16),
+		stopCh:   make(chan struct{}),
 	}
 	fw.lastFg.Store(-1)
 	activeFgWatcher.Store(fw)
+
+	go func() {
+		defer close(fw.dispDone)
+		for {
+			select {
+			case <-fw.stopCh:
+				return
+			case fg := <-fw.eventCh:
+				if fw.onChange != nil {
+					fw.onChange(fg)
+				}
+			}
+		}
+	}()
 
 	ready := make(chan uint32, 1)
 	go func() {
@@ -311,6 +353,11 @@ func startForegroundWatcher(onChange func(fg bool)) *foregroundWatcher {
 			0, 0,
 			wineventOutCtx,
 		)
+		if hook == 0 {
+			activeFgWatcher.CompareAndSwap(fw, nil)
+			ready <- 0
+			return
+		}
 		ready <- uint32(tid)
 		fw.notifyCurrent()
 
@@ -323,12 +370,16 @@ func startForegroundWatcher(onChange func(fg bool)) *foregroundWatcher {
 			procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
 			procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
 		}
-		if hook != 0 {
-			procUnhookWinEvent.Call(hook)
-		}
+		procUnhookWinEvent.Call(hook)
 	}()
 
 	tid := <-ready
+	if tid == 0 {
+		close(fw.stopCh)
+		<-fw.done
+		<-fw.dispDone
+		return nil
+	}
 	fw.mu.Lock()
 	fw.threadID = tid
 	fw.mu.Unlock()
@@ -342,14 +393,18 @@ func (fw *foregroundWatcher) Close() {
 	fw.mu.Lock()
 	if fw.closed {
 		done := fw.done
+		dispDone := fw.dispDone
 		fw.mu.Unlock()
 		<-done
+		<-dispDone
 		return
 	}
 	fw.closed = true
 	tid := fw.threadID
 	fw.threadID = 0
 	done := fw.done
+	dispDone := fw.dispDone
+	close(fw.stopCh)
 	fw.mu.Unlock()
 
 	activeFgWatcher.CompareAndSwap(fw, nil)
@@ -357,4 +412,5 @@ func (fw *foregroundWatcher) Close() {
 		procPostThreadMessageW.Call(uintptr(tid), wmQuit, 0, 0)
 	}
 	<-done
+	<-dispDone
 }

@@ -20,7 +20,7 @@ import (
 )
 
 func grantPrivacyFileACL(path string) {
-	sd, err := windows.SecurityDescriptorFromString("D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;BU)")
+	sd, err := windows.SecurityDescriptorFromString("D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)")
 	if err != nil {
 		return
 	}
@@ -48,8 +48,20 @@ const (
 	PrivacyFitContain = "contain"
 	PrivacyFitCenter  = "center"
 
-	MaxPrivacyImageBytes = 4 * 1024 * 1024 // 4 MB
+	MaxPrivacyImageBytes  = 4 * 1024 * 1024 // 4 MB
+	maxPrivacyImageDim    = 8192
+	maxPrivacyImagePixels = 33_554_432
 )
+
+func validatePrivacyImageConfig(cfg image.Config) error {
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return fmt.Errorf("invalid privacy image dimensions: %dx%d", cfg.Width, cfg.Height)
+	}
+	if cfg.Width > maxPrivacyImageDim || cfg.Height > maxPrivacyImageDim || int64(cfg.Width)*int64(cfg.Height) > maxPrivacyImagePixels {
+		return fmt.Errorf("privacy image dimensions exceed limit: %dx%d", cfg.Width, cfg.Height)
+	}
+	return nil
+}
 
 // PrivacyConfig describes the persisted privacy screen appearance settings on the host.
 type PrivacyConfig struct {
@@ -154,8 +166,12 @@ func SavePrivacyImageBytes(data []byte, fit string) error {
 	if len(data) > MaxPrivacyImageBytes {
 		return fmt.Errorf("privacy image exceeds %d bytes limit", MaxPrivacyImageBytes)
 	}
-	if _, _, err := image.DecodeConfig(bytes.NewReader(data)); err != nil {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
 		return fmt.Errorf("unsupported privacy image format: %w", err)
+	}
+	if err := validatePrivacyImageConfig(cfg); err != nil {
+		return err
 	}
 	dir := resolvePrivacyDataDir()
 	if err := os.MkdirAll(dir, 0755); err != nil {
@@ -194,6 +210,13 @@ func loadPrivacyBitmap(cfg PrivacyConfig) (bgra []byte, width, height int, err e
 	if rerr != nil {
 		return nil, 0, 0, rerr
 	}
+	imgCfg, _, cerr := image.DecodeConfig(bytes.NewReader(raw))
+	if cerr != nil {
+		return nil, 0, 0, cerr
+	}
+	if err := validatePrivacyImageConfig(imgCfg); err != nil {
+		return nil, 0, 0, err
+	}
 	src, _, derr := image.Decode(bytes.NewReader(raw))
 	if derr != nil {
 		return nil, 0, 0, derr
@@ -204,40 +227,79 @@ func loadPrivacyBitmap(cfg PrivacyConfig) (bgra []byte, width, height int, err e
 		return nil, 0, 0, fmt.Errorf("invalid image bounds")
 	}
 	// Cap giant images to 2560px max dimension so GDI paint memory stays bounded.
-	maxDim := 2560
-	if w > maxDim || h > maxDim {
+	const maxDim = 2560
+	nw, nh := w, h
+	scaled := w > maxDim || h > maxDim
+	if scaled {
 		scale := float64(maxDim) / float64(max(w, h))
-		nw := max(1, int(math.Round(float64(w)*scale)))
-		nh := max(1, int(math.Round(float64(h)*scale)))
-		dst := make([]byte, nw*nh*4)
+		nw = max(1, int(math.Round(float64(w)*scale)))
+		nh = max(1, int(math.Round(float64(h)*scale)))
+	}
+	dst := make([]byte, nw*nh*4)
+	switch img := src.(type) {
+	case *image.NRGBA:
 		for y := 0; y < nh; y++ {
-			sy := b.Min.Y + (y*h)/nh
+			sy := b.Min.Y + y
+			if scaled {
+				sy = b.Min.Y + (y*h)/nh
+			}
+			rowOff := (sy - img.Rect.Min.Y) * img.Stride
 			for x := 0; x < nw; x++ {
-				sx := b.Min.X + (x*w)/nw
+				sx := b.Min.X + x
+				if scaled {
+					sx = b.Min.X + (x*w)/nw
+				}
+				si := rowOff + (sx-img.Rect.Min.X)*4
+				a := uint32(img.Pix[si+3])
+				di := (y*nw + x) * 4
+				dst[di] = uint8((uint32(img.Pix[si+2])*a + 127) / 255)
+				dst[di+1] = uint8((uint32(img.Pix[si+1])*a + 127) / 255)
+				dst[di+2] = uint8((uint32(img.Pix[si])*a + 127) / 255)
+				dst[di+3] = 255
+			}
+		}
+	case *image.RGBA:
+		for y := 0; y < nh; y++ {
+			sy := b.Min.Y + y
+			if scaled {
+				sy = b.Min.Y + (y*h)/nh
+			}
+			rowOff := (sy - img.Rect.Min.Y) * img.Stride
+			for x := 0; x < nw; x++ {
+				sx := b.Min.X + x
+				if scaled {
+					sx = b.Min.X + (x*w)/nw
+				}
+				si := rowOff + (sx-img.Rect.Min.X)*4
+				di := (y*nw + x) * 4
+				dst[di] = img.Pix[si+2]
+				dst[di+1] = img.Pix[si+1]
+				dst[di+2] = img.Pix[si]
+				dst[di+3] = 255
+			}
+		}
+	default:
+		for y := 0; y < nh; y++ {
+			sy := b.Min.Y + y
+			if scaled {
+				sy = b.Min.Y + (y*h)/nh
+			}
+			for x := 0; x < nw; x++ {
+				sx := b.Min.X + x
+				if scaled {
+					sx = b.Min.X + (x*w)/nw
+				}
 				c := color.NRGBAModel.Convert(src.At(sx, sy)).(color.NRGBA)
 				off := (y*nw + x) * 4
-				a := float64(c.A) / 255.0
-				dst[off] = uint8(float64(c.B) * a)
-				dst[off+1] = uint8(float64(c.G) * a)
-				dst[off+2] = uint8(float64(c.R) * a)
+				a := uint32(c.A)
+				dst[off] = uint8((uint32(c.B)*a + 127) / 255)
+				dst[off+1] = uint8((uint32(c.G)*a + 127) / 255)
+				dst[off+2] = uint8((uint32(c.R)*a + 127) / 255)
 				dst[off+3] = 255
 			}
 		}
-		return dst, nw, nh, nil
 	}
-	dst := make([]byte, w*h*4)
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			c := color.NRGBAModel.Convert(src.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
-			off := (y*w + x) * 4
-			a := float64(c.A) / 255.0
-			dst[off] = uint8(float64(c.B) * a)
-			dst[off+1] = uint8(float64(c.G) * a)
-			dst[off+2] = uint8(float64(c.R) * a)
-			dst[off+3] = 255
-		}
-	}
-	return dst, w, h, nil
+	return dst, nw, nh, nil
 }
 
 // buildBrandOverlayBGRA renders a crisp dark monochrome PlumeDesk logo card (512x512).

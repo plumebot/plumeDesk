@@ -4,6 +4,7 @@ package host
 
 import (
 	"bytes"
+	"context"
 	"path/filepath"
 	"testing"
 )
@@ -65,5 +66,23 @@ func TestUnlockManagerDPAPIRoundTrip(t *testing.T) {
 	}
 	if m2.Configured() || m2.AutoUnlockEnabled() {
 		t.Fatalf("expected cleared state")
+	}
+}
+
+func TestUnlockNowContextCancelled(t *testing.T) {
+	dir := t.TempDir()
+	m := NewUnlockManagerAt(filepath.Join(dir, "unlock.dpapi"))
+	inj := NewInputInjector()
+	defer inj.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	ok, msg := m.UnlockNowContext(ctx, inj, "secret")
+	if ok {
+		t.Fatalf("expected cancelled UnlockNowContext to return ok=false, got msg=%q", msg)
+	}
+	if msg != "已取消解锁" {
+		t.Fatalf("unexpected cancel msg: %q", msg)
 	}
 }

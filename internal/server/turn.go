@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/turn/v4"
@@ -42,6 +43,10 @@ func tuneUDPPacketConn(pc net.PacketConn, bufBytes int) {
 // to the relay's own IP on a port that is not an active local TURN allocation.
 var ErrTURNRelayPeerPortBlocked = errors.New("turn relay peer port is not an active allocation")
 
+// ErrTURNReloadRollbackFailed is returned when starting a new TURN public IP fails
+// and restarting the previous public IP also fails (the server leaves TURN disabled).
+var ErrTURNReloadRollbackFailed = errors.New("turn reload failed and rollback failed")
+
 // ValidateTURNPortRange ensures 0 < minPort <= maxPort <= 65535.
 func ValidateTURNPortRange(minPort, maxPort int) error {
 	if minPort <= 0 || maxPort <= 0 || minPort > maxPort || maxPort > 65535 {
@@ -56,12 +61,11 @@ type relayPortEntry struct {
 }
 
 // relayPortRegistry tracks currently active local TURN UDP relay ports
-// with pre-allocated read-only addresses to avoid per-packet heap allocations.
+// using a fixed-length atomic pointer table for lock-free O(1) RTP lookup.
 type relayPortRegistry struct {
-	mu         sync.RWMutex
 	relayIP    net.IP
 	loopbackIP net.IP
-	ports      map[int]relayPortEntry
+	ports      []atomic.Pointer[relayPortEntry]
 }
 
 func newRelayPortRegistry(relayIP net.IP) *relayPortRegistry {
@@ -74,15 +78,15 @@ func newRelayPortRegistry(relayIP net.IP) *relayPortRegistry {
 	return &relayPortRegistry{
 		relayIP:    ipCopy,
 		loopbackIP: loopbackIP,
-		ports:      make(map[int]relayPortEntry),
+		ports:      make([]atomic.Pointer[relayPortEntry], 65536),
 	}
 }
 
 func (r *relayPortRegistry) Add(port int) {
-	if r == nil || port <= 0 {
+	if r == nil || port <= 0 || port > 65535 {
 		return
 	}
-	entry := relayPortEntry{
+	entry := &relayPortEntry{
 		relayAddr: &net.UDPAddr{
 			IP:   r.relayIP,
 			Port: port,
@@ -92,28 +96,22 @@ func (r *relayPortRegistry) Add(port int) {
 			Port: port,
 		},
 	}
-	r.mu.Lock()
-	r.ports[port] = entry
-	r.mu.Unlock()
+	r.ports[port].Store(entry)
 }
 
 func (r *relayPortRegistry) Remove(port int) {
-	if r == nil || port <= 0 {
+	if r == nil || port <= 0 || port > 65535 {
 		return
 	}
-	r.mu.Lock()
-	delete(r.ports, port)
-	r.mu.Unlock()
+	r.ports[port].Store(nil)
 }
 
-func (r *relayPortRegistry) Lookup(port int) (relayPortEntry, bool) {
-	if r == nil || port <= 0 {
-		return relayPortEntry{}, false
+func (r *relayPortRegistry) Lookup(port int) (*relayPortEntry, bool) {
+	if r == nil || port <= 0 || port > 65535 {
+		return nil, false
 	}
-	r.mu.RLock()
-	entry, ok := r.ports[port]
-	r.mu.RUnlock()
-	return entry, ok
+	entry := r.ports[port].Load()
+	return entry, entry != nil
 }
 
 func (r *relayPortRegistry) Has(port int) bool {
@@ -257,11 +255,28 @@ func GenerateTURNCredentials(secret, user string, ttl time.Duration) (username, 
 	return username, credential
 }
 
+var blockedTURNIPv6Prefixes = func() []*net.IPNet {
+	cidrs := []string{
+		"64:ff9b::/96", // NAT64 well-known prefix
+		"2002::/16",    // 6to4
+		"2001::/32",    // Teredo
+	}
+	out := make([]*net.IPNet, 0, len(cidrs))
+	for _, c := range cidrs {
+		_, n, err := net.ParseCIDR(c)
+		if err == nil {
+			out = append(out, n)
+		}
+	}
+	return out
+}()
+
 // IsAllowedTURNPeerIP blocks SSRF targets (loopback, link-local/cloud metadata,
-// unspecified, multicast, broadcast, reserved, and private/CGNAT ranges when the
-// TURN relay itself uses a public IP). The relay's own IP is permitted at the
-// permission layer so same-instance relay-to-relay pairs can negotiate; actual
-// destination port restriction and loopback rewrite are enforced in scopedRelayPacketConn.
+// unspecified, multicast, broadcast, reserved, 0.0.0.0/8, IPv6 transition prefixes,
+// and private/CGNAT ranges when the TURN relay itself uses a public IP). The relay's
+// own IP is permitted at the permission layer so same-instance relay-to-relay pairs
+// can negotiate; actual destination port restriction and loopback rewrite are enforced
+// in scopedRelayPacketConn.
 func IsAllowedTURNPeerIP(relayIP, peerIP net.IP) bool {
 	if peerIP == nil {
 		return false
@@ -277,9 +292,15 @@ func IsAllowedTURNPeerIP(relayIP, peerIP net.IP) bool {
 		return false
 	}
 	if len(peerIP) == net.IPv4len {
-		// Broadcast (255.255.255.255) and reserved Class E (240.0.0.0/4).
-		if peerIP[0] >= 240 {
+		// "This host on this network" (0.0.0.0/8), broadcast, and reserved Class E (240.0.0.0/4).
+		if peerIP[0] == 0 || peerIP[0] >= 240 {
 			return false
+		}
+	} else {
+		for _, n := range blockedTURNIPv6Prefixes {
+			if n.Contains(peerIP) {
+				return false
+			}
 		}
 	}
 	if relayIP != nil && peerIP.Equal(relayIP) {
@@ -342,8 +363,8 @@ func ValidateTURNCredential(secret, realm, username, password string) (string, b
 // UDP relay port range [minPort, maxPort].
 func StartTURN(publicIP string, port, minPort, maxPort int, realm, secret string) (*TURNServer, error) {
 	relayIP := net.ParseIP(publicIP)
-	if relayIP == nil {
-		return nil, fmt.Errorf("invalid turn public ip: %q", publicIP)
+	if relayIP == nil || relayIP.To4() == nil {
+		return nil, fmt.Errorf("invalid turn public ipv4: %q", publicIP)
 	}
 	if err := ValidateTURNPortRange(minPort, maxPort); err != nil {
 		return nil, err

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -37,7 +38,7 @@ const (
 	wmAppRebuild     = 0x8001
 	wmAppEnforce     = 0x8002
 	privacyTimerID   = 1
-	privacyTimerMs   = 16
+	privacyTimerMs   = 250
 	blackBrush       = 4
 	smCxCursor       = 13
 	smCyCursor       = 14
@@ -92,6 +93,7 @@ var (
 	procShowWindow                 = user32.NewProc("ShowWindow")
 	procShowWindowAsync            = user32.NewProc("ShowWindowAsync")
 	procSetWindowPos               = user32.NewProc("SetWindowPos")
+	procPostThreadMessageW         = user32.NewProc("PostThreadMessageW")
 	procGetWindow                  = user32.NewProc("GetWindow")
 	procIsWindowVisible            = user32.NewProc("IsWindowVisible")
 	procGetClassNameW              = user32.NewProc("GetClassNameW")
@@ -128,6 +130,11 @@ var (
 	privacyHookOnce    sync.Once
 	privacyHookCB      uintptr
 	activePrivacy      atomic.Pointer[PrivacyScreen]
+
+	privacyCacheMu     sync.Mutex
+	cachedExplorerPID  uint32
+	cachedExplorerAt   time.Time
+	procNameCache      = make(map[uint32]procNameCacheEntry)
 
 	standardOCRCursors = []uintptr{
 		32512, 32513, 32514, 32515, 32516,
@@ -247,6 +254,13 @@ const (
 	halftoneStretch = 4
 )
 
+type procNameCacheEntry struct {
+	name      string
+	expiresAt time.Time
+}
+
+const privacyCacheTTL = 5 * time.Second
+
 type privacyWindowEntry struct {
 	hwnd uintptr
 	rect winRect
@@ -263,6 +277,7 @@ type PrivacyScreen struct {
 	closed         bool
 	closing        atomic.Bool
 	enforcePending atomic.Bool
+	tid            uint32
 	ctrlHwnd       uintptr
 	windows        []privacyWindowEntry
 	done           chan struct{}
@@ -530,12 +545,12 @@ func (p *PrivacyScreen) SetEnabled(enable bool) error {
 	p.starting = false
 	if p.closed {
 		hwnd := p.ctrlHwnd
+		tid := p.tid
 		p.ctrlHwnd = 0
+		p.tid = 0
 		p.enabled = false
 		p.mu.Unlock()
-		if hwnd != 0 {
-			_, _, _ = procPostMessageW.Call(hwnd, wmClose, 0, 0)
-		}
+		wakePrivacyLoop(hwnd, tid)
 		<-doneCh
 		return nil
 	}
@@ -543,6 +558,18 @@ func (p *PrivacyScreen) SetEnabled(enable bool) error {
 	p.enabled = true
 	p.mu.Unlock()
 	return nil
+}
+
+func wakePrivacyLoop(ctrlHwnd uintptr, tid uint32) {
+	posted := false
+	if ctrlHwnd != 0 {
+		if ok, _, _ := procPostMessageW.Call(ctrlHwnd, wmClose, 0, 0); ok != 0 {
+			posted = true
+		}
+	}
+	if !posted && tid != 0 {
+		_, _, _ = procPostThreadMessageW.Call(uintptr(tid), wmQuit, 0, 0)
+	}
 }
 
 // Close destroys all privacy screen windows if active.
@@ -554,14 +581,14 @@ func (p *PrivacyScreen) Close() {
 	p.mu.Lock()
 	p.closed = true
 	hwnd := p.ctrlHwnd
+	tid := p.tid
 	done := p.done
 	p.ctrlHwnd = 0
+	p.tid = 0
 	p.done = nil
 	p.enabled = false
 	p.mu.Unlock()
-	if hwnd != 0 {
-		_, _, _ = procPostMessageW.Call(hwnd, wmClose, 0, 0)
-	}
+	wakePrivacyLoop(hwnd, tid)
 	if done != nil {
 		<-done
 	}
@@ -634,6 +661,35 @@ func getProcessBaseName(pid uint32) string {
 	return strings.ToLower(full)
 }
 
+func getCachedProcessBaseName(pid uint32) string {
+	if pid == 0 {
+		return ""
+	}
+	now := time.Now()
+	privacyCacheMu.Lock()
+	if entry, ok := procNameCache[pid]; ok && now.Before(entry.expiresAt) {
+		privacyCacheMu.Unlock()
+		return entry.name
+	}
+	privacyCacheMu.Unlock()
+
+	name := getProcessBaseName(pid)
+	privacyCacheMu.Lock()
+	if len(procNameCache) > 256 {
+		for k, v := range procNameCache {
+			if !now.Before(v.expiresAt) {
+				delete(procNameCache, k)
+			}
+		}
+	}
+	procNameCache[pid] = procNameCacheEntry{
+		name:      name,
+		expiresAt: now.Add(privacyCacheTTL),
+	}
+	privacyCacheMu.Unlock()
+	return name
+}
+
 func shouldSuppressPopup(hwnd uintptr, cls string, explorerPID uint32) bool {
 	if cls == "Windows.UI.Core.CoreWindow" {
 		return explorerPID != 0 && getWindowPID(hwnd) == explorerPID
@@ -654,7 +710,7 @@ func shouldSuppressPopup(hwnd uintptr, cls string, explorerPID uint32) bool {
 		}
 	}
 	if cls == "Xaml_WindowedPopupClass" || cls == "PopupHost" {
-		return isShellProcessName(getProcessBaseName(pid))
+		return isShellProcessName(getCachedProcessBaseName(pid))
 	}
 	return false
 }
@@ -694,6 +750,18 @@ func (p *PrivacyScreen) isOverlayWindow(hwnd uintptr) bool {
 		}
 	}
 	return false
+}
+
+func (p *PrivacyScreen) isPrimaryOverlay(hwnd uintptr) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.windows) > 0 && p.windows[0].hwnd == hwnd
+}
+
+func (p *PrivacyScreen) isCtrlWindow(hwnd uintptr) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return hwnd != 0 && p.ctrlHwnd == hwnd
 }
 
 func (p *PrivacyScreen) postEnforce() {
@@ -761,15 +829,48 @@ func getWindowPID(hwnd uintptr) uint32 {
 }
 
 func getExplorerPID() uint32 {
-	cn, err := syscall.UTF16PtrFromString("Shell_TrayWnd")
+	now := time.Now()
+	privacyCacheMu.Lock()
+	if !cachedExplorerAt.IsZero() && now.Before(cachedExplorerAt) {
+		pid := cachedExplorerPID
+		privacyCacheMu.Unlock()
+		return pid
+	}
+	privacyCacheMu.Unlock()
+
+	var pid uint32
+	if cn, err := syscall.UTF16PtrFromString("Shell_TrayWnd"); err == nil {
+		if hwnd, _, _ := procFindWindowW.Call(uintptr(unsafe.Pointer(cn)), 0); hwnd != 0 {
+			pid = getWindowPID(hwnd)
+		}
+	}
+	privacyCacheMu.Lock()
+	cachedExplorerPID = pid
+	cachedExplorerAt = now.Add(privacyCacheTTL)
+	privacyCacheMu.Unlock()
+	return pid
+}
+
+func createPrivacyCtrlWindow(hInst uintptr) (uintptr, error) {
+	cn, err := syscall.UTF16PtrFromString("PlumeDeskPrivacyOverlay")
 	if err != nil {
-		return 0
+		return 0, err
 	}
-	hwnd, _, _ := procFindWindowW.Call(uintptr(unsafe.Pointer(cn)), 0)
+	hwnd, _, cerr := procCreateWindowExW.Call(
+		0,
+		uintptr(unsafe.Pointer(cn)),
+		0,
+		0,
+		0, 0, 0, 0,
+		hwndMessage,
+		0,
+		hInst,
+		0,
+	)
 	if hwnd == 0 {
-		return 0
+		return 0, fmt.Errorf("CreateWindowExW privacy ctrl: %w", cerr)
 	}
-	return getWindowPID(hwnd)
+	return hwnd, nil
 }
 
 func (p *PrivacyScreen) createOverlayWindows(hInst uintptr) ([]privacyWindowEntry, error) {
@@ -965,22 +1066,34 @@ func (p *PrivacyScreen) runWindow(errCh chan<- error, doneCh chan<- struct{}) {
 	}
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
+	tidRaw, _, _ := procGetCurrentThreadId.Call()
+	tid := uint32(tidRaw)
+
+	ctrlHwnd, err := createPrivacyCtrlWindow(hInst)
+	if err != nil {
+		errCh <- err
+		return
+	}
+
 	overlays, err := p.createOverlayWindows(hInst)
 	if err != nil {
+		_, _, _ = procDestroyWindow.Call(ctrlHwnd)
 		errCh <- err
 		return
 	}
 
 	// Abort cleanly if Close() raced with window creation.
 	p.mu.Lock()
-	if p.closed {
+	if p.closed || p.closing.Load() {
 		p.mu.Unlock()
 		p.destroyOverlays(overlays)
+		_, _, _ = procDestroyWindow.Call(ctrlHwnd)
 		errCh <- nil
 		return
 	}
+	p.tid = tid
+	p.ctrlHwnd = ctrlHwnd
 	p.windows = overlays
-	p.ctrlHwnd = overlays[0].hwnd
 	p.mu.Unlock()
 
 	activePrivacy.Store(p)
@@ -997,19 +1110,13 @@ func (p *PrivacyScreen) runWindow(errCh chan<- error, doneCh chan<- struct{}) {
 				return 0
 			}
 			ps := activePrivacy.Load()
-			if ps == nil || ps.closing.Load() || ps.isOverlayWindow(hwnd) {
+			if ps == nil || ps.closing.Load() || ps.isOverlayWindow(hwnd) || ps.isCtrlWindow(hwnd) {
 				return 0
 			}
 			cls := getWindowClassName(hwnd)
 			if shouldSuppressPopup(hwnd, cls, getExplorerPID()) {
 				suppressPopupWindow(hwnd)
 				ps.postEnforce()
-				return 0
-			}
-			if event == evObjectLocationChange {
-				if isTaskbarWindowClass(cls) {
-					ps.postEnforce()
-				}
 				return 0
 			}
 			ps.postEnforce()
@@ -1020,7 +1127,6 @@ func (p *PrivacyScreen) runWindow(errCh chan<- error, doneCh chan<- struct{}) {
 	for _, ev := range [][2]uint32{
 		{evSysForegnd, evSysMenuPopupStart},
 		{evObjectCreate, evObjectReorder},
-		{evObjectLocationChange, evObjectLocationChange},
 		{evObjectUncloaked, evObjectUncloaked},
 	} {
 		h, _, _ := procSetWinEventHook.Call(
@@ -1041,8 +1147,8 @@ func (p *PrivacyScreen) runWindow(errCh chan<- error, doneCh chan<- struct{}) {
 		}
 	}()
 
-	_, _, _ = procSetTimer.Call(overlays[0].hwnd, privacyTimerID, privacyTimerMs, 0)
-	defer procKillTimer.Call(overlays[0].hwnd, privacyTimerID)
+	_, _, _ = procSetTimer.Call(ctrlHwnd, privacyTimerID, privacyTimerMs, 0)
+	defer procKillTimer.Call(ctrlHwnd, privacyTimerID)
 
 	p.enforceZOrderAndSuppressPreviews()
 	errCh <- nil
@@ -1053,21 +1159,35 @@ func (p *PrivacyScreen) runWindow(errCh chan<- error, doneCh chan<- struct{}) {
 		if int32(ret) <= 0 {
 			break
 		}
-		if msg.message == wmAppRebuild && !p.closing.Load() {
+		if msg.message == wmAppRebuild {
+			if p.closing.Load() {
+				break
+			}
 			p.mu.Lock()
+			if p.closed {
+				p.mu.Unlock()
+				break
+			}
 			old := p.windows
 			p.windows = nil
 			p.mu.Unlock()
 			p.destroyOverlays(old)
-			if next, cerr := p.createOverlayWindows(hInst); cerr == nil {
-				p.mu.Lock()
-				p.windows = next
-				p.ctrlHwnd = next[0].hwnd
-				p.mu.Unlock()
-				_, _, _ = procSetTimer.Call(next[0].hwnd, privacyTimerID, privacyTimerMs, 0)
-				hider.Reassert()
-				p.enforceZOrderAndSuppressPreviews()
+
+			next, cerr := p.createOverlayWindows(hInst)
+			if cerr != nil {
+				log.Printf("[privacy] rebuild overlays failed (keeping ctrl window alive): %v", cerr)
+				continue
 			}
+			p.mu.Lock()
+			if p.closed || p.closing.Load() {
+				p.mu.Unlock()
+				p.destroyOverlays(next)
+				break
+			}
+			p.windows = next
+			p.mu.Unlock()
+			hider.Reassert()
+			p.enforceZOrderAndSuppressPreviews()
 			continue
 		}
 		_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
@@ -1077,25 +1197,33 @@ func (p *PrivacyScreen) runWindow(errCh chan<- error, doneCh chan<- struct{}) {
 	p.mu.Lock()
 	remaining := p.windows
 	p.windows = nil
+	ch := p.ctrlHwnd
+	p.ctrlHwnd = 0
+	p.tid = 0
 	p.mu.Unlock()
 	p.destroyOverlays(remaining)
+	if ch != 0 {
+		_, _, _ = procDestroyWindow.Call(ch)
+	}
 }
 
 func privacyWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	ps := activePrivacy.Load()
 	switch msg {
 	case wmPaint:
-		if ps != nil {
+		if ps != nil && ps.isOverlayWindow(hwnd) {
 			ps.paintWindow(hwnd)
 			return 0
 		}
 		return 0
 	case wmWindowPosChg:
-		if ps != nil && !ps.closing.Load() && lParam != 0 {
-			wp := (*windowPos)(unsafe.Pointer(lParam))
+		if ps != nil && !ps.closing.Load() && lParam != 0 && ps.isOverlayWindow(hwnd) {
+			var wp windowPos
+			_, _, _ = procRtlMoveMem.Call(uintptr(unsafe.Pointer(&wp)), lParam, unsafe.Sizeof(wp))
 			wp.Flags &^= swpNoZOrder
 			wp.Flags &^= swpHideWindow
 			wp.HWndInsertAfter = hwndTopmost
+			_, _, _ = procRtlMoveMem.Call(lParam, uintptr(unsafe.Pointer(&wp)), unsafe.Sizeof(wp))
 		}
 		return 0
 	case wmTimer, wmAppEnforce:
@@ -1104,29 +1232,34 @@ func privacyWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 	case wmDisplayChange:
-		if ps != nil && !ps.closing.Load() {
+		if ps != nil && !ps.closing.Load() && ps.isPrimaryOverlay(hwnd) {
 			ps.mu.Lock()
 			ch := ps.ctrlHwnd
 			ps.mu.Unlock()
-			if ch != 0 && ch == hwnd {
+			if ch != 0 {
 				_, _, _ = procPostMessageW.Call(ch, wmAppRebuild, 0, 0)
 			}
 		}
 		return 0
 	case wmClose:
-		if ps != nil {
+		if ps != nil && (ps.isCtrlWindow(hwnd) || ps.closing.Load()) {
 			ps.closing.Store(true)
 			ps.mu.Lock()
 			all := append([]privacyWindowEntry(nil), ps.windows...)
 			ps.windows = nil
+			ch := ps.ctrlHwnd
+			ps.ctrlHwnd = 0
 			ps.mu.Unlock()
 			for _, e := range all {
 				if e.hwnd != 0 && e.hwnd != hwnd {
 					_, _, _ = procDestroyWindow.Call(e.hwnd)
 				}
 			}
+			if ch != 0 && ch != hwnd {
+				_, _, _ = procDestroyWindow.Call(ch)
+			}
+			_, _, _ = procDestroyWindow.Call(hwnd)
 		}
-		_, _, _ = procDestroyWindow.Call(hwnd)
 		return 0
 	case wmDestroy:
 		if ps == nil || ps.closing.Load() {
@@ -1203,16 +1336,17 @@ func PickBestDisplayMode(modes []DisplayMode, reqW, reqH int) (DisplayMode, bool
 	return best, true
 }
 
-// DisplayController remembers and restores original display resolution when matching client aspect ratios.
+// DisplayController remembers and restores original display resolutions when matching client aspect ratios.
 type DisplayController struct {
-	mu          sync.Mutex
-	savedDevice string
-	savedMode   *devModeW
+	mu         sync.Mutex
+	savedModes map[string]devModeW
 }
 
 // NewDisplayController creates a display resolution controller.
 func NewDisplayController() *DisplayController {
-	return &DisplayController{}
+	return &DisplayController{
+		savedModes: make(map[string]devModeW),
+	}
 }
 
 // FindDisplayDeviceByRect returns the active Windows display device name (e.g. \\.\DISPLAY2)
@@ -1259,14 +1393,15 @@ func (d *DisplayController) MatchResolution(monitorName string, reqW, reqH int) 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if d.savedMode == nil {
+	if d.savedModes == nil {
+		d.savedModes = make(map[string]devModeW)
+	}
+	if _, exists := d.savedModes[monitorName]; !exists {
 		var cur devModeW
 		cur.Size = uint16(unsafe.Sizeof(cur))
 		ok, _, _ := procEnumDisplaySettingsW.Call(uintptr(unsafe.Pointer(devPtr)), enumCurrentSettings, uintptr(unsafe.Pointer(&cur)))
 		if ok != 0 {
-			copied := cur
-			d.savedMode = &copied
-			d.savedDevice = monitorName
+			d.savedModes[monitorName] = cur
 		}
 	}
 
@@ -1314,28 +1449,32 @@ func (d *DisplayController) MatchResolution(monitorName string, reqW, reqH int) 
 	return best, nil
 }
 
-// Restore reverts the monitor back to the original resolution saved before MatchResolution.
+// Restore reverts all monitors back to the original resolutions saved before MatchResolution.
 func (d *DisplayController) Restore() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.savedMode == nil {
+	if len(d.savedModes) == 0 {
 		return nil
 	}
-	var devPtr *uint16
-	if d.savedDevice != "" {
-		devPtr, _ = syscall.UTF16PtrFromString(d.savedDevice)
+	var errs []error
+	for devName, saved := range d.savedModes {
+		var devPtr *uint16
+		if devName != "" {
+			devPtr, _ = syscall.UTF16PtrFromString(devName)
+		}
+		mode := saved
+		r, _, _ := procChangeDisplaySettingsExW.Call(
+			uintptr(unsafe.Pointer(devPtr)),
+			uintptr(unsafe.Pointer(&mode)),
+			0,
+			0,
+			0,
+		)
+		if int32(r) != dispChangeSuccess {
+			errs = append(errs, fmt.Errorf("restore %q ChangeDisplaySettingsExW failed with code %d", devName, int32(r)))
+			continue
+		}
+		delete(d.savedModes, devName)
 	}
-	r, _, _ := procChangeDisplaySettingsExW.Call(
-		uintptr(unsafe.Pointer(devPtr)),
-		uintptr(unsafe.Pointer(d.savedMode)),
-		0,
-		0,
-		0,
-	)
-	if int32(r) != dispChangeSuccess {
-		return fmt.Errorf("restore ChangeDisplaySettingsExW failed with code %d", int32(r))
-	}
-	d.savedMode = nil
-	d.savedDevice = ""
-	return nil
+	return errors.Join(errs...)
 }

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -149,7 +150,59 @@ func raceFetchManifestWithClient(parent context.Context, client *http.Client, ur
 	return ManifestFetchResult{}, lastErr
 }
 
+func closeClientIdleConnections(c *http.Client) {
+	if c == nil {
+		return
+	}
+	if tr, ok := c.Transport.(*http.Transport); ok && tr != nil {
+		tr.CloseIdleConnections()
+	}
+}
+
+func restrictUpdateTempDirACL(dir string) error {
+	tok, err := windows.OpenCurrentProcessToken()
+	if err != nil {
+		return err
+	}
+	defer tok.Close()
+	tu, err := tok.GetTokenUser()
+	if err != nil || tu.User.Sid == nil {
+		return fmt.Errorf("无法获取当前用户 SID: %v", err)
+	}
+	sddl := fmt.Sprintf("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;%s)", tu.User.Sid.String())
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return err
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil || dacl == nil {
+		return fmt.Errorf("解析更新临时目录 DACL 失败: %v", err)
+	}
+	return windows.SetNamedSecurityInfo(
+		dir,
+		windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil,
+		nil,
+		dacl,
+		nil,
+	)
+}
+
+func escapeBatchSetValue(s string) (string, error) {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < 0x20 || b == 0x7f || b == '"' {
+			return "", fmt.Errorf("更新路径包含非法字符")
+		}
+	}
+	return strings.ReplaceAll(s, "%", "%%"), nil
+}
+
 func fetchUpdateManifest(urls []string, vpnActive bool, proxyClient, directClient *http.Client) (ManifestFetchResult, error) {
+	defer closeClientIdleConnections(proxyClient)
+	defer closeClientIdleConnections(directClient)
+
 	clean := make([]string, 0, len(urls))
 	seen := make(map[string]bool)
 	directURLs := make([]string, 0, 1)
@@ -335,12 +388,18 @@ func downloadAndApplyUpdateCandidates(ctx context.Context, host *hostManager, ur
 			_ = os.RemoveAll(tmpDir)
 		}
 	}()
+	if err := restrictUpdateTempDirACL(tmpDir); err != nil {
+		emitProgress(ctx, "error", 0, "设置更新临时目录权限失败: "+err.Error())
+		return err
+	}
 
 	zipPath := filepath.Join(tmpDir, "update.zip")
 	emitProgress(ctx, "downloading", 0, "正在下载更新包...")
 
 	proxyClient := newProxyAwareHTTPClient(5 * time.Minute)
 	directClient := newDirectHTTPClient(5 * time.Minute)
+	defer closeClientIdleConnections(proxyClient)
+	defer closeClientIdleConnections(directClient)
 	if _, err = downloadWithFallback(proxyClient, validURLs, zipPath, exp, ctx); err != nil {
 		// Retry direct in case a stale system proxy caused download failures.
 		if _, derr := downloadWithFallback(directClient, validURLs, zipPath, exp, ctx); derr != nil {
@@ -358,8 +417,9 @@ func downloadAndApplyUpdateCandidates(ctx context.Context, host *hostManager, ur
 	}
 
 	emitProgress(ctx, "applying", 96, "正在应用更新并重启...")
+	wasSvcRunning := isHostServiceRunning()
 	if host != nil {
-		_, _ = host.Stop()
+		host.StopUserProcess()
 	}
 
 	exePath, err := os.Executable()
@@ -369,48 +429,48 @@ func downloadAndApplyUpdateCandidates(ctx context.Context, host *hostManager, ur
 	exeDir := filepath.Dir(exePath)
 	pid := os.Getpid()
 	restartSvc := "0"
-	if isHostServiceRunning() {
+	if wasSvcRunning {
 		restartSvc = "1"
 	}
 
 	batPath := filepath.Join(tmpDir, "apply.bat")
-	// Pass all dynamic paths via environment variables to avoid cmd.exe quoting/injection bugs.
-	script := `@echo off
-setlocal EnableDelayedExpansion
-chcp 65001 >nul
-set /a tries=0
-:wait
-set /a tries+=1
-if !tries! GTR 30 goto do_copy
-tasklist /FI "PID eq %PLUME_PID%" 2>NUL | find /I "%PLUME_PID%" >NUL
-if "!ERRORLEVEL!"=="0" (
-  timeout /t 1 /nobreak >NUL
-  goto wait
-)
-:do_copy
-if "%PLUME_RESTART_SVC%"=="1" (
-  sc.exe stop PlumeDeskHost >NUL 2>&1
-  timeout /t 2 /nobreak >NUL
-)
-set /a copy_tries=0
-:copy_loop
-set /a copy_tries+=1
-xcopy /E /Y /I "%PLUME_EXTRACT_DIR%\*" "%PLUME_EXE_DIR%\" >NUL
-if not "!ERRORLEVEL!"=="0" (
-  if !copy_tries! LSS 5 (
-    timeout /t 1 /nobreak >NUL
-    goto copy_loop
-  )
-)
-if "%PLUME_RESTART_SVC%"=="1" (
-  sc.exe start PlumeDeskHost >NUL 2>&1
-  explorer.exe "%PLUME_EXE_PATH%"
-) else (
-  start "" "%PLUME_EXE_PATH%"
-)
-cd /d "%TEMP%"
-start "" /b cmd /c "timeout /t 2 /nobreak >NUL & rmdir /S /Q ""%PLUME_TMP_DIR%"""
-`
+	// Disable delayed expansion and pass all dynamic paths via environment variables
+	// to prevent % / ! expansion injection in cmd.exe.
+	script := "@echo off\r\n" +
+		"setlocal DisableDelayedExpansion\r\n" +
+		"chcp 65001 >nul\r\n" +
+		"set \"tries=0\"\r\n" +
+		":wait\r\n" +
+		"set /a tries+=1\r\n" +
+		"if %tries% GTR 30 goto do_copy\r\n" +
+		"tasklist /FI \"PID eq %PLUME_PID%\" 2>NUL | find /I \"%PLUME_PID%\" >NUL\r\n" +
+		"if not errorlevel 1 (\r\n" +
+		"  timeout /t 1 /nobreak >NUL\r\n" +
+		"  goto wait\r\n" +
+		")\r\n" +
+		":do_copy\r\n" +
+		"if \"%PLUME_RESTART_SVC%\"==\"1\" (\r\n" +
+		"  sc.exe stop PlumeDeskHost >NUL 2>&1\r\n" +
+		"  timeout /t 2 /nobreak >NUL\r\n" +
+		")\r\n" +
+		"set \"copy_tries=0\"\r\n" +
+		":copy_loop\r\n" +
+		"set /a copy_tries+=1\r\n" +
+		"xcopy /E /Y /I \"%PLUME_EXTRACT_DIR%\\*\" \"%PLUME_EXE_DIR%\\\" >NUL\r\n" +
+		"if errorlevel 1 (\r\n" +
+		"  if %copy_tries% LSS 5 (\r\n" +
+		"    timeout /t 1 /nobreak >NUL\r\n" +
+		"    goto copy_loop\r\n" +
+		"  )\r\n" +
+		")\r\n" +
+		"if \"%PLUME_RESTART_SVC%\"==\"1\" (\r\n" +
+		"  sc.exe start PlumeDeskHost >NUL 2>&1\r\n" +
+		"  explorer.exe \"%PLUME_EXE_PATH%\"\r\n" +
+		") else (\r\n" +
+		"  start \"\" \"%PLUME_EXE_PATH%\"\r\n" +
+		")\r\n" +
+		"cd /d \"%TEMP%\"\r\n" +
+		"start \"\" /b cmd /c \"timeout /t 2 /nobreak >NUL & rmdir /S /Q \"\"%PLUME_TMP_DIR%\"\"\"\r\n"
 	if err := os.WriteFile(batPath, []byte(script), 0644); err != nil {
 		return err
 	}
@@ -437,17 +497,38 @@ start "" /b cmd /c "timeout /t 2 /nobreak >NUL & rmdir /S /Q ""%PLUME_TMP_DIR%""
 
 	if restartSvc == "1" {
 		// ShellExecuteExW("runas") does not inherit custom env vars into an elevated child,
-		// so write a small elevated wrapper script that sets them explicitly.
+		// so write a small elevated wrapper script with delayed expansion disabled and '%' escaped.
+		escExtract, err := escapeBatchSetValue(extractDir)
+		if err != nil {
+			return err
+		}
+		escExeDir, err := escapeBatchSetValue(exeDir)
+		if err != nil {
+			return err
+		}
+		escExePath, err := escapeBatchSetValue(exePath)
+		if err != nil {
+			return err
+		}
+		escTmpDir, err := escapeBatchSetValue(tmpDir)
+		if err != nil {
+			return err
+		}
+		escBatPath, err := escapeBatchSetValue(batPath)
+		if err != nil {
+			return err
+		}
 		elevBatPath := filepath.Join(tmpDir, "apply_elevated.bat")
 		var b strings.Builder
 		b.WriteString("@echo off\r\n")
+		b.WriteString("setlocal DisableDelayedExpansion\r\n")
 		b.WriteString(fmt.Sprintf("set \"PLUME_PID=%d\"\r\n", pid))
-		b.WriteString(fmt.Sprintf("set \"PLUME_EXTRACT_DIR=%s\"\r\n", extractDir))
-		b.WriteString(fmt.Sprintf("set \"PLUME_EXE_DIR=%s\"\r\n", exeDir))
-		b.WriteString(fmt.Sprintf("set \"PLUME_EXE_PATH=%s\"\r\n", exePath))
-		b.WriteString(fmt.Sprintf("set \"PLUME_TMP_DIR=%s\"\r\n", tmpDir))
+		b.WriteString(fmt.Sprintf("set \"PLUME_EXTRACT_DIR=%s\"\r\n", escExtract))
+		b.WriteString(fmt.Sprintf("set \"PLUME_EXE_DIR=%s\"\r\n", escExeDir))
+		b.WriteString(fmt.Sprintf("set \"PLUME_EXE_PATH=%s\"\r\n", escExePath))
+		b.WriteString(fmt.Sprintf("set \"PLUME_TMP_DIR=%s\"\r\n", escTmpDir))
 		b.WriteString("set \"PLUME_RESTART_SVC=1\"\r\n")
-		b.WriteString(fmt.Sprintf("call \"%s\"\r\n", batPath))
+		b.WriteString(fmt.Sprintf("call \"%s\"\r\n", escBatPath))
 		if werr := os.WriteFile(elevBatPath, []byte(b.String()), 0644); werr != nil {
 			return werr
 		}

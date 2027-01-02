@@ -3,12 +3,14 @@ package server
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -17,6 +19,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -82,11 +85,13 @@ type UpdateOptions struct {
 	GOOS           string
 	GOARCH         string
 	HTTPClient     *http.Client
+	Context        context.Context
 	Out            io.Writer
 
-	// Optional test overrides (leave empty in production).
-	ManifestBaseURL string
-	AssetBaseURL    string
+	// Optional test overrides (leave empty/false in production).
+	ManifestBaseURL     string
+	AssetBaseURL        string
+	allowPrivateForTest bool
 }
 
 // UpdateResult summarizes the outcome of RunSelfUpdate.
@@ -103,12 +108,89 @@ type UpdateResult struct {
 	Message          string
 }
 
+var allowedUpdateAssetHosts = map[string]bool{
+	"github.com":                           true,
+	"objects.githubusercontent.com":        true,
+	"release-assets.githubusercontent.com": true,
+	"raw.githubusercontent.com":            true,
+}
+
 func validateHTTPSURL(raw string) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
 		return fmt.Errorf("下载地址必须为有效的 HTTPS URL: %s", raw)
 	}
+	if u.User != nil {
+		return fmt.Errorf("下载地址禁止包含内嵌凭证: %s", raw)
+	}
+	if strings.TrimSpace(u.Hostname()) == "" {
+		return fmt.Errorf("下载地址缺少有效主机名: %s", raw)
+	}
 	return nil
+}
+
+func isBlockedSSRFIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	if ip.IsUnspecified() ||
+		ip.IsLoopback() ||
+		ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() {
+		return true
+	}
+	if len(ip) == net.IPv4len && (ip[0] == 0 || ip[0] >= 240) {
+		return true
+	}
+	return false
+}
+
+func safeDialContext(allowPrivate bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if allowPrivate {
+			return dialer.DialContext(ctx, network, addr)
+		}
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("无效的目标地址 %q: %w", addr, err)
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if isBlockedSSRFIP(ip) {
+				return nil, fmt.Errorf("安全策略拒绝访问内网或保留地址: %s", ip.String())
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("无法解析主机地址: %s", host)
+		}
+		for _, ipAddr := range ips {
+			if isBlockedSSRFIP(ipAddr.IP) {
+				return nil, fmt.Errorf("安全策略拒绝访问内网或保留地址 (%s -> %s)", host, ipAddr.IP.String())
+			}
+		}
+		var lastErr error
+		for _, ipAddr := range ips {
+			conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+		}
+		return nil, lastErr
+	}
 }
 
 func isValidSHA256Hex(s string) bool {
@@ -257,7 +339,7 @@ func SelectServerAsset(m UpdateManifest, goos, goarch string) (*UpdateAsset, str
 	return nil, "", fmt.Errorf("暂不支持当前平台的自动更新: %s/%s", goos, goarch)
 }
 
-func makeSafeHTTPClient(base *http.Client, timeout time.Duration) *http.Client {
+func makeSafeHTTPClient(base *http.Client, timeout time.Duration, allowPrivate bool) *http.Client {
 	c := http.Client{
 		Timeout: timeout,
 	}
@@ -267,6 +349,17 @@ func makeSafeHTTPClient(base *http.Client, timeout time.Duration) *http.Client {
 			c.Timeout = timeout
 		}
 	}
+	if c.Transport == nil {
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr := dt.Clone()
+			tr.DialContext = safeDialContext(allowPrivate)
+			c.Transport = tr
+		}
+	} else if tr, ok := c.Transport.(*http.Transport); ok {
+		cloned := tr.Clone()
+		cloned.DialContext = safeDialContext(allowPrivate)
+		c.Transport = cloned
+	}
 	prevCheck := c.CheckRedirect
 	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
@@ -274,6 +367,9 @@ func makeSafeHTTPClient(base *http.Client, timeout time.Duration) *http.Client {
 		}
 		if !strings.EqualFold(req.URL.Scheme, "https") {
 			return fmt.Errorf("禁止从 HTTPS 降级至非加密协议")
+		}
+		if req.URL.User != nil {
+			return fmt.Errorf("禁止重定向至包含内嵌凭证的地址")
 		}
 		if prevCheck != nil {
 			return prevCheck(req, via)
@@ -297,17 +393,32 @@ func buildManifestRawURL(opts UpdateOptions) string {
 	return fmt.Sprintf("https://github.com/%s/releases/latest/download/update-manifest.json", repo)
 }
 
-func buildAssetRawURL(opts UpdateOptions, manifestVersion string, asset *UpdateAsset) string {
+func buildAssetRawURL(opts UpdateOptions, manifestVersion string, asset *UpdateAsset) (string, error) {
 	raw := strings.TrimSpace(asset.URL)
 	if raw == "" {
 		raw = strings.TrimSpace(asset.Filename)
 	}
-	if strings.HasPrefix(strings.ToLower(raw), "https://") || strings.HasPrefix(strings.ToLower(raw), "http://") {
-		return raw
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://") {
+		if err := validateHTTPSURL(raw); err != nil {
+			return "", err
+		}
+		u, err := url.Parse(raw)
+		if err != nil {
+			return "", fmt.Errorf("更新资源 URL 无效: %w", err)
+		}
+		host := strings.ToLower(u.Hostname())
+		if !allowedUpdateAssetHosts[host] {
+			return "", fmt.Errorf("更新资源域名不在白名单中: %s", host)
+		}
+		if port := u.Port(); port != "" && port != "443" {
+			return "", fmt.Errorf("更新资源端口不被允许: %s", port)
+		}
+		return raw, nil
 	}
 	if strings.TrimSpace(opts.AssetBaseURL) != "" {
 		base := strings.TrimRight(strings.TrimSpace(opts.AssetBaseURL), "/")
-		return base + "/" + strings.TrimLeft(raw, "/")
+		return base + "/" + strings.TrimLeft(raw, "/"), nil
 	}
 	repo := strings.TrimSpace(opts.Repo)
 	if repo == "" {
@@ -317,7 +428,7 @@ func buildAssetRawURL(opts UpdateOptions, manifestVersion string, asset *UpdateA
 	if opts.Channel != "main" {
 		tag = "v" + strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(manifestVersion), "v"), "V")
 	}
-	return fmt.Sprintf("https://github.com/%s/releases/download/%s/%s", repo, tag, strings.TrimLeft(raw, "/"))
+	return fmt.Sprintf("https://github.com/%s/releases/download/%s/%s", repo, tag, strings.TrimLeft(raw, "/")), nil
 }
 
 func hasEnvProxy() bool {
@@ -330,6 +441,10 @@ func hasEnvProxy() bool {
 }
 
 func fetchManifest(opts UpdateOptions, out io.Writer) (*UpdateManifest, string, error) {
+	ctx := opts.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	rawURL := buildManifestRawURL(opts)
 	cands, err := BuildCandidateURLs(rawURL, opts.CNAccel, opts.CustomMirror)
 	if err != nil {
@@ -338,9 +453,12 @@ func fetchManifest(opts UpdateOptions, out io.Writer) (*UpdateManifest, string, 
 	if opts.CNAccel && hasEnvProxy() {
 		cands = reorderCandidates(cands, "direct")
 	}
-	client := makeSafeHTTPClient(opts.HTTPClient, defaultManifestTimeout)
+	client := makeSafeHTTPClient(opts.HTTPClient, defaultManifestTimeout, opts.allowPrivateForTest)
 	var lastErr error
 	for _, cand := range cands {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
 		label := mirrorLabel(cand.Mirror)
 		fmt.Fprintf(out, "[update] 正在获取更新清单 (%s)...\n", label)
 		reqURL := cand.URL
@@ -349,10 +467,18 @@ func fetchManifest(opts UpdateOptions, out io.Writer) (*UpdateManifest, string, 
 		} else {
 			reqURL += fmt.Sprintf("?t=%d", time.Now().Unix())
 		}
-		resp, err := client.Get(reqURL)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+		if err != nil {
+			lastErr = fmt.Errorf("%s: %w", label, err)
+			continue
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			lastErr = fmt.Errorf("%s: %w", label, err)
 			fmt.Fprintf(out, "[update] 获取失败 (%s): %v\n", label, err)
+			if ctx.Err() != nil {
+				return nil, "", ctx.Err()
+			}
 			continue
 		}
 		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
@@ -410,22 +536,37 @@ func reorderCandidates(cands []CandidateURL, preferredMirror string) []Candidate
 }
 
 func downloadAndVerifyZip(opts UpdateOptions, rawAssetURL, expectedSHA, preferredMirror, dstPath string, out io.Writer) (string, error) {
+	ctx := opts.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cands, err := BuildCandidateURLs(rawAssetURL, opts.CNAccel, opts.CustomMirror)
 	if err != nil {
 		return "", err
 	}
 	cands = reorderCandidates(cands, preferredMirror)
 	exp := strings.ToLower(strings.TrimSpace(expectedSHA))
-	client := makeSafeHTTPClient(opts.HTTPClient, defaultDownloadTimeout)
+	client := makeSafeHTTPClient(opts.HTTPClient, defaultDownloadTimeout, opts.allowPrivateForTest)
 
 	var lastErr error
 	for _, cand := range cands {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		label := mirrorLabel(cand.Mirror)
 		fmt.Fprintf(out, "[update] 正在下载更新包 (%s)...\n", label)
-		resp, err := client.Get(cand.URL)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, cand.URL, nil)
+		if err != nil {
+			lastErr = fmt.Errorf("%s: %w", label, err)
+			continue
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			lastErr = fmt.Errorf("%s: %w", label, err)
 			fmt.Fprintf(out, "[update] 下载失败 (%s): %v\n", label, err)
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
@@ -656,15 +797,58 @@ func IsRunningInDocker() bool {
 	return err == nil
 }
 
+const (
+	systemdCheckTimeout = 2 * time.Second
+	systemdCacheTTL     = 30 * time.Second
+)
+
+type systemdCacheEntry struct {
+	active    bool
+	expiresAt time.Time
+}
+
+var (
+	systemdCacheMu sync.Mutex
+	systemdCache   = make(map[string]systemdCacheEntry)
+)
+
 // IsSystemdServiceActive reports whether the named systemd unit is currently active on Linux.
 func IsSystemdServiceActive(serviceName string) bool {
-	if runtime.GOOS != "linux" || strings.TrimSpace(serviceName) == "" {
+	svc := strings.TrimSpace(serviceName)
+	if runtime.GOOS != "linux" || svc == "" {
 		return false
 	}
 	if _, err := exec.LookPath("systemctl"); err != nil {
 		return false
 	}
-	return exec.Command("systemctl", "is-active", "--quiet", strings.TrimSpace(serviceName)).Run() == nil
+	ctx, cancel := context.WithTimeout(context.Background(), systemdCheckTimeout)
+	defer cancel()
+	return exec.CommandContext(ctx, "systemctl", "is-active", "--quiet", svc).Run() == nil
+}
+
+// CachedSystemdServiceActive returns IsSystemdServiceActive cached for 30s per service name.
+func CachedSystemdServiceActive(serviceName string) bool {
+	svc := strings.TrimSpace(serviceName)
+	if runtime.GOOS != "linux" || svc == "" {
+		return false
+	}
+	now := time.Now()
+	systemdCacheMu.Lock()
+	if ent, ok := systemdCache[svc]; ok && now.Before(ent.expiresAt) {
+		systemdCacheMu.Unlock()
+		return ent.active
+	}
+	systemdCacheMu.Unlock()
+
+	active := IsSystemdServiceActive(svc)
+
+	systemdCacheMu.Lock()
+	systemdCache[svc] = systemdCacheEntry{
+		active:    active,
+		expiresAt: time.Now().Add(systemdCacheTTL),
+	}
+	systemdCacheMu.Unlock()
+	return active
 }
 
 // RestartService attempts to restart the named systemd service on Linux.
@@ -799,7 +983,10 @@ func RunSelfUpdate(opts UpdateOptions) (*UpdateResult, error) {
 	_ = tmpZip.Close()
 	defer func() { _ = os.Remove(tmpZipPath) }()
 
-	rawAssetURL := buildAssetRawURL(opts, manifest.Version, asset)
+	rawAssetURL, err := buildAssetRawURL(opts, manifest.Version, asset)
+	if err != nil {
+		return nil, err
+	}
 	dlMirror, err := downloadAndVerifyZip(opts, rawAssetURL, asset.SHA256, usedMirror, tmpZipPath, out)
 	if err != nil {
 		return nil, err

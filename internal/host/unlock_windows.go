@@ -3,6 +3,7 @@
 package host
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -101,6 +102,74 @@ type unlockStoreFile struct {
 	SecretEnc  []byte `json:"secret_enc,omitempty"`
 }
 
+const unlockAdminSDDL = "D:P(A;;FA;;;SY)(A;;FA;;;BA)"
+
+func isElevatedOrSystem() bool {
+	if CanAccessSecureDesktop() {
+		return true
+	}
+	var tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &tok); err != nil {
+		return false
+	}
+	defer tok.Close()
+	return tok.IsElevated()
+}
+
+func currentUserSIDString() (string, error) {
+	var tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &tok); err != nil {
+		return "", err
+	}
+	defer tok.Close()
+	u, err := tok.GetTokenUser()
+	if err != nil || u == nil || u.User.Sid == nil {
+		return "", errors.New("token user SID unavailable")
+	}
+	return u.User.Sid.String(), nil
+}
+
+func restrictUnlockFileACL(path string) error {
+	sddl := unlockAdminSDDL
+	if !isElevatedOrSystem() {
+		if sid, err := currentUserSIDString(); err == nil && sid != "" {
+			sddl = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + sid + ")"
+		}
+	}
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return err
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil || dacl == nil {
+		return fmt.Errorf("unlock ACL missing DACL: %w", err)
+	}
+	return windows.SetNamedSecurityInfo(
+		path,
+		windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil,
+		nil,
+		dacl,
+		nil,
+	)
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if ctx == nil {
+		time.Sleep(d)
+		return true
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
 // UnlockManager stores an optional Windows unlock PIN/password encrypted locally with DPAPI.
 // Credentials are never returned to clients, never sent through the signaling server,
 // never copied to the clipboard, and never logged.
@@ -109,6 +178,7 @@ type UnlockManager struct {
 	filePath    string
 	autoUnlock  bool
 	configured  bool
+	unlocking   bool
 	lastAttempt time.Time
 }
 
@@ -170,6 +240,9 @@ func (m *UnlockManager) writeStoreLocked(st unlockStoreFile) error {
 	}
 	if err := os.WriteFile(m.filePath, raw, 0600); err != nil {
 		return err
+	}
+	if err := restrictUnlockFileACL(m.filePath); err != nil {
+		log.Printf("[unlock] restrict ACL on %s failed: %v", m.filePath, err)
 	}
 	m.autoUnlock = st.AutoUnlock
 	m.configured = len(st.SecretEnc) > 0
@@ -253,8 +326,20 @@ func (m *UnlockManager) loadSecretBytesLocked() ([]byte, error) {
 // UnlockNow attempts to unlock the local Windows lock screen using either overrideSecret
 // or the locally stored DPAPI credential. Cleans decrypted bytes immediately after typing.
 func (m *UnlockManager) UnlockNow(injector *InputInjector, overrideSecret string) (bool, string) {
+	return m.UnlockNowContext(context.Background(), injector, overrideSecret)
+}
+
+// UnlockNowContext attempts to unlock the local Windows lock screen with cancellation support
+// and re-entrancy protection so disconnected sessions stop injecting credentials immediately.
+func (m *UnlockManager) UnlockNowContext(ctx context.Context, injector *InputInjector, overrideSecret string) (bool, string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if m == nil || injector == nil {
 		return false, "解锁模块未就绪"
+	}
+	if ctx.Err() != nil {
+		return false, "已取消解锁"
 	}
 	if !IsSessionLocked() {
 		return true, "当前桌面未锁屏"
@@ -264,10 +349,15 @@ func (m *UnlockManager) UnlockNow(injector *InputInjector, overrideSecret string
 	}
 
 	m.mu.Lock()
+	if m.unlocking {
+		m.mu.Unlock()
+		return false, "正在执行解锁，请稍候"
+	}
 	if !m.lastAttempt.IsZero() && time.Since(m.lastAttempt) < unlockCooldown {
 		m.mu.Unlock()
 		return false, "操作过于频繁，请 3 秒后重试"
 	}
+	m.unlocking = true
 	m.lastAttempt = time.Now()
 
 	var secretBytes []byte
@@ -278,6 +368,12 @@ func (m *UnlockManager) UnlockNow(injector *InputInjector, overrideSecret string
 		secretBytes, err = m.loadSecretBytesLocked()
 	}
 	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		m.unlocking = false
+		m.mu.Unlock()
+	}()
 
 	if err != nil {
 		return false, "未配置自动解锁密码，请先输入密码解锁"
@@ -290,14 +386,24 @@ func (m *UnlockManager) UnlockNow(injector *InputInjector, overrideSecret string
 	winlogonDeadline := time.Now().Add(2500 * time.Millisecond)
 	curDesk := initialDesk
 	for !strings.EqualFold(curDesk, "Winlogon") && time.Now().Before(winlogonDeadline) {
+		if ctx.Err() != nil {
+			return false, "已取消解锁"
+		}
 		if !IsSessionLocked() {
 			return true, "已成功解锁桌面"
 		}
-		time.Sleep(100 * time.Millisecond)
+		if !sleepCtx(ctx, 100*time.Millisecond) {
+			return false, "已取消解锁"
+		}
 		curDesk, _ = GetInputDesktopName()
 	}
 	if sawNonWinlogon && strings.EqualFold(curDesk, "Winlogon") {
-		time.Sleep(500 * time.Millisecond)
+		if !sleepCtx(ctx, 500*time.Millisecond) {
+			return false, "已取消解锁"
+		}
+	}
+	if ctx.Err() != nil {
+		return false, "已取消解锁"
 	}
 
 	if serr := injector.SyncDesktopNow(); serr != nil {
@@ -309,69 +415,101 @@ func (m *UnlockManager) UnlockNow(injector *InputInjector, overrideSecret string
 	injector.WakeDisplay()
 	injector.MoveRel(2, 0)
 	injector.MoveRel(-2, 0)
-	time.Sleep(150 * time.Millisecond)
+	if !sleepCtx(ctx, 150*time.Millisecond) {
+		return false, "已取消解锁"
+	}
 
 	if IsCADRequired() {
 		if err := SendSAS(); err != nil {
 			log.Printf("[unlock] SendSAS warning: %v", err)
 		}
-		time.Sleep(750 * time.Millisecond)
+		if !sleepCtx(ctx, 750*time.Millisecond) {
+			return false, "已取消解锁"
+		}
 	} else {
 		injector.Key("Space", true)
-		time.Sleep(45 * time.Millisecond)
+		if !sleepCtx(ctx, 45*time.Millisecond) {
+			injector.Key("Space", false)
+			return false, "已取消解锁"
+		}
 		injector.Key("Space", false)
-		time.Sleep(850 * time.Millisecond)
+		if !sleepCtx(ctx, 850*time.Millisecond) {
+			return false, "已取消解锁"
+		}
 	}
 
 	if !IsSessionLocked() {
 		_ = injector.SyncDesktopNow()
 		log.Printf("[unlock] desktop unlocked")
 		return true, "已成功解锁桌面"
+	}
+	if ctx.Err() != nil {
+		return false, "已取消解锁"
 	}
 
 	// Clear any pre-existing characters or space captured by the password box.
 	injector.Key("ControlLeft", true)
-	time.Sleep(20 * time.Millisecond)
+	sleepCtx(ctx, 20*time.Millisecond)
 	injector.Key("KeyA", true)
-	time.Sleep(25 * time.Millisecond)
+	sleepCtx(ctx, 25*time.Millisecond)
 	injector.Key("KeyA", false)
-	time.Sleep(20 * time.Millisecond)
+	sleepCtx(ctx, 20*time.Millisecond)
 	injector.Key("ControlLeft", false)
-	time.Sleep(40 * time.Millisecond)
-	for n := 0; n < 2; n++ {
-		injector.Key("Backspace", true)
-		time.Sleep(25 * time.Millisecond)
-		injector.Key("Backspace", false)
-		time.Sleep(35 * time.Millisecond)
+	if !sleepCtx(ctx, 40*time.Millisecond) {
+		return false, "已取消解锁"
 	}
-	time.Sleep(80 * time.Millisecond)
+	for n := 0; n < 2; n++ {
+		if ctx.Err() != nil {
+			return false, "已取消解锁"
+		}
+		injector.Key("Backspace", true)
+		sleepCtx(ctx, 25*time.Millisecond)
+		injector.Key("Backspace", false)
+		sleepCtx(ctx, 35*time.Millisecond)
+	}
+	if !sleepCtx(ctx, 80*time.Millisecond) {
+		return false, "已取消解锁"
+	}
 
 	if !IsSessionLocked() {
 		_ = injector.SyncDesktopNow()
 		log.Printf("[unlock] desktop unlocked")
 		return true, "已成功解锁桌面"
 	}
+	if ctx.Err() != nil {
+		return false, "已取消解锁"
+	}
 
 	// Inject secret via paced real VK+ScanCode keystrokes (never via clipboard, never logged).
-	injector.TypeSecretBytes(secretBytes, func() bool { return !IsSessionLocked() })
+	injector.TypeSecretBytes(secretBytes, func() bool { return ctx.Err() != nil || !IsSessionLocked() })
 	zeroBytes(secretBytes)
+	if ctx.Err() != nil {
+		return false, "已取消解锁"
+	}
 
 	// Allow Windows Hello PIN auto-submit before sending Enter.
-	time.Sleep(350 * time.Millisecond)
-	if IsSessionLocked() {
+	if !sleepCtx(ctx, 350*time.Millisecond) {
+		return false, "已取消解锁"
+	}
+	if IsSessionLocked() && ctx.Err() == nil {
 		injector.Key("Enter", true)
-		time.Sleep(45 * time.Millisecond)
+		sleepCtx(ctx, 45*time.Millisecond)
 		injector.Key("Enter", false)
 	}
 
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return false, "已取消解锁"
+		}
 		if !IsSessionLocked() {
 			_ = injector.SyncDesktopNow()
 			log.Printf("[unlock] desktop unlocked")
 			return true, "已成功解锁桌面"
 		}
-		time.Sleep(200 * time.Millisecond)
+		if !sleepCtx(ctx, 200*time.Millisecond) {
+			return false, "已取消解锁"
+		}
 	}
 	finalDesk, _ := GetInputDesktopName()
 	log.Printf("[unlock] unlock did not clear lock state (desktop=%q)", finalDesk)

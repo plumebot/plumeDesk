@@ -94,11 +94,14 @@ const srvUpdError = ref('');
 const srvUpdBusy = computed(() =>
   Boolean(srvUpdStatus.value && ['running', 'restarting'].includes(srvUpdStatus.value.state)),
 );
-let srvPollTimer: ReturnType<typeof setInterval> | null = null;
+let srvPollTimer: ReturnType<typeof setTimeout> | null = null;
+let srvPollCancelled = true;
+let srvPollInFlight = false;
 
 function stopServerPoll() {
+  srvPollCancelled = true;
   if (srvPollTimer) {
-    clearInterval(srvPollTimer);
+    clearTimeout(srvPollTimer);
     srvPollTimer = null;
   }
 }
@@ -143,66 +146,91 @@ async function doCheckServerUpdate() {
 
 function startServerUpdatePolling(targetVer: string) {
   stopServerPoll();
+  srvPollCancelled = false;
   let restartStartedAt = 0;
-  srvPollTimer = setInterval(async () => {
-    if (restartStartedAt > 0) {
-      if (Date.now() - restartStartedAt > 45000) {
-        stopServerPoll();
-        srvUpdError.value = '等待服务端重启超时，请检查服务端日志';
-        return;
-      }
-      try {
-        const info = await fetchServerInfo(activeServer.value.url);
-        if (info?.version) {
-          state.serverVersion = info.version;
+
+  const scheduleNext = () => {
+    if (srvPollCancelled) return;
+    srvPollTimer = setTimeout(() => {
+      void pollOnce();
+    }, 2000);
+  };
+
+  const pollOnce = async () => {
+    srvPollTimer = null;
+    if (srvPollCancelled || srvPollInFlight) return;
+    srvPollInFlight = true;
+    try {
+      if (restartStartedAt > 0) {
+        if (Date.now() - restartStartedAt > 45000) {
           stopServerPoll();
-          srvUpdStatus.value = {
-            ...(srvUpdStatus.value || {
+          srvUpdError.value = '等待服务端重启超时，请检查服务端日志';
+          return;
+        }
+        try {
+          const info = await fetchServerInfo(activeServer.value.url);
+          if (srvPollCancelled) return;
+          if (info?.version) {
+            state.serverVersion = info.version;
+            stopServerPoll();
+            srvUpdStatus.value = {
+              ...(srvUpdStatus.value || {
+                state: 'done',
+                percent: 100,
+                current_version: info.version,
+                has_update: false,
+                in_docker: false,
+                can_auto_restart: true,
+                goos: '',
+                goarch: '',
+                updated_at: Math.floor(Date.now() / 1000),
+              }),
               state: 'done',
               percent: 100,
               current_version: info.version,
               has_update: false,
-              in_docker: false,
-              can_auto_restart: true,
-              goos: '',
-              goarch: '',
-              updated_at: Math.floor(Date.now() / 1000),
-            }),
-            state: 'done',
-            percent: 100,
-            current_version: info.version,
-            has_update: false,
-            message: `服务端已重启并升级至 ${info.version}`,
-          };
-          toast(`服务端已升级至 ${info.version}`);
-        }
-      } catch {}
-      return;
-    }
+              message: `服务端已重启并升级至 ${info.version}`,
+            };
+            toast(`服务端已升级至 ${info.version}`);
+            return;
+          }
+        } catch {}
+        scheduleNext();
+        return;
+      }
 
-    try {
-      const st = await getServerUpdateStatus(activeServer.value.url, state.token);
-      srvUpdStatus.value = st;
-      if (st.state === 'restarting') {
-        restartStartedAt = Date.now();
-      } else if (st.state === 'done' || st.state === 'error') {
-        stopServerPoll();
-        if (st.state === 'done') toast(st.message || `服务端已更新至 ${targetVer || st.latest_version}`);
-        if (st.state === 'error') srvUpdError.value = st.message || '服务端更新失败';
+      try {
+        const st = await getServerUpdateStatus(activeServer.value.url, state.token);
+        if (srvPollCancelled) return;
+        srvUpdStatus.value = st;
+        if (st.state === 'restarting') {
+          restartStartedAt = Date.now();
+        } else if (st.state === 'done' || st.state === 'error') {
+          stopServerPoll();
+          if (st.state === 'done') toast(st.message || `服务端已更新至 ${targetVer || st.latest_version}`);
+          if (st.state === 'error') srvUpdError.value = st.message || '服务端更新失败';
+          return;
+        }
+      } catch {
+        if (srvPollCancelled) return;
+        // Request failure during apply likely means systemd is already restarting the server.
+        if (srvUpdStatus.value && srvUpdStatus.value.percent >= 90) {
+          restartStartedAt = Date.now();
+          srvUpdStatus.value = {
+            ...srvUpdStatus.value,
+            state: 'restarting',
+            percent: 98,
+            message: '正在等待服务端重启恢复...',
+          };
+        }
       }
-    } catch {
-      // Request failure during apply likely means systemd is already restarting the server.
-      if (srvUpdStatus.value && srvUpdStatus.value.percent >= 90) {
-        restartStartedAt = Date.now();
-        srvUpdStatus.value = {
-          ...srvUpdStatus.value,
-          state: 'restarting',
-          percent: 98,
-          message: '正在等待服务端重启恢复...',
-        };
-      }
+      scheduleNext();
+    } finally {
+      srvPollInFlight = false;
     }
-  }, 2000);
+  };
+
+  scheduleNext();
 }
 
 async function doApplyServerUpdate() {

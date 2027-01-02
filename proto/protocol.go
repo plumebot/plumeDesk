@@ -147,57 +147,57 @@ type MonitorInfo struct {
 
 // CtrlMsg is the JSON message sent on the reliable "ctrl" DataChannel.
 type CtrlMsg struct {
-	Type         string        `json:"type"`
-	Button       int           `json:"button,omitempty"`       // 0=left, 1=middle, 2=right
-	Down         bool          `json:"down,omitempty"`         // true=press, false=release
-	X            *uint16       `json:"x,omitempty"`            // optional normalized 0..65535
-	Y            *uint16       `json:"y,omitempty"`            // optional normalized 0..65535
-	Code         string        `json:"code,omitempty"`         // W3C KeyboardEvent.code
-	Mode         string        `json:"mode,omitempty"`         // "office" | "game"
-	FPS          int           `json:"fps,omitempty"`          // target fps
-	BitrateKbps  int           `json:"bitrate_kbps,omitempty"` // target max bitrate in kbps
-	AutoBitrate  *bool         `json:"auto_bitrate,omitempty"` // optional ABR toggle
-	ActualKbps   int           `json:"actual_kbps,omitempty"`  // current ABR-adjusted bitrate
-	Timestamp    int64         `json:"ts,omitempty"`           // ms epoch for ping/pong
-	CurrentFPS   float64       `json:"cur_fps,omitempty"`      // reported host encode fps
-	Encoder      string        `json:"encoder,omitempty"`
-	Width        int           `json:"width,omitempty"`
-	Height       int           `json:"height,omitempty"`
-	MonitorIndex *int          `json:"monitor_index,omitempty"`
-	ScaleHeight  *int          `json:"scale_height,omitempty"`
-	Monitors     []MonitorInfo `json:"monitors,omitempty"`
-	LossPct        float64       `json:"loss_pct,omitempty"`
-	JitterMs       float64       `json:"jitter_ms,omitempty"`
-	RTTMs          int           `json:"rtt_ms,omitempty"`
-	Cursor           string `json:"cursor,omitempty"`
-	Codec            string `json:"codec,omitempty"`
-	HEVCSupported    *bool  `json:"hevc_supported,omitempty"`
-	AudioEnabled     *bool  `json:"audio_enabled,omitempty"`
-	AudioAvailable   *bool  `json:"audio_available,omitempty"`
-	GamepadAvailable *bool  `json:"gamepad_available,omitempty"`
-	GamepadActive    *bool  `json:"gamepad_active,omitempty"`
-	GamepadIndex     *int   `json:"gamepad_index,omitempty"`
-	Action           string `json:"action,omitempty"`          // "lock" | "sleep" | "restart" | "shutdown"
-	PrivacyEnabled   *bool  `json:"privacy_enabled,omitempty"` // hide physical screen while streaming
-	PrivacyMode      string `json:"privacy_mode,omitempty"`    // "black" | "brand" | "image"
-	PrivacyFit       string `json:"privacy_fit,omitempty"`     // "cover" | "contain" | "center"
-	PrivacyHasImage  *bool  `json:"privacy_has_image,omitempty"`
-	PrivacyImageB64  string `json:"privacy_image_b64,omitempty"` // chunked base64 PNG/JPEG/GIF
-	PrivacySeq       int    `json:"privacy_seq,omitempty"`       // 0-based chunk index
-	PrivacyTotal     int    `json:"privacy_total,omitempty"`     // total chunks
-	PrivacyClear     bool   `json:"privacy_clear,omitempty"`     // clear saved image & revert to black
-	VirtualDisplay   *bool  `json:"virtual_display,omitempty"`   // true if host detects a virtual display adapter
-	Restore          bool   `json:"restore,omitempty"`         // restore original monitor resolution
-	Auto             bool   `json:"auto,omitempty"`            // true when clipboard_data is auto-pushed
-	Text             string `json:"text,omitempty"`            // clipboard text or typed text
-	OK               *bool  `json:"ok,omitempty"`
-	Message          string `json:"message,omitempty"`
-	ScreenLocked     *bool  `json:"screen_locked,omitempty"`
-	UnlockConfigured *bool  `json:"unlock_configured,omitempty"`
-	AutoUnlock       *bool  `json:"auto_unlock,omitempty"`
-	SecureDesktopOK  *bool  `json:"secure_desktop_ok,omitempty"`
-	Save             bool   `json:"save,omitempty"`
-	Clear            bool   `json:"clear,omitempty"`
+	Type             string        `json:"type"`
+	Button           int           `json:"button,omitempty"`       // 0=left, 1=middle, 2=right
+	Down             bool          `json:"down,omitempty"`         // true=press, false=release
+	X                *uint16       `json:"x,omitempty"`            // optional normalized 0..65535
+	Y                *uint16       `json:"y,omitempty"`            // optional normalized 0..65535
+	Code             string        `json:"code,omitempty"`         // W3C KeyboardEvent.code
+	Mode             string        `json:"mode,omitempty"`         // "office" | "game"
+	FPS              int           `json:"fps,omitempty"`          // target fps
+	BitrateKbps      int           `json:"bitrate_kbps,omitempty"` // target max bitrate in kbps
+	AutoBitrate      *bool         `json:"auto_bitrate,omitempty"` // optional ABR toggle
+	ActualKbps       int           `json:"actual_kbps,omitempty"`  // current ABR-adjusted bitrate
+	Timestamp        int64         `json:"ts,omitempty"`           // ms epoch for ping/pong
+	CurrentFPS       float64       `json:"cur_fps,omitempty"`      // reported host encode fps
+	Encoder          string        `json:"encoder,omitempty"`
+	Width            int           `json:"width,omitempty"`
+	Height           int           `json:"height,omitempty"`
+	MonitorIndex     *int          `json:"monitor_index,omitempty"`
+	ScaleHeight      *int          `json:"scale_height,omitempty"`
+	Monitors         []MonitorInfo `json:"monitors,omitempty"`
+	LossPct          float64       `json:"loss_pct,omitempty"`
+	JitterMs         float64       `json:"jitter_ms,omitempty"`
+	RTTMs            int           `json:"rtt_ms,omitempty"`
+	Cursor           string        `json:"cursor,omitempty"`
+	Codec            string        `json:"codec,omitempty"`
+	HEVCSupported    *bool         `json:"hevc_supported,omitempty"`
+	AudioEnabled     *bool         `json:"audio_enabled,omitempty"`
+	AudioAvailable   *bool         `json:"audio_available,omitempty"`
+	GamepadAvailable *bool         `json:"gamepad_available,omitempty"`
+	GamepadActive    *bool         `json:"gamepad_active,omitempty"`
+	GamepadIndex     *int          `json:"gamepad_index,omitempty"`
+	Action           string        `json:"action,omitempty"`          // "lock" | "sleep" | "restart" | "shutdown"
+	PrivacyEnabled   *bool         `json:"privacy_enabled,omitempty"` // hide physical screen while streaming
+	PrivacyMode      string        `json:"privacy_mode,omitempty"`    // "black" | "brand" | "image"
+	PrivacyFit       string        `json:"privacy_fit,omitempty"`     // "cover" | "contain" | "center"
+	PrivacyHasImage  *bool         `json:"privacy_has_image,omitempty"`
+	PrivacyImageB64  string        `json:"privacy_image_b64,omitempty"` // chunked base64 PNG/JPEG/GIF
+	PrivacySeq       int           `json:"privacy_seq,omitempty"`       // 0-based chunk index
+	PrivacyTotal     int           `json:"privacy_total,omitempty"`     // total chunks
+	PrivacyClear     bool          `json:"privacy_clear,omitempty"`     // clear saved image & revert to black
+	VirtualDisplay   *bool         `json:"virtual_display,omitempty"`   // true if host detects a virtual display adapter
+	Restore          bool          `json:"restore,omitempty"`           // restore original monitor resolution
+	Auto             bool          `json:"auto,omitempty"`              // true when clipboard_data is auto-pushed
+	Text             string        `json:"text,omitempty"`              // clipboard text or typed text
+	OK               *bool         `json:"ok,omitempty"`
+	Message          string        `json:"message,omitempty"`
+	ScreenLocked     *bool         `json:"screen_locked,omitempty"`
+	UnlockConfigured *bool         `json:"unlock_configured,omitempty"`
+	AutoUnlock       *bool         `json:"auto_unlock,omitempty"`
+	SecureDesktopOK  *bool         `json:"secure_desktop_ok,omitempty"`
+	Save             bool          `json:"save,omitempty"`
+	Clear            bool          `json:"clear,omitempty"`
 }
 
 // Reliable control channel message types.

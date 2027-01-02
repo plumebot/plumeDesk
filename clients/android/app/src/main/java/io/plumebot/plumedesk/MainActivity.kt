@@ -23,6 +23,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import java.io.ByteArrayInputStream
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -129,7 +130,6 @@ class MainActivity : AppCompatActivity() {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.mediaPlaybackRequiresUserGesture = false
-            settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             settings.allowFileAccess = false
             settings.useWideViewPort = true
             settings.loadWithOverviewMode = true
@@ -194,7 +194,7 @@ class MainActivity : AppCompatActivity() {
         webView.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest) {
                 val origin = request.origin
-                if (origin?.host == "127.0.0.1" && origin.port == port) {
+                if (origin?.scheme.equals("http", ignoreCase = true) && origin?.host == "127.0.0.1" && origin.port == port) {
                     request.grant(request.resources)
                 } else {
                     request.deny()
@@ -272,7 +272,14 @@ class MainActivity : AppCompatActivity() {
                     assets.open("www/$rel")
                 } catch (_: Exception) {
                     if (rel.substringAfterLast('/').contains('.')) {
-                        return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), null)
+                        return WebResourceResponse(
+                            "text/plain",
+                            "utf-8",
+                            404,
+                            "Not Found",
+                            emptyMap(),
+                            ByteArrayInputStream(ByteArray(0)),
+                        )
                     }
                     try {
                         effectiveRel = "index.html"

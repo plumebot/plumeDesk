@@ -285,7 +285,11 @@ function onRefreshDevices() {
   }
 }
 
+let lastResumeTs = 0;
 function handleAppResume() {
+  const now = Date.now();
+  if (now - lastResumeTs < 3000) return;
+  lastResumeTs = now;
   if (state.view === 'main' && state.token) {
     client.ensureAliveAndRefresh();
   }

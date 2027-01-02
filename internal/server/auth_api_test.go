@@ -266,7 +266,7 @@ func TestZeroConfigOnboardingPassword2FAAndDeviceMeta(t *testing.T) {
 		t.Fatalf("host-token rotate failed: %d %+v", st, rot)
 	}
 	st, setResp, _ := apiDo(t, ts, http.MethodPut, "/api/server/settings", fullTok, map[string]any{
-		"server_name": "Home-NAS",
+		"server_name":  "Home-NAS",
 		"account_name": "owner",
 	})
 	if st != http.StatusOK || setResp["server_name"] != "Home-NAS" || setResp["account_name"] != "owner" {
@@ -405,5 +405,135 @@ func TestServerUpdateEndpointsAuthAndStatus(t *testing.T) {
 	}
 	if updResp["current_version"] != "0.1.2" || updResp["state"] != "idle" {
 		t.Fatalf("unexpected update status payload: %+v", updResp)
+	}
+
+	// Reject arbitrary repo in /check and /apply.
+	st, checkErr, _ := apiDo(t, ts, http.MethodPost, "/api/server/update/check", tok, map[string]any{
+		"repo": "evil/attacker-repo",
+	})
+	if st != http.StatusBadRequest || checkErr["code"] != "invalid_repo" {
+		t.Fatalf("expected 400 invalid_repo on /check, got %d %+v", st, checkErr)
+	}
+	st, applyErr, _ := apiDo(t, ts, http.MethodPost, "/api/server/update/apply", tok, map[string]any{
+		"repo": "evil/attacker-repo",
+	})
+	if st != http.StatusBadRequest || applyErr["code"] != "invalid_repo" {
+		t.Fatalf("expected 400 invalid_repo on /apply, got %d %+v", st, applyErr)
+	}
+
+	// Reject non-HTTPS / credentialed custom_mirror.
+	st, mirErr, _ := apiDo(t, ts, http.MethodPost, "/api/server/update/check", tok, map[string]any{
+		"custom_mirror": "https://user:pass@mirror.example.com/",
+	})
+	if st != http.StatusBadRequest || mirErr["code"] != "invalid_mirror" {
+		t.Fatalf("expected 400 invalid_mirror on /check, got %d %+v", st, mirErr)
+	}
+}
+
+func TestAPICORSRejectsThirdPartyOriginAndIPv6TURNIP(t *testing.T) {
+	pwHash, err := HashPassword("StrongPass!2027")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	hub := NewHub(Config{
+		PasswordHash: pwHash,
+		RateLimiter:  NewLoginRateLimiter(5, time.Minute),
+	})
+	mux := http.NewServeMux()
+	hub.RegisterAPI(mux, APIOptions{})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	// OPTIONS from third-party Origin must return 403 and no ACAO header.
+	reqOpt, _ := http.NewRequest(http.MethodOptions, ts.URL+"/api/auth/login", nil)
+	reqOpt.Header.Set("Origin", "https://evil.example.com")
+	respOpt, err := http.DefaultClient.Do(reqOpt)
+	if err != nil {
+		t.Fatalf("options req: %v", err)
+	}
+	_ = respOpt.Body.Close()
+	if respOpt.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for evil OPTIONS Origin, got %d", respOpt.StatusCode)
+	}
+	if got := respOpt.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("expected empty ACAO header for evil Origin, got %q", got)
+	}
+
+	// GET from third-party Origin must NOT reflect ACAO header.
+	reqGet, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/server-info", nil)
+	reqGet.Header.Set("Origin", "https://evil.example.com")
+	respGet, err := http.DefaultClient.Do(reqGet)
+	if err != nil {
+		t.Fatalf("get req: %v", err)
+	}
+	_ = respGet.Body.Close()
+	if got := respGet.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("expected empty ACAO header for evil GET Origin, got %q", got)
+	}
+
+	// IPv6 TURNPublicIP must be rejected by /api/server/settings.
+	st, loginResp, _ := apiDo(t, ts, http.MethodPost, "/api/auth/login", "", map[string]any{"password": "StrongPass!2027"})
+	if st != http.StatusOK {
+		t.Fatalf("login failed: %d %+v", st, loginResp)
+	}
+	tok, _ := loginResp["token"].(string)
+	st, setErr, _ := apiDo(t, ts, http.MethodPut, "/api/server/settings", tok, map[string]any{
+		"turn_public_ip": "2001:db8::1",
+	})
+	if st != http.StatusBadRequest || setErr["code"] != "bad_turn_ip" {
+		t.Fatalf("expected 400 bad_turn_ip for IPv6 turn_public_ip, got %d %+v", st, setErr)
+	}
+}
+
+func TestConcurrentRecoveryCodeNoReplay(t *testing.T) {
+	pw := "StrongPass!2027"
+	pwHash, err := HashPassword(pw)
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	secret, err := GenerateTOTPSecret()
+	if err != nil {
+		t.Fatalf("GenerateTOTPSecret: %v", err)
+	}
+	plainCodes, hashes, err := GenerateRecoveryCodes(2)
+	if err != nil {
+		t.Fatalf("GenerateRecoveryCodes: %v", err)
+	}
+	hub := NewHub(Config{
+		PasswordHash:       pwHash,
+		TOTPSecret:         secret,
+		TOTPRecoveryHashes: hashes,
+	})
+	mux := http.NewServeMux()
+	hub.RegisterAPI(mux, APIOptions{})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	const workers = 10
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var okMu sync.Mutex
+	okCount := 0
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			st, _, _ := apiDo(t, ts, http.MethodPost, "/api/auth/login", "", map[string]any{
+				"password":      pw,
+				"recovery_code": plainCodes[0],
+			})
+			if st == http.StatusOK {
+				okMu.Lock()
+				okCount++
+				okMu.Unlock()
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if okCount != 1 {
+		t.Fatalf("expected exactly 1 concurrent recovery code login to succeed, got %d", okCount)
 	}
 }

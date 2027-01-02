@@ -1,19 +1,30 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue';
+import { ref, computed, watch, defineAsyncComponent, onMounted, onBeforeUnmount } from 'vue';
 import { Monitor, FolderOpen, Shield, Settings, Sun, Moon, Minus, Square, X, Minimize2, Maximize2 } from 'lucide-vue-next';
 import { state, activeServer, toggleTheme, persistPrefs, toast, type DeviceInfo } from '@/stores/app';
 import { minimizeWindow, toggleMaximizeWindow, setWindowSizeMode, hideToTray, quitApp } from '@/bridge/native';
 import { PlumeClient } from '@/core/rtc.js';
 import DeviceGrid from './DeviceGrid.vue';
-import FileTransferView from './FileTransferView.vue';
-import SecuritySettingsView from './SecuritySettingsView.vue';
-import AppSettingsView from './AppSettingsView.vue';
+import type FileTransferViewType from './FileTransferView.vue';
+
+const FileTransferView = defineAsyncComponent(() => import('./FileTransferView.vue'));
+const SecuritySettingsView = defineAsyncComponent(() => import('./SecuritySettingsView.vue'));
+const AppSettingsView = defineAsyncComponent(() => import('./AppSettingsView.vue'));
 
 const props = defineProps<{
   client: InstanceType<typeof PlumeClient>;
 }>();
 
-const fileTransferRef = ref<InstanceType<typeof FileTransferView> | null>(null);
+const fileTransferRef = ref<InstanceType<typeof FileTransferViewType> | null>(null);
+const filePaneLoaded = ref(state.mainPane === 'files' || state.fileSessionActive);
+watch(
+  () => [state.mainPane, state.fileSessionActive],
+  () => {
+    if (state.mainPane === 'files' || state.fileSessionActive) {
+      filePaneLoaded.value = true;
+    }
+  },
+);
 const windowWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1180);
 const isSmallWindow = computed(() => windowWidth.value <= 700);
 
@@ -149,11 +160,14 @@ defineExpose({
           @wol="(d) => emit('wol-device', d)"
           @refresh="emit('refresh-devices')"
         />
-        <FileTransferView
-          ref="fileTransferRef"
-          v-show="state.mainPane === 'files'"
-          :client="props.client"
-        />
+        <KeepAlive>
+          <FileTransferView
+            v-if="filePaneLoaded"
+            ref="fileTransferRef"
+            v-show="state.mainPane === 'files'"
+            :client="props.client"
+          />
+        </KeepAlive>
         <SecuritySettingsView
           v-if="state.mainPane === 'security'"
           @logged-out="emit('logout')"

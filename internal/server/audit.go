@@ -7,7 +7,10 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
+
+const maxAuditDetailBytes = 256
 
 // AuditEvent describes one structured security/connection audit record.
 type AuditEvent struct {
@@ -49,6 +52,13 @@ func (a *AuditLogger) Log(ev AuditEvent) {
 	}
 	if ev.Time == "" {
 		ev.Time = time.Now().Format(time.RFC3339)
+	}
+	if len(ev.Detail) > maxAuditDetailBytes {
+		cut := maxAuditDetailBytes
+		for cut > 0 && !utf8.RuneStart(ev.Detail[cut]) {
+			cut--
+		}
+		ev.Detail = ev.Detail[:cut]
 	}
 	raw, err := json.Marshal(ev)
 	if err != nil {

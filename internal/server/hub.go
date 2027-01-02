@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"net/url"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,6 +51,7 @@ type Config struct {
 	KnownDevices       []KnownDevice
 	OnDevicesChange    func([]KnownDevice)
 	OnConfigChange     func(func(*FileConfig))
+	OnConfigChangeErr  func(func(*FileConfig)) error
 }
 
 type peer struct {
@@ -78,13 +80,18 @@ func (p *peer) send(msg proto.SignalMsg) error {
 
 func (p *peer) sendPreparedSeq(seq uint64, pm *websocket.PreparedMessage, timeout time.Duration) error {
 	p.writeMu.Lock()
-	defer p.writeMu.Unlock()
 	if seq < p.lastBroadcastSeq {
+		p.writeMu.Unlock()
 		return nil
 	}
 	p.lastBroadcastSeq = seq
 	_ = p.conn.SetWriteDeadline(time.Now().Add(timeout))
-	return p.conn.WritePreparedMessage(pm)
+	err := p.conn.WritePreparedMessage(pm)
+	p.writeMu.Unlock()
+	if err != nil {
+		_ = p.conn.Close()
+	}
+	return err
 }
 
 type session struct {
@@ -104,6 +111,7 @@ type Hub struct {
 	totpReplay     *TOTPReplayGuard
 	totpLimiter    *LoginRateLimiter
 	saveMu         sync.Mutex
+	saveWG         sync.WaitGroup
 
 	authMu             sync.RWMutex
 	serverName         string
@@ -129,9 +137,9 @@ type Hub struct {
 	mu           sync.RWMutex
 	broadcastSeq atomic.Uint64
 	hosts        map[string]*peer
-	clients  map[string]*peer
-	sessions map[string]*session
-	known    map[string]KnownDevice // keyed by MAC (upper) or device_name
+	clients      map[string]*peer
+	sessions     map[string]*session
+	known        map[string]KnownDevice // keyed by MAC (upper) or device_name
 }
 
 func NewHub(cfg Config) *Hub {
@@ -198,15 +206,15 @@ func NewHub(cfg Config) *Hub {
 			State:          "idle",
 			CurrentVersion: cfg.Version,
 			InDocker:       IsRunningInDocker(),
-			CanAutoRestart: IsSystemdServiceActive("plume-server"),
+			CanAutoRestart: CachedSystemdServiceActive("plume-server"),
 			GOOS:           runtime.GOOS,
 			GOARCH:         runtime.GOARCH,
 			UpdatedAt:      time.Now().Unix(),
 		},
-		hosts:              make(map[string]*peer),
-		clients:            make(map[string]*peer),
-		sessions:           make(map[string]*session),
-		known:              known,
+		hosts:    make(map[string]*peer),
+		clients:  make(map[string]*peer),
+		sessions: make(map[string]*session),
+		known:    known,
 	}
 	h.upgrader = websocket.Upgrader{
 		CheckOrigin: h.checkOrigin,
@@ -442,12 +450,16 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	// Tight limits prior to authentication.
 	conn.SetReadLimit(4096)
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	writeWSErr := func(msg proto.SignalMsg) {
+		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		_ = conn.WriteJSON(msg)
+	}
 
 	// First message MUST be auth. Read it before checking rate limit so the socket
 	// receive buffer is drained and Windows delivers auth_err without a TCP RST.
 	var authMsg proto.SignalMsg
 	if err := conn.ReadJSON(&authMsg); err != nil || authMsg.Type != proto.MsgAuth {
-		_ = conn.WriteJSON(proto.SignalMsg{Type: proto.MsgAuthErr, Message: "authentication required"})
+		writeWSErr(proto.SignalMsg{Type: proto.MsgAuthErr, Message: "authentication required"})
 		return
 	}
 
@@ -460,7 +472,7 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 				secs = 1
 			}
 			h.cfg.Audit.Log(AuditEvent{Event: "auth_banned", IP: ip, Detail: fmt.Sprintf("retry_after=%ds", secs)})
-			_ = conn.WriteJSON(proto.SignalMsg{
+			writeWSErr(proto.SignalMsg{
 				Type:    proto.MsgAuthErr,
 				Message: fmt.Sprintf("尝试次数过多，请 %d 秒后再试", secs),
 			})
@@ -471,7 +483,7 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 
 	role := authMsg.Role
 	if role != proto.RoleHost && role != proto.RoleClient {
-		_ = conn.WriteJSON(proto.SignalMsg{Type: proto.MsgAuthErr, Message: "invalid role"})
+		writeWSErr(proto.SignalMsg{Type: proto.MsgAuthErr, Message: "invalid role"})
 		return
 	}
 
@@ -479,12 +491,15 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	if role == proto.RoleClient && strings.HasPrefix(authMsg.Token, sessionTokenPrefix) {
 		claims, ok := h.verifySessionToken(authMsg.Token)
 		if !ok {
+			if h.cfg.RateLimiter != nil {
+				_, _ = h.cfg.RateLimiter.RecordFailure(ip, time.Now())
+			}
 			h.cfg.Audit.Log(AuditEvent{Event: "auth_fail", IP: ip, Role: role, Detail: "invalid_session_token"})
-			_ = conn.WriteJSON(proto.SignalMsg{Type: proto.MsgAuthErr, Code: "token_invalid", Message: "会话已过期，请重新登录"})
+			writeWSErr(proto.SignalMsg{Type: proto.MsgAuthErr, Code: "token_invalid", Message: "会话已过期，请重新登录"})
 			return
 		}
 		if claims.Scope != tokenScopeFull || h.MustChangePassword() {
-			_ = conn.WriteJSON(proto.SignalMsg{Type: proto.MsgAuthErr, Code: "must_change_password", Message: "首次登录请先修改默认密码"})
+			writeWSErr(proto.SignalMsg{Type: proto.MsgAuthErr, Code: "must_change_password", Message: "首次登录请先修改默认密码"})
 			return
 		}
 	} else {
@@ -495,7 +510,7 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 					secs = 1
 				}
 				h.cfg.Audit.Log(AuditEvent{Event: "auth_totp_global_limited", IP: ip, Role: role, Detail: fmt.Sprintf("retry_after=%ds", secs)})
-				_ = conn.WriteJSON(proto.SignalMsg{
+				writeWSErr(proto.SignalMsg{
 					Type:    proto.MsgAuthErr,
 					Message: fmt.Sprintf("全局动态验证码错误次数过多，请 %d 秒后再试", secs),
 				})
@@ -512,7 +527,53 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		h.authMu.RUnlock()
 
 		// Bound concurrent bcrypt verifications to mitigate CPU exhaustion.
-		h.authSem <- struct{}{}
+		semTimer := time.NewTimer(5 * time.Second)
+		select {
+		case h.authSem <- struct{}{}:
+			semTimer.Stop()
+		case <-semTimer.C:
+			h.cfg.Audit.Log(AuditEvent{Event: "auth_busy", IP: ip, Role: role})
+			writeWSErr(proto.SignalMsg{Type: proto.MsgAuthErr, Message: "服务器繁忙，请稍后重试"})
+			return
+		case <-r.Context().Done():
+			semTimer.Stop()
+			return
+		}
+
+		// Re-check rate limits after queuing on authSem.
+		reNow := time.Now()
+		if h.cfg.RateLimiter != nil {
+			if ok, retry := h.cfg.RateLimiter.Allow(ip, reNow); !ok {
+				<-h.authSem
+				secs := int(retry.Seconds())
+				if secs < 1 {
+					secs = 1
+				}
+				h.cfg.Audit.Log(AuditEvent{Event: "auth_banned", IP: ip, Role: role, Detail: fmt.Sprintf("retry_after=%ds", secs)})
+				writeWSErr(proto.SignalMsg{
+					Type:    proto.MsgAuthErr,
+					Message: fmt.Sprintf("尝试次数过多，请 %d 秒后再试", secs),
+				})
+				_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "rate limited"), time.Now().Add(time.Second))
+				return
+			}
+		}
+		if role == proto.RoleClient && totpSecret != "" {
+			if ok, retry := h.totpLimiter.Allow("__global_totp__", reNow); !ok {
+				<-h.authSem
+				secs := int(retry.Seconds())
+				if secs < 1 {
+					secs = 1
+				}
+				h.cfg.Audit.Log(AuditEvent{Event: "auth_totp_global_limited", IP: ip, Role: role, Detail: fmt.Sprintf("retry_after=%ds", secs)})
+				writeWSErr(proto.SignalMsg{
+					Type:    proto.MsgAuthErr,
+					Message: fmt.Sprintf("全局动态验证码错误次数过多，请 %d 秒后再试", secs),
+				})
+				return
+			}
+		}
+
 		var pwOK bool
 		if role == proto.RoleHost && (plainHT != "" || hashHT != "") {
 			pwOK = VerifyPassword(plainHT, hashHT, authMsg.Token)
@@ -531,12 +592,12 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 			if banned {
 				msg = fmt.Sprintf("密码错误次数过多，已临时封禁 %d 秒", int(retry.Seconds()))
 			}
-			_ = conn.WriteJSON(proto.SignalMsg{Type: proto.MsgAuthErr, Message: msg})
+			writeWSErr(proto.SignalMsg{Type: proto.MsgAuthErr, Message: msg})
 			return
 		}
 
 		if role == proto.RoleClient && mustChange {
-			_ = conn.WriteJSON(proto.SignalMsg{
+			writeWSErr(proto.SignalMsg{
 				Type:    proto.MsgAuthErr,
 				Code:    "must_change_password",
 				Message: "首次登录请先修改默认密码",
@@ -556,7 +617,7 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 				if banned {
 					msg = fmt.Sprintf("验证失败次数过多，已临时封禁 %d 秒", int(retry.Seconds()))
 				}
-				_ = conn.WriteJSON(proto.SignalMsg{Type: proto.MsgAuthErr, Message: msg})
+				writeWSErr(proto.SignalMsg{Type: proto.MsgAuthErr, Message: msg})
 				return
 			}
 			h.totpLimiter.RecordSuccess("__global_totp__")
@@ -699,16 +760,7 @@ func (h *Hub) handleMessage(p *peer, msg proto.SignalMsg) {
 			_ = old.conn.Close()
 		}
 
-		if h.cfg.OnDevicesChange != nil {
-			go func() {
-				h.saveMu.Lock()
-				defer h.saveMu.Unlock()
-				h.mu.RLock()
-				snapshot := h.exportKnownLocked()
-				h.mu.RUnlock()
-				h.cfg.OnDevicesChange(snapshot)
-			}()
-		}
+		h.persistDevicesAsync()
 		h.cfg.Audit.Log(AuditEvent{Event: "host_register", IP: p.ip, Role: p.role, DeviceID: p.id, Detail: fmt.Sprintf("name=%s mac=%s", cleanName, p.macAddress)})
 		log.Printf("[signal] host registered: %s name=%q mac=%q %dx%d enc=%q hevc=%v", p.id, cleanName, p.macAddress, cleanW, cleanH, cleanEncoder, msg.HEVCSupported)
 		h.broadcastDevices()
@@ -872,13 +924,14 @@ func (h *Hub) startSession(client *peer, hostID, codec, purpose string, force bo
 }
 
 func (h *Hub) stopSession(sessionID string, sender *peer, reason string) {
+	h.mu.Lock()
 	if sessionID == "" && sender != nil {
 		sessionID = sender.sessionID
 	}
 	if sessionID == "" {
+		h.mu.Unlock()
 		return
 	}
-	h.mu.Lock()
 	other, dur, hostID := h.cleanupSessionLocked(sessionID, sender, reason)
 	h.mu.Unlock()
 
@@ -892,7 +945,9 @@ func (h *Hub) stopSession(sessionID string, sender *peer, reason string) {
 			Message:   reason,
 		})
 	}
-	h.broadcastDevices()
+	if hostID != "" {
+		h.broadcastDevices()
+	}
 }
 
 func (h *Hub) cleanupSessionLocked(sessionID string, sender *peer, _ string) (*peer, int64, string) {
@@ -967,6 +1022,13 @@ func (h *Hub) removePeer(p *peer) {
 	h.mu.Lock()
 	if p.role == proto.RoleHost {
 		delete(h.hosts, p.id)
+		if p.deviceName != "" || p.macAddress != "" {
+			key := knownDeviceKey(p.macAddress, p.deviceName, p.id)
+			if kd, exists := h.known[key]; exists && kd.DeviceID == p.id {
+				kd.LastSeen = time.Now().Unix()
+				h.known[key] = kd
+			}
+		}
 	} else {
 		delete(h.clients, p.id)
 	}
@@ -1010,9 +1072,13 @@ func (h *Hub) snapshotDevices() []proto.DeviceInfo {
 }
 
 func (h *Hub) snapshotDevicesLocked() []proto.DeviceInfo {
+	now := time.Now().Unix()
 	list := make([]proto.DeviceInfo, 0, len(h.hosts)+len(h.known))
 	onlineKeys := make(map[string]bool, len(h.hosts))
 	for _, host := range h.hosts {
+		if host.deviceName == "" && host.macAddress == "" {
+			continue
+		}
 		key := knownDeviceKey(host.macAddress, host.deviceName, host.id)
 		onlineKeys[key] = true
 		kd := h.known[key]
@@ -1027,7 +1093,7 @@ func (h *Hub) snapshotDevicesLocked() []proto.DeviceInfo {
 			Encoder:       host.encoder,
 			HEVCSupported: host.hevcSupported,
 			Online:        true,
-			LastSeen:      time.Now().Unix(),
+			LastSeen:      now,
 			Busy:          host.busy,
 		})
 	}
@@ -1049,6 +1115,14 @@ func (h *Hub) snapshotDevicesLocked() []proto.DeviceInfo {
 			LastSeen:      kd.LastSeen,
 		})
 	}
+	sort.Slice(list, func(i, j int) bool {
+		ni := strings.ToLower(list[i].DeviceName)
+		nj := strings.ToLower(list[j].DeviceName)
+		if ni != nj {
+			return ni < nj
+		}
+		return list[i].DeviceID < list[j].DeviceID
+	})
 	return list
 }
 
@@ -1092,11 +1166,38 @@ func (h *Hub) HostCount() int {
 	return len(h.hosts)
 }
 
+// ClearTURNIP clears the advertised TURN public IP (used when TURN reload rollback fails).
+func (h *Hub) ClearTURNIP() {
+	h.authMu.Lock()
+	h.turnIP = ""
+	h.authMu.Unlock()
+}
+
+// closeAllClientWS closes all authenticated client WebSocket connections.
+func (h *Hub) closeAllClientWS() {
+	h.mu.RLock()
+	clients := make([]*peer, 0, len(h.clients))
+	for _, c := range h.clients {
+		clients = append(clients, c)
+	}
+	h.mu.RUnlock()
+	for _, c := range clients {
+		_ = c.conn.Close()
+	}
+}
+
+// Wait blocks until all pending asynchronous device persistence goroutines complete.
+func (h *Hub) Wait() {
+	h.saveWG.Wait()
+}
+
 func (h *Hub) persistDevicesAsync() {
 	if h.cfg.OnDevicesChange == nil {
 		return
 	}
+	h.saveWG.Add(1)
 	go func() {
+		defer h.saveWG.Done()
 		h.saveMu.Lock()
 		defer h.saveMu.Unlock()
 		h.mu.RLock()

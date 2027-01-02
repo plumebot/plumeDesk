@@ -38,10 +38,29 @@ type AudioCapturer struct {
 	ctx uintptr
 }
 
-func NewAudioCapturer(dllPath string, bitrateBps int) (*AudioCapturer, error) {
-	dll := syscall.NewLazyDLL(dllPath)
+var (
+	audioDLLCacheMu sync.Mutex
+	audioDLLCache   = make(map[string]*syscall.LazyDLL)
+)
+
+func loadAudioDLL(dllPath string) (*syscall.LazyDLL, error) {
+	audioDLLCacheMu.Lock()
+	dll := audioDLLCache[dllPath]
+	if dll == nil {
+		dll = syscall.NewLazyDLL(dllPath)
+		audioDLLCache[dllPath] = dll
+	}
+	audioDLLCacheMu.Unlock()
 	if err := dll.Load(); err != nil {
 		return nil, fmt.Errorf("load %s: %w", dllPath, err)
+	}
+	return dll, nil
+}
+
+func NewAudioCapturer(dllPath string, bitrateBps int) (*AudioCapturer, error) {
+	dll, err := loadAudioDLL(dllPath)
+	if err != nil {
+		return nil, err
 	}
 
 	a := &AudioCapturer{

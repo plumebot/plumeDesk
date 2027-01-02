@@ -215,6 +215,84 @@ bool ScreenCapturer::Init(int monitor_index, int target_width, int target_height
     return false;
 }
 
+bool ScreenCapturer::SetTargetResolution(int target_width, int target_height) {
+    req_width_ = target_width;
+    req_height_ = target_height;
+
+    if (use_gdi_ || !device_ || !dupl_) {
+        has_frame_ = false;
+        has_cpu_frame_ = false;
+        has_gpu_frame_ = false;
+        last_gpu_tex_ = nullptr;
+        scale_lut_sw_ = 0;
+        scale_lut_dw_ = 0;
+        if (InitGDI(target_width, target_height)) {
+            nv12_.resize(static_cast<size_t>(out_width_) * out_height_ * 3 / 2);
+            return true;
+        }
+        return false;
+    }
+
+    int new_out_w = 0;
+    int new_out_h = 0;
+    ComputeOutputSize(src_width_, src_height_, target_width, target_height, new_out_w, new_out_h);
+    if (new_out_w == out_width_ && new_out_h == out_height_) {
+        return true;
+    }
+
+    out_width_ = new_out_w;
+    out_height_ = new_out_h;
+    has_frame_ = false;
+    has_cpu_frame_ = false;
+    has_gpu_frame_ = false;
+    last_gpu_tex_ = nullptr;
+    scale_lut_sw_ = 0;
+    scale_lut_dw_ = 0;
+    nv12_.resize(static_cast<size_t>(out_width_) * out_height_ * 3 / 2);
+
+    if (temp_gdi_fallback_) {
+        InitGDI(target_width, target_height);
+    }
+
+    // Reuse existing ID3D11Device and IDXGIOutputDuplication; only rebuild VideoProcessor outputs.
+    ReleaseVideoProcessor();
+    if (!temp_gdi_fallback_ && InitVideoProcessor()) {
+        use_vp_ = true;
+        return true;
+    }
+    ReleaseVideoProcessor();
+    if (device_lost_) {
+        return false;
+    }
+    use_vp_ = false;
+
+    if (staging_) {
+        D3D11_TEXTURE2D_DESC sd{};
+        staging_->GetDesc(&sd);
+        if (sd.Width != static_cast<UINT>(src_width_) || sd.Height != static_cast<UINT>(src_height_)) {
+            staging_->Release();
+            staging_ = nullptr;
+        }
+    }
+    if (!staging_) {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = static_cast<UINT>(src_width_);
+        td.Height = static_cast<UINT>(src_height_);
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = dupl_format_;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_STAGING;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        HRESULT hr = device_->CreateTexture2D(&td, nullptr, &staging_);
+        if (FAILED(hr) || !staging_) {
+            CheckDeviceLost(hr);
+            return false;
+        }
+    }
+    return true;
+}
+
 void ScreenCapturer::Shutdown() {
     ReleaseDXGI();
     ReleaseGDI();
@@ -226,6 +304,8 @@ void ScreenCapturer::Shutdown() {
     out_width_ = 0;
     out_height_ = 0;
     has_frame_ = false;
+    has_cpu_frame_ = false;
+    device_lost_ = false;
     use_gdi_ = false;
     use_vp_ = false;
     temp_gdi_fallback_ = false;
@@ -316,10 +396,39 @@ bool ScreenCapturer::InitDXGI(int target_width, int target_height) {
                  adapter_index_, adapter_name.c_str(), output_index_);
     req_width_ = target_width;
     req_height_ = target_height;
-    return RecreateDuplication();
+    return RecreateDuplication(true);
 }
 
-bool ScreenCapturer::RecreateDuplication() {
+bool ScreenCapturer::CheckDeviceLost(HRESULT hr) {
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+        device_lost_ = true;
+        return true;
+    }
+    if (device_) {
+        HRESULT reason = device_->GetDeviceRemovedReason();
+        if (FAILED(reason)) {
+            device_lost_ = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+int ScreenCapturer::AcquireFreeVPSlot() {
+    for (int attempt = 0; attempt < kVPOutRingSize; ++attempt) {
+        int idx = (vp_ring_idx_ + attempt) % kVPOutRingSize;
+        if (!vp_out_tex_[idx] || !vp_out_view_[idx]) continue;
+        vp_out_tex_[idx]->AddRef();
+        ULONG ref = vp_out_tex_[idx]->Release();
+        if (ref <= vp_out_base_ref_[idx]) {
+            vp_ring_idx_ = (idx + 1) % kVPOutRingSize;
+            return idx;
+        }
+    }
+    return -1;
+}
+
+bool ScreenCapturer::RecreateDuplication(bool skip_enum) {
     ReleaseVideoProcessor();
     if (dupl_) {
         dupl_->Release();
@@ -335,17 +444,26 @@ bool ScreenCapturer::RecreateDuplication() {
 
     IDXGIDevice* dxgi_device = nullptr;
     HRESULT hr = device_->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_device));
-    if (FAILED(hr) || !dxgi_device) return false;
+    if (FAILED(hr) || !dxgi_device) {
+        CheckDeviceLost(hr);
+        return false;
+    }
 
     IDXGIAdapter* adapter = nullptr;
     hr = dxgi_device->GetAdapter(&adapter);
     dxgi_device->Release();
-    if (FAILED(hr) || !adapter) return false;
+    if (FAILED(hr) || !adapter) {
+        CheckDeviceLost(hr);
+        return false;
+    }
 
     IDXGIOutput* output = nullptr;
     hr = adapter->EnumOutputs(static_cast<UINT>(output_index_), &output);
     adapter->Release();
-    if (FAILED(hr) || !output) return false;
+    if (FAILED(hr) || !output) {
+        CheckDeviceLost(hr);
+        return false;
+    }
 
     DXGI_OUTPUT_DESC odesc{};
     if (SUCCEEDED(output->GetDesc(&odesc))) {
@@ -355,7 +473,9 @@ bool ScreenCapturer::RecreateDuplication() {
         desktop_height_ = odesc.DesktopCoordinates.bottom - odesc.DesktopCoordinates.top;
     }
 
-    monitors_ = EnumerateMonitors();
+    if (!skip_enum) {
+        monitors_ = EnumerateMonitors();
+    }
     bool matched_mon = false;
     for (const auto& m : monitors_) {
         if (m.adapter_index == adapter_index_ && m.output_index == output_index_) {
@@ -377,13 +497,17 @@ bool ScreenCapturer::RecreateDuplication() {
     IDXGIOutput1* output1 = nullptr;
     hr = output->QueryInterface(__uuidof(IDXGIOutput1), reinterpret_cast<void**>(&output1));
     output->Release();
-    if (FAILED(hr) || !output1) return false;
+    if (FAILED(hr) || !output1) {
+        CheckDeviceLost(hr);
+        return false;
+    }
 
     hr = output1->DuplicateOutput(device_, &dupl_);
     output1->Release();
     if (FAILED(hr) || !dupl_) {
         std::fprintf(stderr, "[dxgi] DuplicateOutput(adapter=%d, output=%d) failed: 0x%08lx\n",
                      adapter_index_, output_index_, static_cast<unsigned long>(hr));
+        CheckDeviceLost(hr);
         return false;
     }
 
@@ -399,7 +523,15 @@ bool ScreenCapturer::RecreateDuplication() {
         return false;
     }
 
+    int old_out_w = out_width_;
+    int old_out_h = out_height_;
     ComputeOutputSize(src_width_, src_height_, req_width_, req_height_, out_width_, out_height_);
+    if (old_out_w != out_width_ || old_out_h != out_height_) {
+        has_cpu_frame_ = false;
+        has_frame_ = false;
+        scale_lut_sw_ = 0;
+        scale_lut_dw_ = 0;
+    }
     nv12_.resize(static_cast<size_t>(out_width_) * out_height_ * 3 / 2);
 
     // Try GPU VideoProcessor for hardware scaling + BGRA->NV12 first.
@@ -408,6 +540,9 @@ bool ScreenCapturer::RecreateDuplication() {
         return true;
     }
     ReleaseVideoProcessor();
+    if (device_lost_) {
+        return false;
+    }
     use_vp_ = false;
 
     // Fallback: BGRA staging texture + CPU conversion/scaling.
@@ -422,6 +557,7 @@ bool ScreenCapturer::RecreateDuplication() {
     td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     hr = device_->CreateTexture2D(&td, nullptr, &staging_);
     if (FAILED(hr) || !staging_) {
+        CheckDeviceLost(hr);
         return false;
     }
     return true;
@@ -532,8 +668,12 @@ bool ScreenCapturer::InitVideoProcessor() {
         if (FAILED(hr) || !vp_out_view_[i]) {
             std::fprintf(stderr, "[dxgi-vp] CreateVideoProcessorOutputView[%d] failed: 0x%08lx\n",
                          i, static_cast<unsigned long>(hr));
+            CheckDeviceLost(hr);
             return false;
         }
+        // Record baseline COM refcount (self + output view, if driver counts view as external ref).
+        vp_out_tex_[i]->AddRef();
+        vp_out_base_ref_[i] = vp_out_tex_[i]->Release();
     }
     vp_ring_idx_ = 0;
     last_gpu_tex_ = nullptr;
@@ -550,9 +690,13 @@ bool ScreenCapturer::InitVideoProcessor() {
     st_td.Usage = D3D11_USAGE_STAGING;
     st_td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     hr = device_->CreateTexture2D(&st_td, nullptr, &nv12_staging_);
-    if (FAILED(hr) || !nv12_staging_) return false;
+    if (FAILED(hr) || !nv12_staging_) {
+        CheckDeviceLost(hr);
+        return false;
+    }
 
-    // Configure color space: full-range RGB -> studio-range BT.601 YCbCr
+    // Configure color space: full-range RGB -> studio-range BT.709 (>=720p) or BT.601 YCbCr
+    const bool use_bt709 = (out_height_ >= 720 || out_width_ >= 1280);
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs{};
     in_cs.Usage = 0;
     in_cs.RGB_Range = 0; // full range 0..255
@@ -563,7 +707,7 @@ bool ScreenCapturer::InitVideoProcessor() {
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE out_cs{};
     out_cs.Usage = 0;
     out_cs.RGB_Range = 0;
-    out_cs.YCbCr_Matrix = 0; // BT.601
+    out_cs.YCbCr_Matrix = use_bt709 ? 1 : 0; // 1 = BT.709, 0 = BT.601
     out_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
     video_context_->VideoProcessorSetOutputColorSpace(vp_, &out_cs);
 
@@ -582,10 +726,14 @@ void ScreenCapturer::ReleaseVideoProcessor() {
     for (int i = 0; i < kVPOutRingSize; ++i) {
         if (vp_out_view_[i]) { vp_out_view_[i]->Release(); vp_out_view_[i] = nullptr; }
         if (vp_out_tex_[i]) { vp_out_tex_[i]->Release(); vp_out_tex_[i] = nullptr; }
+        vp_out_base_ref_[i] = 0;
     }
     vp_ring_idx_ = 0;
     last_gpu_tex_ = nullptr;
     has_gpu_frame_ = false;
+    if (!has_cpu_frame_) {
+        has_frame_ = false;
+    }
     if (vp_in_view_) { vp_in_view_->Release(); vp_in_view_ = nullptr; }
     if (vp_in_tex_) { vp_in_tex_->Release(); vp_in_tex_ = nullptr; }
     if (vp_) { vp_->Release(); vp_ = nullptr; }
@@ -607,6 +755,7 @@ bool ScreenCapturer::ReadbackLastGPUTextureToNV12() {
     D3D11_MAPPED_SUBRESOURCE mapped{};
     HRESULT hr = context_->Map(nv12_staging_, 0, D3D11_MAP_READ, 0, &mapped);
     if (FAILED(hr) || !mapped.pData) {
+        CheckDeviceLost(hr);
         return false;
     }
     bool ok = false;
@@ -626,6 +775,7 @@ bool ScreenCapturer::ReadbackLastGPUTextureToNV12() {
                         src_uv + static_cast<size_t>(row) * mapped.RowPitch,
                         static_cast<size_t>(out_width_));
         }
+        has_cpu_frame_ = true;
         ok = true;
     }
     context_->Unmap(nv12_staging_, 0);
@@ -687,6 +837,10 @@ bool ScreenCapturer::InitGDI(int target_width, int target_height) {
 
     old_bmp_ = SelectObject(mem_dc_, dib_);
     nv12_.resize(static_cast<size_t>(out_width_) * out_height_ * 3 / 2);
+    has_cpu_frame_ = false;
+    has_gpu_frame_ = false;
+    last_gpu_tex_ = nullptr;
+    has_frame_ = false;
     return true;
 }
 
@@ -775,6 +929,8 @@ int ScreenCapturer::Capture(int timeout_ms, bool force_initial) {
         } else if (RecreateDuplication()) {
             temp_gdi_fallback_ = false;
             dxgi_retry_ticks_ = 0;
+        } else if (device_lost_) {
+            return -2;
         } else {
             temp_gdi_fallback_ = true;
             dxgi_retry_ticks_ = 0;
@@ -794,10 +950,16 @@ int ScreenCapturer::Capture(int timeout_ms, bool force_initial) {
                 ReleaseGDI();
                 return CaptureDXGI(timeout_ms, force_initial);
             }
+            if (device_lost_) {
+                return -2;
+            }
         }
         return CaptureGDI();
     }
     int r = CaptureDXGI(timeout_ms, force_initial);
+    if (r == -2) {
+        return -2;
+    }
     if (r == 0 && force_initial && !has_frame_) {
         // Desktop is completely static on first frame; grab once via temporary GDI DC/DIB
         // without mutating DXGI dimensions or retaining a large DIB in memory.
@@ -807,8 +969,14 @@ int ScreenCapturer::Capture(int timeout_ms, bool force_initial) {
 }
 
 int ScreenCapturer::CaptureDXGI(int timeout_ms, bool /*force_initial*/) {
+    if (device_lost_) {
+        return -2;
+    }
     if (!dupl_ || (!use_vp_ && !staging_)) {
         if (!RecreateDuplication()) {
+            if (device_lost_) {
+                return -2;
+            }
             temp_gdi_fallback_ = true;
             dxgi_retry_ticks_ = 0;
             if (InitGDI(req_width_, req_height_)) {
@@ -824,11 +992,23 @@ int ScreenCapturer::CaptureDXGI(int timeout_ms, bool /*force_initial*/) {
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
         return 0;
     }
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+        std::fprintf(stderr, "[dxgi] AcquireNextFrame device lost: 0x%08lx\n", static_cast<unsigned long>(hr));
+        device_lost_ = true;
+        return -2;
+    }
     if (hr == DXGI_ERROR_ACCESS_LOST || hr == E_ACCESSDENIED) {
+        if (CheckDeviceLost(hr)) {
+            std::fprintf(stderr, "[dxgi] device removed during ACCESS_LOST\n");
+            return -2;
+        }
         SyncInputDesktop();
         if (RecreateDuplication()) {
             temp_gdi_fallback_ = false;
             return 0;
+        }
+        if (device_lost_) {
+            return -2;
         }
         temp_gdi_fallback_ = true;
         dxgi_retry_ticks_ = 0;
@@ -838,6 +1018,11 @@ int ScreenCapturer::CaptureDXGI(int timeout_ms, bool /*force_initial*/) {
         return 0;
     }
     if (FAILED(hr) || !resource) {
+        if (CheckDeviceLost(hr)) {
+            std::fprintf(stderr, "[dxgi] AcquireNextFrame failed with device lost: 0x%08lx\n",
+                         static_cast<unsigned long>(hr));
+            return -2;
+        }
         return -1;
     }
 
@@ -853,6 +1038,9 @@ int ScreenCapturer::CaptureDXGI(int timeout_ms, bool /*force_initial*/) {
     resource->Release();
     if (FAILED(hr) || !tex) {
         dupl_->ReleaseFrame();
+        if (CheckDeviceLost(hr)) {
+            return -2;
+        }
         return -1;
     }
 
@@ -861,6 +1049,19 @@ int ScreenCapturer::CaptureDXGI(int timeout_ms, bool /*force_initial*/) {
     if (use_vp_) {
         D3D11_TEXTURE2D_DESC tex_desc{};
         tex->GetDesc(&tex_desc);
+        if (tex_desc.Width < static_cast<UINT>(src_width_) ||
+            tex_desc.Height < static_cast<UINT>(src_height_)) {
+            std::fprintf(stderr, "[dxgi-vp] texture smaller than expected (%ux%u < %dx%d), recreating duplication\n",
+                         tex_desc.Width, tex_desc.Height, src_width_, src_height_);
+            tex->Release();
+            tex = nullptr;
+            dupl_->ReleaseFrame();
+            frame_released = true;
+            if (!RecreateDuplication() && device_lost_) {
+                return -2;
+            }
+            return 0;
+        }
 
         D3D11_BOX box{};
         box.left = 0;
@@ -877,8 +1078,11 @@ int ScreenCapturer::CaptureDXGI(int timeout_ms, bool /*force_initial*/) {
         dupl_->ReleaseFrame();
         frame_released = true;
 
-        const int slot = vp_ring_idx_;
-        vp_ring_idx_ = (vp_ring_idx_ + 1) % kVPOutRingSize;
+        const int slot = AcquireFreeVPSlot();
+        if (slot < 0) {
+            // All ring textures are currently held by async MFT; skip this frame to avoid race.
+            return 0;
+        }
 
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
@@ -897,16 +1101,26 @@ int ScreenCapturer::CaptureDXGI(int timeout_ms, bool /*force_initial*/) {
                 ok = ReadbackLastGPUTextureToNV12();
                 if (ok) {
                     has_frame_ = true;
+                } else if (device_lost_) {
+                    return -2;
                 }
             }
         } else {
+            if (CheckDeviceLost(hr)) {
+                std::fprintf(stderr, "[dxgi-vp] VideoProcessorBlt device lost: 0x%08lx\n",
+                             static_cast<unsigned long>(hr));
+                return -2;
+            }
             // Runtime VideoProcessor failure: drop VP and fall back to BGRA staging next time.
             ReleaseVideoProcessor();
             tex_desc.Usage = D3D11_USAGE_STAGING;
             tex_desc.BindFlags = 0;
             tex_desc.MiscFlags = 0;
             tex_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-            device_->CreateTexture2D(&tex_desc, nullptr, &staging_);
+            HRESULT chr = device_->CreateTexture2D(&tex_desc, nullptr, &staging_);
+            if (FAILED(chr) && CheckDeviceLost(chr)) {
+                return -2;
+            }
             return 0;
         }
     }
@@ -930,10 +1144,14 @@ int ScreenCapturer::CaptureDXGI(int timeout_ms, bool /*force_initial*/) {
                 }
                 has_gpu_frame_ = false;
                 last_gpu_tex_ = nullptr;
+                has_cpu_frame_ = true;
                 has_frame_ = true;
                 ok = true;
             }
             context_->Unmap(staging_, 0);
+        } else if (CheckDeviceLost(hr)) {
+            std::fprintf(stderr, "[dxgi] staging Map device lost: 0x%08lx\n", static_cast<unsigned long>(hr));
+            return -2;
         }
     }
 
@@ -954,6 +1172,7 @@ int ScreenCapturer::CaptureGDI() {
         }
         has_gpu_frame_ = false;
         last_gpu_tex_ = nullptr;
+        has_cpu_frame_ = true;
         has_frame_ = true;
         return 1;
     }
@@ -991,18 +1210,22 @@ int ScreenCapturer::CaptureGDIOnce() {
     if (BitBlt(mdc, 0, 0, src_width_, src_height_, sdc, monitor_left_, monitor_top_, SRCCOPY)) {
         if (use_vp_ && zero_copy_mode_ && context_ && video_context_ && vp_ && vp_in_tex_ &&
             vp_out_tex_[0] && dupl_format_ == DXGI_FORMAT_B8G8R8A8_UNORM) {
-            const int slot = vp_ring_idx_;
-            vp_ring_idx_ = (vp_ring_idx_ + 1) % kVPOutRingSize;
-            context_->UpdateSubresource(vp_in_tex_, 0, nullptr, bits, static_cast<UINT>(src_width_ * 4), 0);
-            D3D11_VIDEO_PROCESSOR_STREAM stream{};
-            stream.Enable = TRUE;
-            stream.pInputSurface = vp_in_view_;
-            if (SUCCEEDED(video_context_->VideoProcessorBlt(vp_, vp_out_view_[slot], 0, 1, &stream))) {
-                context_->Flush();
-                last_gpu_tex_ = vp_out_tex_[slot];
-                has_gpu_frame_ = true;
-                has_frame_ = true;
-                ret = 1;
+            const int slot = AcquireFreeVPSlot();
+            if (slot >= 0) {
+                context_->UpdateSubresource(vp_in_tex_, 0, nullptr, bits, static_cast<UINT>(src_width_ * 4), 0);
+                D3D11_VIDEO_PROCESSOR_STREAM stream{};
+                stream.Enable = TRUE;
+                stream.pInputSurface = vp_in_view_;
+                HRESULT hr = video_context_->VideoProcessorBlt(vp_, vp_out_view_[slot], 0, 1, &stream);
+                if (SUCCEEDED(hr)) {
+                    context_->Flush();
+                    last_gpu_tex_ = vp_out_tex_[slot];
+                    has_gpu_frame_ = true;
+                    has_frame_ = true;
+                    ret = 1;
+                } else if (CheckDeviceLost(hr)) {
+                    ret = -2;
+                }
             }
         }
         if (ret == 0) {
@@ -1014,6 +1237,7 @@ int ScreenCapturer::CaptureGDIOnce() {
             }
             has_gpu_frame_ = false;
             last_gpu_tex_ = nullptr;
+            has_cpu_frame_ = true;
             has_frame_ = true;
             ret = 1;
         }
@@ -1032,15 +1256,22 @@ static inline uint8_t clamp_u8(int v) {
 }
 
 #if defined(__SSE2__) || defined(_M_X64)
-// Converts an 8x2 block of BGRA pixels into 8x2 Y + 4 UV pairs (NV12, BT.601 studio-range).
+// Converts an 8x2 block of BGRA pixels into 8x2 Y + 4 UV pairs (NV12, studio-range BT.709 or BT.601).
+template <bool BT709>
 static inline void Convert8PixelsBGRAtoNV12_SSE2(
     const __m128i p0_lo, const __m128i p0_hi,
     const __m128i p1_lo, const __m128i p1_hi,
     uint8_t* y0_out, uint8_t* y1_out, uint8_t* uv_out) {
     const __m128i mask_ff = _mm_set1_epi32(0xFF);
-    const __m128i c_y_r = _mm_set1_epi16(66);
-    const __m128i c_y_g = _mm_set1_epi16(129);
-    const __m128i c_y_b = _mm_set1_epi16(25);
+    const __m128i c_y_r = _mm_set1_epi16(BT709 ? 47 : 66);
+    const __m128i c_y_g = _mm_set1_epi16(BT709 ? 157 : 129);
+    const __m128i c_y_b = _mm_set1_epi16(BT709 ? 16 : 25);
+    const __m128i c_u_r = _mm_set1_epi16(BT709 ? -26 : -38);
+    const __m128i c_u_g = _mm_set1_epi16(BT709 ? -86 : -74);
+    const __m128i c_u_b = _mm_set1_epi16(112);
+    const __m128i c_v_r = _mm_set1_epi16(112);
+    const __m128i c_v_g = _mm_set1_epi16(BT709 ? -102 : -94);
+    const __m128i c_v_b = _mm_set1_epi16(BT709 ? -10 : -18);
     const __m128i c_128 = _mm_set1_epi16(128);
     const __m128i c_16 = _mm_set1_epi16(16);
 
@@ -1056,7 +1287,7 @@ static inline void Convert8PixelsBGRAtoNV12_SSE2(
     const __m128i r1 = _mm_packs_epi32(_mm_and_si128(_mm_srli_epi32(p1_lo, 16), mask_ff),
                                        _mm_and_si128(_mm_srli_epi32(p1_hi, 16), mask_ff));
 
-    // Max Y sum = (66+129+25)*255 + 128 = 56228 (< 65536), so unsigned shift _mm_srli_epi16 is required.
+    // Max Y sum = 220*255 + 128 = 56228 (< 65536), so unsigned shift _mm_srli_epi16 is required.
     const __m128i y0_sum = _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(r0, c_y_r), _mm_mullo_epi16(g0, c_y_g)),
                                          _mm_add_epi16(_mm_mullo_epi16(b0, c_y_b), c_128));
     const __m128i y1_sum = _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(r1, c_y_r), _mm_mullo_epi16(g1, c_y_g)),
@@ -1080,11 +1311,11 @@ static inline void Convert8PixelsBGRAtoNV12_SSE2(
 
     // Signed U/V sums lie in [-28432, 28688], fitting signed int16 cleanly.
     const __m128i u_sum = _mm_add_epi16(
-        _mm_add_epi16(_mm_mullo_epi16(r_avg, _mm_set1_epi16(-38)), _mm_mullo_epi16(g_avg, _mm_set1_epi16(-74))),
-        _mm_add_epi16(_mm_mullo_epi16(b_avg, _mm_set1_epi16(112)), c_128));
+        _mm_add_epi16(_mm_mullo_epi16(r_avg, c_u_r), _mm_mullo_epi16(g_avg, c_u_g)),
+        _mm_add_epi16(_mm_mullo_epi16(b_avg, c_u_b), c_128));
     const __m128i v_sum = _mm_add_epi16(
-        _mm_add_epi16(_mm_mullo_epi16(r_avg, _mm_set1_epi16(112)), _mm_mullo_epi16(g_avg, _mm_set1_epi16(-94))),
-        _mm_add_epi16(_mm_mullo_epi16(b_avg, _mm_set1_epi16(-18)), c_128));
+        _mm_add_epi16(_mm_mullo_epi16(r_avg, c_v_r), _mm_mullo_epi16(g_avg, c_v_g)),
+        _mm_add_epi16(_mm_mullo_epi16(b_avg, c_v_b), c_128));
     const __m128i u16 = _mm_add_epi16(_mm_srai_epi16(u_sum, 8), c_128);
     const __m128i v16 = _mm_add_epi16(_mm_srai_epi16(v_sum, 8), c_128);
     const __m128i uv16 = _mm_unpacklo_epi16(u16, v16);
@@ -1092,10 +1323,18 @@ static inline void Convert8PixelsBGRAtoNV12_SSE2(
 }
 #endif
 
-// Fast integer BT.601 studio-range BGRA -> NV12 conversion (1:1 size).
+// Fast integer studio-range BGRA -> NV12 conversion (1:1 size; BT.709 for >=720p, BT.601 otherwise).
 void ScreenCapturer::ConvertBGRAtoNV12(const uint8_t* bgra, int stride) {
     const int w = out_width_;
     const int h = out_height_;
+    const bool bt709 = (h >= 720 || w >= 1280);
+    const int cy_r = bt709 ? 47 : 66;
+    const int cy_g = bt709 ? 157 : 129;
+    const int cy_b = bt709 ? 16 : 25;
+    const int cu_r = bt709 ? -26 : -38;
+    const int cu_g = bt709 ? -86 : -74;
+    const int cv_g = bt709 ? -102 : -94;
+    const int cv_b = bt709 ? -10 : -18;
     uint8_t* y_plane = nv12_.data();
     uint8_t* uv_plane = y_plane + static_cast<size_t>(w) * h;
 
@@ -1113,7 +1352,11 @@ void ScreenCapturer::ConvertBGRAtoNV12(const uint8_t* bgra, int stride) {
             const __m128i p0_hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row0 + i * 4 + 16));
             const __m128i p1_lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row1 + i * 4));
             const __m128i p1_hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row1 + i * 4 + 16));
-            Convert8PixelsBGRAtoNV12_SSE2(p0_lo, p0_hi, p1_lo, p1_hi, y0 + i, y1 + i, uv + i);
+            if (bt709) {
+                Convert8PixelsBGRAtoNV12_SSE2<true>(p0_lo, p0_hi, p1_lo, p1_hi, y0 + i, y1 + i, uv + i);
+            } else {
+                Convert8PixelsBGRAtoNV12_SSE2<false>(p0_lo, p0_hi, p1_lo, p1_hi, y0 + i, y1 + i, uv + i);
+            }
         }
 #endif
         for (; i < w; i += 2) {
@@ -1127,27 +1370,35 @@ void ScreenCapturer::ConvertBGRAtoNV12(const uint8_t* bgra, int stride) {
             int b10 = p10[0], g10 = p10[1], r10 = p10[2];
             int b11 = p11[0], g11 = p11[1], r11 = p11[2];
 
-            y0[i]     = clamp_u8(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
-            y0[i + 1] = clamp_u8(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
-            y1[i]     = clamp_u8(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
-            y1[i + 1] = clamp_u8(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
+            y0[i]     = clamp_u8(((cy_r * r00 + cy_g * g00 + cy_b * b00 + 128) >> 8) + 16);
+            y0[i + 1] = clamp_u8(((cy_r * r01 + cy_g * g01 + cy_b * b01 + 128) >> 8) + 16);
+            y1[i]     = clamp_u8(((cy_r * r10 + cy_g * g10 + cy_b * b10 + 128) >> 8) + 16);
+            y1[i + 1] = clamp_u8(((cy_r * r11 + cy_g * g11 + cy_b * b11 + 128) >> 8) + 16);
 
             int r = (r00 + r01 + r10 + r11) >> 2;
             int g = (g00 + g01 + g10 + g11) >> 2;
             int b = (b00 + b01 + b10 + b11) >> 2;
 
-            uv[i]     = clamp_u8(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
-            uv[i + 1] = clamp_u8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+            uv[i]     = clamp_u8(((cu_r * r + cu_g * g + 112 * b + 128) >> 8) + 128);
+            uv[i + 1] = clamp_u8(((112 * r + cv_g * g + cv_b * b + 128) >> 8) + 128);
         }
     }
 }
 
-// Nearest-neighbor scaled integer BT.601 studio-range BGRA -> NV12 fallback (LUT + SSE2).
+// Nearest-neighbor scaled integer studio-range BGRA -> NV12 fallback (LUT + SSE2; BT.709 for >=720p, BT.601 otherwise).
 void ScreenCapturer::ConvertBGRAtoNV12Scaled(const uint8_t* bgra, int stride) {
     const int sw = src_width_;
     const int sh = src_height_;
     const int dw = out_width_;
     const int dh = out_height_;
+    const bool bt709 = (dh >= 720 || dw >= 1280);
+    const int cy_r = bt709 ? 47 : 66;
+    const int cy_g = bt709 ? 157 : 129;
+    const int cy_b = bt709 ? 16 : 25;
+    const int cu_r = bt709 ? -26 : -38;
+    const int cu_g = bt709 ? -86 : -74;
+    const int cv_g = bt709 ? -102 : -94;
+    const int cv_b = bt709 ? -10 : -18;
 
     if (scale_lut_sw_ != sw || scale_lut_dw_ != dw || static_cast<int>(scale_x_lut_.size()) != dw) {
         scale_x_lut_.resize(static_cast<size_t>(dw));
@@ -1195,7 +1446,11 @@ void ScreenCapturer::ConvertBGRAtoNV12Scaled(const uint8_t* bgra, int stride) {
             const __m128i p1_hi = _mm_set_epi32(
                 load_px(row1, x_lut[i + 7]), load_px(row1, x_lut[i + 6]),
                 load_px(row1, x_lut[i + 5]), load_px(row1, x_lut[i + 4]));
-            Convert8PixelsBGRAtoNV12_SSE2(p0_lo, p0_hi, p1_lo, p1_hi, y0 + i, y1 + i, uv + i);
+            if (bt709) {
+                Convert8PixelsBGRAtoNV12_SSE2<true>(p0_lo, p0_hi, p1_lo, p1_hi, y0 + i, y1 + i, uv + i);
+            } else {
+                Convert8PixelsBGRAtoNV12_SSE2<false>(p0_lo, p0_hi, p1_lo, p1_hi, y0 + i, y1 + i, uv + i);
+            }
         }
 #endif
         for (; i < dw; i += 2) {
@@ -1212,17 +1467,17 @@ void ScreenCapturer::ConvertBGRAtoNV12Scaled(const uint8_t* bgra, int stride) {
             int b10 = p10[0], g10 = p10[1], r10 = p10[2];
             int b11 = p11[0], g11 = p11[1], r11 = p11[2];
 
-            y0[i]     = clamp_u8(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
-            y0[i + 1] = clamp_u8(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
-            y1[i]     = clamp_u8(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
-            y1[i + 1] = clamp_u8(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
+            y0[i]     = clamp_u8(((cy_r * r00 + cy_g * g00 + cy_b * b00 + 128) >> 8) + 16);
+            y0[i + 1] = clamp_u8(((cy_r * r01 + cy_g * g01 + cy_b * b01 + 128) >> 8) + 16);
+            y1[i]     = clamp_u8(((cy_r * r10 + cy_g * g10 + cy_b * b10 + 128) >> 8) + 16);
+            y1[i + 1] = clamp_u8(((cy_r * r11 + cy_g * g11 + cy_b * b11 + 128) >> 8) + 16);
 
             int r = (r00 + r01 + r10 + r11) >> 2;
             int g = (g00 + g01 + g10 + g11) >> 2;
             int b = (b00 + b01 + b10 + b11) >> 2;
 
-            uv[i]     = clamp_u8(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
-            uv[i + 1] = clamp_u8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+            uv[i]     = clamp_u8(((cu_r * r + cu_g * g + 112 * b + 128) >> 8) + 128);
+            uv[i + 1] = clamp_u8(((112 * r + cv_g * g + cv_b * b + 128) >> 8) + 128);
         }
     }
 }

@@ -49,7 +49,7 @@ export function buildCandidateUrls(
   const out: Array<{ mirror: string; url: string }> = [];
   if (cnAccel) {
     const trimmed = customMirror.trim();
-    if (trimmed) {
+    if (trimmed && /^https:\/\//i.test(trimmed)) {
       const prefix = trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
       out.push({ mirror: prefix, url: `${prefix}${rawUrl}` });
     }

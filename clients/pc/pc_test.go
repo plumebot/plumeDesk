@@ -251,3 +251,76 @@ func TestServiceQueryDoesNotPanic(t *testing.T) {
 	_ = isHostServiceInstalled()
 	_ = isHostServiceRunning()
 }
+
+func TestSetProxyCORSWhitelist(t *testing.T) {
+	for _, allowed := range []string{"http://wails.localhost", "https://wails.localhost"} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/test", nil)
+		req.Header.Set("Origin", allowed)
+		rec := httptest.NewRecorder()
+		setProxyCORS(rec, req)
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != allowed {
+			t.Fatalf("expected CORS header %q for origin %q, got %q", allowed, allowed, got)
+		}
+	}
+	for _, blocked := range []string{"", "https://evil.example", "http://127.0.0.1:8080", "http://wails.localhost.evil.com"} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/test", nil)
+		if blocked != "" {
+			req.Header.Set("Origin", blocked)
+		}
+		rec := httptest.NewRecorder()
+		setProxyCORS(rec, req)
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Fatalf("expected empty CORS header for origin %q, got %q", blocked, got)
+		}
+	}
+}
+
+func TestTLSProxyPreservesEncodedSlash(t *testing.T) {
+	var gotEscaped string
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotEscaped = r.URL.EscapedPath()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	app := NewApp()
+	if app.proxy == nil {
+		t.Fatalf("expected tlsProxy initialized")
+	}
+	defer app.proxy.Close()
+
+	app.TrustCertHost("127.0.0.1", true)
+	proxied := app.ResolveServerURL(ts.URL + "/api/files/dir%2Fsub/item.txt")
+	resp, err := http.Get(proxied)
+	if err != nil {
+		t.Fatalf("proxied request failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if gotEscaped != "/api/files/dir%2Fsub/item.txt" {
+		t.Fatalf("expected escaped path preserved, got %q", gotEscaped)
+	}
+}
+
+func TestEscapeBatchSetValue(t *testing.T) {
+	got, err := escapeBatchSetValue(`C:\Users\a%b!c\PlumeDesk`)
+	if err != nil || got != `C:\Users\a%%b!c\PlumeDesk` {
+		t.Fatalf("unexpected escaped value: got=%q err=%v", got, err)
+	}
+	for _, bad := range []string{`C:\a"b`, "C:\\a\nb", "C:\\a\rb", "C:\\a\x00b"} {
+		if _, err := escapeBatchSetValue(bad); err == nil {
+			t.Fatalf("expected error for %q", bad)
+		}
+	}
+}
+
+func TestHostManagerStatusPrefersRealLog(t *testing.T) {
+	m := newHostManager()
+	m.mu.Lock()
+	m.running = true
+	m.lastLog = "connected to wss://relay.example/ws"
+	m.mu.Unlock()
+	st := m.Status()
+	if st.LastLog != "connected to wss://relay.example/ws" {
+		t.Fatalf("expected real lastLog, got %q", st.LastLog)
+	}
+}

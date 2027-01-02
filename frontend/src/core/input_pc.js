@@ -79,6 +79,11 @@ export class PCInputController {
     this.lastTouchTs = 0;
     this._pendingMove = null;
     this._moveTimer = null;
+    this._relDx = 0;
+    this._relDy = 0;
+    this._relTimer = null;
+    this._relRafId = null;
+    this._destroyed = false;
     this._cachedBox = null;
     this._cachedBoxVW = 0;
     this._cachedBoxVH = 0;
@@ -166,6 +171,53 @@ export class PCInputController {
     }
   }
 
+  _clearPendingRel() {
+    this._relDx = 0;
+    this._relDy = 0;
+    if (this._relTimer) {
+      clearTimeout(this._relTimer);
+      this._relTimer = null;
+    }
+    if (this._relRafId !== null) {
+      cancelAnimationFrame(this._relRafId);
+      this._relRafId = null;
+    }
+  }
+
+  _flushRelMove() {
+    if (this._relTimer) {
+      clearTimeout(this._relTimer);
+      this._relTimer = null;
+    }
+    if (this._relRafId !== null) {
+      cancelAnimationFrame(this._relRafId);
+      this._relRafId = null;
+    }
+    const dx = this._relDx;
+    const dy = this._relDy;
+    this._relDx = 0;
+    this._relDy = 0;
+    if ((dx !== 0 || dy !== 0) && this._canSendInput() && this.pointerLocked) {
+      this.client.sendMouseRel(dx, dy);
+    }
+  }
+
+  _queueRelMove(dx, dy) {
+    this._relDx += dx || 0;
+    this._relDy += dy || 0;
+    if (this._relTimer !== null || this._relRafId !== null) return;
+    this._relTimer = setTimeout(() => {
+      this._relTimer = null;
+      this._flushRelMove();
+    }, 6);
+    if (typeof requestAnimationFrame === 'function') {
+      this._relRafId = requestAnimationFrame(() => {
+        this._relRafId = null;
+        this._flushRelMove();
+      });
+    }
+  }
+
   _flushMove() {
     if (this._moveTimer) {
       clearTimeout(this._moveTimer);
@@ -228,7 +280,7 @@ export class PCInputController {
         if (!this._canSendInput() || this._isSyntheticMouse()) return;
         if (this.pointerLocked) {
           this._clearPendingMove();
-          this.client.sendMouseRel(e.movementX, e.movementY);
+          this._queueRelMove(e.movementX, e.movementY);
           return;
         }
         const pt = this._getNormCoordsCached(e.clientX, e.clientY);
@@ -247,6 +299,7 @@ export class PCInputController {
         if (!this._canSendInput() || this._isSyntheticMouse()) return;
         e.preventDefault();
         this._clearPendingMove();
+        this._flushRelMove();
         this.pressedButtons.add(e.button);
         if (this.pointerLocked) {
           this.client.sendMouseBtn(e.button, true);
@@ -260,6 +313,7 @@ export class PCInputController {
         if (this._isSyntheticMouse()) return;
         if (!this.pressedButtons.has(e.button)) return;
         this._clearPendingMove();
+        this._flushRelMove();
         this.pressedButtons.delete(e.button);
         if (this.pointerLocked) {
           this.client.sendMouseBtn(e.button, false);
@@ -272,6 +326,7 @@ export class PCInputController {
       v.addEventListener('wheel', (e) => {
         if (!this._canSendInput()) return;
         e.preventDefault();
+        this._flushRelMove();
         const dy = e.deltaY > 0 ? -120 : e.deltaY < 0 ? 120 : 0;
         const dx = e.deltaX > 0 ? 120 : e.deltaX < 0 ? -120 : 0;
         this.client.sendMouseWheel(dx, dy);
@@ -280,6 +335,7 @@ export class PCInputController {
 
     document.addEventListener('pointerlockchange', () => {
       this._clearPendingMove();
+      this._flushRelMove();
       this.pointerLocked = document.pointerLockElement === this.video;
     }, sig);
 
@@ -294,7 +350,18 @@ export class PCInputController {
           Promise.resolve(this.onBeforePaste()).catch(() => {}),
           new Promise((r) => setTimeout(r, 120)),
         ]).finally(() => {
-          this.client.sendKey(code, true);
+          if (this._destroyed) return;
+          if (!this._canSendInput()) {
+            this.pressedKeys.delete(code);
+            return;
+          }
+          if (this.pressedKeys.has(code)) {
+            this.client.sendKey(code, true);
+          } else {
+            // User already released V before clipboard read settled; send a clean tap to avoid stuck key.
+            this.client.sendKey(code, true);
+            this.client.sendKey(code, false);
+          }
         });
         return;
       }
@@ -331,6 +398,7 @@ export class PCInputController {
 
   releaseAll() {
     this._clearPendingMove();
+    this._clearPendingRel();
     for (const code of this.pressedKeys) {
       this.client.sendKey(code, false);
     }
@@ -342,6 +410,7 @@ export class PCInputController {
   }
 
   destroy() {
+    this._destroyed = true;
     this.releaseAll();
     if (this._resizeObserver) {
       this._resizeObserver.disconnect();

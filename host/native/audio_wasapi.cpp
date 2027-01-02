@@ -8,6 +8,7 @@
 #include <ksmedia.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -63,32 +64,108 @@ static std::string WideToUTF8Audio(const WCHAR* ws) {
     return s;
 }
 
-static bool ParseWaveFormat(const WAVEFORMATEX* fmt, uint32_t& rate, uint16_t& ch, uint16_t& bits, bool& is_float) {
-    if (!fmt || fmt->nSamplesPerSec < 8000 || fmt->nSamplesPerSec > 384000 || fmt->nChannels == 0 || fmt->nChannels > 16) return false;
+static bool ParseWaveFormat(const WAVEFORMATEX* fmt,
+                            uint32_t& rate,
+                            uint16_t& ch,
+                            uint16_t& bits,
+                            uint16_t& valid_bits,
+                            uint16_t& block_align,
+                            uint32_t& channel_mask,
+                            bool& is_float) {
+    if (!fmt || fmt->nSamplesPerSec < 8000 || fmt->nSamplesPerSec > 384000 ||
+        fmt->nChannels == 0 || fmt->nChannels > 16) {
+        return false;
+    }
     rate = fmt->nSamplesPerSec;
     ch = fmt->nChannels;
     bits = fmt->wBitsPerSample;
+    valid_bits = bits;
+    block_align = fmt->nBlockAlign;
+    channel_mask = 0;
     is_float = false;
+
+    if (bits != 16 && bits != 24 && bits != 32) {
+        return false;
+    }
+    const uint32_t expected_align = static_cast<uint32_t>(ch) * (bits / 8);
+    if (block_align == 0 || block_align != expected_align) {
+        return false;
+    }
 
     if (fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) {
         is_float = true;
         return bits == 32;
     }
     if (fmt->wFormatTag == WAVE_FORMAT_PCM) {
-        return bits == 16 || bits == 32;
+        return bits == 16 || bits == 24 || bits == 32;
     }
     if (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt->cbSize >= 22) {
         const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(fmt);
+        channel_mask = ext->dwChannelMask;
+        if (ext->Samples.wValidBitsPerSample > 0) {
+            if (ext->Samples.wValidBitsPerSample > bits) {
+                return false;
+            }
+            valid_bits = ext->Samples.wValidBitsPerSample;
+        }
         if (IsEqualGUID(ext->SubFormat, kSubTypeIEEEFloat)) {
             is_float = true;
             return bits == 32;
         }
         if (IsEqualGUID(ext->SubFormat, kSubTypePCM)) {
-            return bits == 16 || bits == 32;
+            return bits == 16 || bits == 24 || bits == 32;
         }
     }
     return false;
 }
+
+class AudioEndpointNotifyClient final : public IMMNotificationClient {
+public:
+    AudioEndpointNotifyClient() = default;
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IMMNotificationClient)) {
+            *ppv = static_cast<IMMNotificationClient*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    STDMETHODIMP_(ULONG) AddRef() override {
+        return ref_count_.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+
+    STDMETHODIMP_(ULONG) Release() override {
+        ULONG r = ref_count_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) {
+            delete this;
+        }
+        return r;
+    }
+
+    STDMETHODIMP OnDeviceStateChanged(LPCWSTR, DWORD) override { return S_OK; }
+    STDMETHODIMP OnDeviceAdded(LPCWSTR) override { return S_OK; }
+    STDMETHODIMP OnDeviceRemoved(LPCWSTR) override { return S_OK; }
+    STDMETHODIMP OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+
+    STDMETHODIMP OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
+        if (flow == eRender && role == eConsole) {
+            default_device_changed_.store(true, std::memory_order_release);
+        }
+        return S_OK;
+    }
+
+    bool ConsumeDefaultDeviceChanged() {
+        return default_device_changed_.exchange(false, std::memory_order_acq_rel);
+    }
+
+private:
+    std::atomic<ULONG> ref_count_{1};
+    std::atomic<bool> default_device_changed_{false};
+};
 
 AudioCapturer::AudioCapturer() = default;
 
@@ -140,6 +217,13 @@ void AudioCapturer::Shutdown() {
         encoder_ = nullptr;
     }
 #endif
+    if (enumerator_ && notify_client_) {
+        enumerator_->UnregisterEndpointNotificationCallback(notify_client_);
+    }
+    if (notify_client_) {
+        notify_client_->Release();
+        notify_client_ = nullptr;
+    }
     if (enumerator_) {
         enumerator_->Release();
         enumerator_ = nullptr;
@@ -185,6 +269,16 @@ void AudioCapturer::CloseDevice() {
 bool AudioCapturer::OpenDefaultDevice() {
     CloseDevice();
 
+    struct FailureGuard {
+        AudioCapturer* self;
+        bool armed = true;
+        ~FailureGuard() {
+            if (armed) {
+                self->CloseDevice();
+            }
+        }
+    } guard{this};
+
     if (!enumerator_) {
         HRESULT hr = CoCreateInstance(
             kCLSID_MMDeviceEnumerator,
@@ -196,6 +290,14 @@ bool AudioCapturer::OpenDefaultDevice() {
             std::fprintf(stderr, "[audio] CoCreateInstance(MMDeviceEnumerator) failed: 0x%08lx\n",
                          static_cast<unsigned long>(hr));
             return false;
+        }
+    }
+
+    if (!notify_client_) {
+        notify_client_ = new AudioEndpointNotifyClient();
+        if (FAILED(enumerator_->RegisterEndpointNotificationCallback(notify_client_))) {
+            notify_client_->Release();
+            notify_client_ = nullptr;
         }
     }
 
@@ -264,6 +366,9 @@ bool AudioCapturer::OpenDefaultDevice() {
                 src_rate_ = kTargetRate;
                 src_channels_ = kTargetChannels;
                 src_bits_ = 32;
+                src_valid_bits_ = 32;
+                src_block_align_ = desired.nBlockAlign;
+                src_channel_mask_ = 0;
                 src_is_float_ = true;
             } else {
                 if (!reactivate_client()) return false;
@@ -282,7 +387,12 @@ bool AudioCapturer::OpenDefaultDevice() {
             src_rate_ = kTargetRate;
             src_channels_ = kTargetChannels;
             src_bits_ = 32;
+            src_valid_bits_ = 32;
+            src_block_align_ = desired.nBlockAlign;
+            src_channel_mask_ = 0;
             src_is_float_ = true;
+        } else {
+            if (!reactivate_client()) return false;
         }
     }
 
@@ -293,10 +403,11 @@ bool AudioCapturer::OpenDefaultDevice() {
             std::fprintf(stderr, "[audio] GetMixFormat failed: 0x%08lx\n", static_cast<unsigned long>(hr));
             return false;
         }
-        if (!ParseWaveFormat(mix_fmt_, src_rate_, src_channels_, src_bits_, src_is_float_)) {
-            std::fprintf(stderr, "[audio] unsupported mix format tag=%u ch=%u bits=%u rate=%u\n",
+        if (!ParseWaveFormat(mix_fmt_, src_rate_, src_channels_, src_bits_,
+                             src_valid_bits_, src_block_align_, src_channel_mask_, src_is_float_)) {
+            std::fprintf(stderr, "[audio] unsupported mix format tag=%u ch=%u bits=%u align=%u rate=%u\n",
                          mix_fmt_->wFormatTag, mix_fmt_->nChannels, mix_fmt_->wBitsPerSample,
-                         static_cast<unsigned>(mix_fmt_->nSamplesPerSec));
+                         mix_fmt_->nBlockAlign, static_cast<unsigned>(mix_fmt_->nSamplesPerSec));
             return false;
         }
         hr = E_FAIL;
@@ -341,6 +452,7 @@ bool AudioCapturer::OpenDefaultDevice() {
         return false;
     }
     started_ = true;
+    guard.armed = false;
     return true;
 }
 
@@ -382,6 +494,8 @@ void AudioCapturer::RingCopyOut(float* dst, size_t count) const {
 }
 
 void AudioCapturer::PushStereoFloat(float l, float r) {
+    if (!std::isfinite(l)) l = 0.0f;
+    if (!std::isfinite(r)) r = 0.0f;
     if (l > 1.0f) l = 1.0f;
     else if (l < -1.0f) l = -1.0f;
     if (r > 1.0f) r = 1.0f;
@@ -418,21 +532,107 @@ void AudioCapturer::AppendConvertedFrame(const uint8_t* data, uint32_t frames, b
             PushStereoFloat(0.0f, 0.0f);
         }
     } else {
-        for (uint32_t i = 0; i < frames; ++i) {
-            float l = 0.0f, r = 0.0f;
-            const size_t base = static_cast<size_t>(i) * src_channels_;
+        auto read_sample = [&](const uint8_t* frame_ptr, uint16_t ch_idx) -> float {
             if (src_is_float_ && src_bits_ == 32) {
-                const auto* p = reinterpret_cast<const float*>(data) + base;
-                l = p[0];
-                r = (src_channels_ >= 2) ? p[1] : p[0];
-            } else if (!src_is_float_ && src_bits_ == 16) {
-                const auto* p = reinterpret_cast<const int16_t*>(data) + base;
-                l = static_cast<float>(p[0]) / 32768.0f;
-                r = (src_channels_ >= 2) ? (static_cast<float>(p[1]) / 32768.0f) : l;
-            } else if (!src_is_float_ && src_bits_ == 32) {
-                const auto* p = reinterpret_cast<const int32_t*>(data) + base;
-                l = static_cast<float>(p[0]) / 2147483648.0f;
-                r = (src_channels_ >= 2) ? (static_cast<float>(p[1]) / 2147483648.0f) : l;
+                float v = 0.0f;
+                std::memcpy(&v, frame_ptr + static_cast<size_t>(ch_idx) * 4, 4);
+                return v;
+            }
+            if (!src_is_float_ && src_bits_ == 16) {
+                int16_t v = 0;
+                std::memcpy(&v, frame_ptr + static_cast<size_t>(ch_idx) * 2, 2);
+                return static_cast<float>(v) / 32768.0f;
+            }
+            if (!src_is_float_ && src_bits_ == 24) {
+                const uint8_t* p = frame_ptr + static_cast<size_t>(ch_idx) * 3;
+                int32_t v = (static_cast<int32_t>(p[0]) << 8) |
+                            (static_cast<int32_t>(p[1]) << 16) |
+                            (static_cast<int32_t>(p[2]) << 24);
+                v >>= 8;
+                return static_cast<float>(v) / 8388608.0f;
+            }
+            if (!src_is_float_ && src_bits_ == 32) {
+                int32_t v = 0;
+                std::memcpy(&v, frame_ptr + static_cast<size_t>(ch_idx) * 4, 4);
+                return static_cast<float>(v) / 2147483648.0f;
+            }
+            return 0.0f;
+        };
+
+        constexpr float kInvSqrt2 = 0.70710678f;
+        const size_t stride = src_block_align_ > 0
+                                  ? static_cast<size_t>(src_block_align_)
+                                  : static_cast<size_t>(src_channels_) * (src_bits_ / 8);
+
+        for (uint32_t i = 0; i < frames; ++i) {
+            const uint8_t* fp = data + static_cast<size_t>(i) * stride;
+            float l = 0.0f, r = 0.0f;
+            if (src_channels_ == 1) {
+                l = r = read_sample(fp, 0);
+            } else if (src_channels_ == 2) {
+                l = read_sample(fp, 0);
+                r = read_sample(fp, 1);
+            } else if (src_channel_mask_ != 0) {
+                float wl = 0.0f, wr = 0.0f;
+                uint16_t ci = 0;
+                for (uint32_t bit = 0; bit < 32 && ci < src_channels_; ++bit) {
+                    const uint32_t mask = 1u << bit;
+                    if (!(src_channel_mask_ & mask)) continue;
+                    const float s = read_sample(fp, ci++);
+                    switch (mask) {
+                        case SPEAKER_FRONT_LEFT:
+                            l += s; wl += 1.0f; break;
+                        case SPEAKER_FRONT_RIGHT:
+                            r += s; wr += 1.0f; break;
+                        case SPEAKER_FRONT_CENTER:
+                            l += s * kInvSqrt2; r += s * kInvSqrt2;
+                            wl += kInvSqrt2; wr += kInvSqrt2;
+                            break;
+                        case SPEAKER_BACK_LEFT:
+                        case SPEAKER_SIDE_LEFT:
+                        case SPEAKER_FRONT_LEFT_OF_CENTER:
+                            l += s * kInvSqrt2; wl += kInvSqrt2; break;
+                        case SPEAKER_BACK_RIGHT:
+                        case SPEAKER_SIDE_RIGHT:
+                        case SPEAKER_FRONT_RIGHT_OF_CENTER:
+                            r += s * kInvSqrt2; wr += kInvSqrt2; break;
+                        case SPEAKER_BACK_CENTER:
+                            l += s * 0.5f; r += s * 0.5f;
+                            wl += 0.5f; wr += 0.5f;
+                            break;
+                        case SPEAKER_LOW_FREQUENCY:
+                        default:
+                            break;
+                    }
+                }
+                const float norm = std::max({1.0f, wl, wr});
+                l /= norm;
+                r /= norm;
+            } else if (src_channels_ == 6) {
+                // Standard 5.1 layout: FL, FR, FC, LFE, BL, BR
+                const float fl = read_sample(fp, 0);
+                const float fr = read_sample(fp, 1);
+                const float fc = read_sample(fp, 2);
+                const float bl = read_sample(fp, 4);
+                const float br = read_sample(fp, 5);
+                const float norm = 1.0f + kInvSqrt2 + kInvSqrt2;
+                l = (fl + fc * kInvSqrt2 + bl * kInvSqrt2) / norm;
+                r = (fr + fc * kInvSqrt2 + br * kInvSqrt2) / norm;
+            } else if (src_channels_ == 8) {
+                // Standard 7.1 layout: FL, FR, FC, LFE, BL, BR, SL, SR
+                const float fl = read_sample(fp, 0);
+                const float fr = read_sample(fp, 1);
+                const float fc = read_sample(fp, 2);
+                const float bl = read_sample(fp, 4);
+                const float br = read_sample(fp, 5);
+                const float sl = read_sample(fp, 6);
+                const float sr = read_sample(fp, 7);
+                const float norm = 1.0f + kInvSqrt2 * 3.0f;
+                l = (fl + fc * kInvSqrt2 + bl * kInvSqrt2 + sl * kInvSqrt2) / norm;
+                r = (fr + fc * kInvSqrt2 + br * kInvSqrt2 + sr * kInvSqrt2) / norm;
+            } else {
+                l = read_sample(fp, 0);
+                r = read_sample(fp, 1);
             }
             PushStereoFloat(l, r);
         }
@@ -447,6 +647,11 @@ void AudioCapturer::AppendConvertedFrame(const uint8_t* data, uint32_t frames, b
 }
 
 void AudioCapturer::DrainDeviceSamples() {
+    if (notify_client_ && notify_client_->ConsumeDefaultDeviceChanged()) {
+        std::fprintf(stderr, "[audio] default render device changed, reopening\n");
+        OpenDefaultDevice();
+        return;
+    }
     if (!capture_) return;
 
     UINT32 packet_len = 0;
@@ -496,6 +701,9 @@ int AudioCapturer::NextPacket(uint8_t* out_buf, int max_len, int* out_duration_m
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
     while (ring_count_ < kFrameFloats) {
         DrainDeviceSamples();
+        if (!capture_) {
+            return 0;
+        }
         if (ring_count_ >= kFrameFloats) break;
         auto now = std::chrono::steady_clock::now();
         if (now >= deadline) {

@@ -15,6 +15,7 @@ import android.util.Base64
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.webkit.JavascriptInterface
+import android.webkit.MimeTypeMap
 import android.webkit.WebView
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
@@ -23,22 +24,36 @@ import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 private const val NATIVE_DOWNLOAD_BUFFER_BYTES = 256 * 1024
+private const val MAX_CONCURRENT_DOWNLOADS = 8
+private const val MAX_MANIFEST_BYTES = 4L * 1024L * 1024L
+private const val MAX_APK_BYTES = 256L * 1024L * 1024L
+private const val PENDING_INSTALL_TTL_MS = 10L * 60L * 1000L
+private const val PREFS_NAME = "plumedesk_updater"
+private const val KEY_PENDING_INSTALL = "pending_install_after_perm"
+private const val KEY_PENDING_SHA256 = "pending_expected_sha256"
+private const val KEY_PENDING_TS = "pending_install_ts"
 
 private data class NativeDownloadSession(
     val id: String,
@@ -48,9 +63,11 @@ private data class NativeDownloadSession(
     val digest: MessageDigest,
     val executor: ExecutorService,
     val inFlight: Semaphore = Semaphore(8),
+    val ioLock: Any = Any(),
     val cancelled: AtomicBoolean = AtomicBoolean(false),
     val failed: AtomicBoolean = AtomicBoolean(false),
     val failError: AtomicReference<String?> = AtomicReference(null),
+    var closed: Boolean = false,
     var written: Long = 0L,
 )
 
@@ -60,6 +77,7 @@ class PlumeBridge(
     private val trustedHosts: ConcurrentHashMap.KeySetView<String, Boolean>,
 ) {
     private val updating = AtomicBoolean(false)
+    private val disposed = AtomicBoolean(false)
     @Volatile
     private var lastUpdateStage = "downloading"
     @Volatile
@@ -74,7 +92,100 @@ class PlumeBridge(
     private var lastTargetVersion = ""
     private val sha256Regex = Regex("^[a-fA-F0-9]{64}$")
     private val safeIdRegex = Regex("^[A-Za-z0-9_-]{1,64}$")
+    private val downloadsLock = Any()
     private val downloads = ConcurrentHashMap<String, NativeDownloadSession>()
+    private val activeConnections = ConcurrentHashMap.newKeySet<HttpURLConnection>()
+    private val ioThreadSeq = AtomicInteger(1)
+    private val manifestThreadSeq = AtomicInteger(1)
+    private val ioExecutor: ExecutorService = Executors.newFixedThreadPool(6) { r ->
+        Thread(r, "plume-bridge-io-${ioThreadSeq.getAndIncrement()}").apply { isDaemon = true }
+    }
+    private val manifestExecutor: ExecutorService = Executors.newFixedThreadPool(4) { r ->
+        Thread(r, "plume-manifest-race-${manifestThreadSeq.getAndIncrement()}").apply { isDaemon = true }
+    }
+
+    init {
+        loadPendingInstallState()
+        submitIO {
+            try {
+                val dlDir = File(activity.cacheDir, "downloads")
+                if (dlDir.isDirectory) {
+                    dlDir.listFiles { f -> f.isFile && f.name.endsWith(".part") }?.forEach {
+                        try { it.delete() } catch (_: Exception) {}
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun submitIO(task: () -> Unit): Boolean {
+        if (disposed.get()) return false
+        return try {
+            ioExecutor.execute(task)
+            true
+        } catch (_: RejectedExecutionException) {
+            false
+        }
+    }
+
+    private fun savePendingInstallState(pending: Boolean, sha256: String) {
+        pendingInstallAfterPermission = pending
+        pendingExpectedSha256 = if (pending) sha256 else ""
+        try {
+            val prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            if (pending) {
+                prefs.edit()
+                    .putBoolean(KEY_PENDING_INSTALL, true)
+                    .putString(KEY_PENDING_SHA256, sha256)
+                    .putLong(KEY_PENDING_TS, System.currentTimeMillis())
+                    .apply()
+            } else {
+                prefs.edit()
+                    .remove(KEY_PENDING_INSTALL)
+                    .remove(KEY_PENDING_SHA256)
+                    .remove(KEY_PENDING_TS)
+                    .apply()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun loadPendingInstallState() {
+        try {
+            val prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val pending = prefs.getBoolean(KEY_PENDING_INSTALL, false)
+            val sha = prefs.getString(KEY_PENDING_SHA256, "")?.trim()?.lowercase(Locale.ROOT) ?: ""
+            val ts = prefs.getLong(KEY_PENDING_TS, 0L)
+            val age = System.currentTimeMillis() - ts
+            if (pending && sha256Regex.matches(sha) && age in 0..PENDING_INSTALL_TTL_MS) {
+                pendingInstallAfterPermission = true
+                pendingExpectedSha256 = sha
+            } else {
+                savePendingInstallState(false, "")
+            }
+        } catch (_: Exception) {
+            pendingInstallAfterPermission = false
+            pendingExpectedSha256 = ""
+        }
+    }
+
+    private fun readBoundedUtf8(input: InputStream, maxBytes: Long): String {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n == -1) break
+            if (n == 0) continue
+            total += n
+            if (total > maxBytes) {
+                throw IOException("响应体积超出限制")
+            }
+            out.write(buf, 0, n)
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
 
     @JavascriptInterface
     fun getVersion(): String = BuildConfig.VERSION_NAME
@@ -169,9 +280,21 @@ class PlumeBridge(
         }
     }
 
+    private fun disconnectAndUntrack(conn: HttpURLConnection?) {
+        if (conn == null) return
+        activeConnections.remove(conn)
+        try {
+            conn.disconnect()
+        } catch (_: Exception) {
+        }
+    }
+
     private fun openHttpsConnection(rawUrl: String, connTimeoutMs: Int = 15000, readTimeoutMs: Int = 60000): HttpURLConnection {
         var current = rawUrl.trim()
         for (hop in 0 until 6) {
+            if (disposed.get()) {
+                throw IOException("已取消")
+            }
             val u = URL(current)
             if (!u.protocol.equals("https", true)) {
                 throw SecurityException("更新包下载地址必须使用 HTTPS 协议")
@@ -182,19 +305,25 @@ class PlumeBridge(
                 instanceFollowRedirects = false
                 setRequestProperty("User-Agent", "PlumeDesk-Android-Updater")
             }
-            val code = conn.responseCode
+            activeConnections.add(conn)
+            val code = try {
+                conn.responseCode
+            } catch (e: Exception) {
+                disconnectAndUntrack(conn)
+                throw e
+            }
             if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                 val loc = conn.getHeaderField("Location")
-                conn.disconnect()
+                disconnectAndUntrack(conn)
                 if (loc.isNullOrBlank()) {
-                    throw java.io.IOException("重定向缺少 Location 头")
+                    throw IOException("重定向缺少 Location 头")
                 }
                 current = URL(u, loc).toString()
                 continue
             }
             return conn
         }
-        throw java.io.IOException("重定向次数过多")
+        throw IOException("重定向次数过多")
     }
 
     private fun fetchSingleManifest(rawUrl: String): String {
@@ -205,16 +334,19 @@ class PlumeBridge(
             conn = openHttpsConnection(withTs, connTimeoutMs = 8000, readTimeoutMs = 10000)
             val status = conn.responseCode
             if (status != HttpURLConnection.HTTP_OK) {
-                throw java.io.IOException("HTTP $status")
+                throw IOException("HTTP $status")
             }
-            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            if (conn.contentLengthLong > MAX_MANIFEST_BYTES) {
+                throw IOException("更新清单体积超出限制")
+            }
+            val text = conn.inputStream.use { readBoundedUtf8(it, MAX_MANIFEST_BYTES) }
             val parsed = JSONObject(text)
             if (parsed.optString("version").isBlank()) {
-                throw java.io.IOException("更新清单缺少 version 字段")
+                throw IOException("更新清单缺少 version 字段")
             }
             return text
         } finally {
-            try { conn?.disconnect() } catch (_: Exception) {}
+            disconnectAndUntrack(conn)
         }
     }
 
@@ -239,23 +371,29 @@ class PlumeBridge(
             val winner = AtomicReference<Pair<String, String>?>(null)
             val lastErr = AtomicReference<String>("无法拉取更新清单")
             val latch = CountDownLatch(1)
-            val remaining = java.util.concurrent.atomic.AtomicInteger(raceList.size)
+            val remaining = AtomicInteger(raceList.size)
 
             for (u in raceList) {
-                Thread({
-                    try {
-                        val body = fetchSingleManifest(u)
-                        if (winner.compareAndSet(null, Pair(body, u))) {
-                            latch.countDown()
-                        }
-                    } catch (e: Exception) {
-                        lastErr.set(e.message ?: "网络请求失败")
-                    } finally {
-                        if (remaining.decrementAndGet() == 0) {
-                            latch.countDown()
+                try {
+                    manifestExecutor.execute {
+                        try {
+                            val body = fetchSingleManifest(u)
+                            if (winner.compareAndSet(null, Pair(body, u))) {
+                                latch.countDown()
+                            }
+                        } catch (e: Exception) {
+                            lastErr.set(e.message ?: "网络请求失败")
+                        } finally {
+                            if (remaining.decrementAndGet() == 0) {
+                                latch.countDown()
+                            }
                         }
                     }
-                }, "plume-manifest-race").start()
+                } catch (_: RejectedExecutionException) {
+                    if (remaining.decrementAndGet() == 0) {
+                        latch.countDown()
+                    }
+                }
             }
             latch.await(12, TimeUnit.SECONDS)
             winner.get()?.let { (body, usedUrl) ->
@@ -264,6 +402,7 @@ class PlumeBridge(
 
             // Sequentially try remaining mirror candidates.
             for (i in raceList.size until urls.size) {
+                if (disposed.get()) break
                 try {
                     val body = fetchSingleManifest(urls[i])
                     return JSONObject().put("ok", true).put("body", body).put("usedUrl", urls[i]).toString()
@@ -279,7 +418,7 @@ class PlumeBridge(
 
     @JavascriptInterface
     fun fetchUpdateManifestAsync(reqId: String, urlsJson: String) {
-        Thread({
+        submitIO {
             val resultJson = fetchUpdateManifest(urlsJson)
             val js = "window.__plumeOnManifestResult && window.__plumeOnManifestResult(${JSONObject.quote(reqId)}, ${JSONObject.quote(resultJson)});"
             activity.runOnUiThread {
@@ -289,12 +428,17 @@ class PlumeBridge(
                 } catch (_: Exception) {
                 }
             }
-        }, "plume-manifest-async").start()
+        }
     }
 
     private fun updateApkFile(): File {
         val updDir = File(activity.cacheDir, "updates").apply { mkdirs() }
         return File(updDir, "plumedesk-update.apk")
+    }
+
+    private fun updateApkPartFile(): File {
+        val updDir = File(activity.cacheDir, "updates").apply { mkdirs() }
+        return File(updDir, "plumedesk-update.apk.part")
     }
 
     private fun updateShaFile(): File {
@@ -308,6 +452,7 @@ class PlumeBridge(
     }
 
     private fun clearCachedUpdateFiles() {
+        try { updateApkPartFile().delete() } catch (_: Exception) {}
         try { updateApkFile().delete() } catch (_: Exception) {}
         try { updateShaFile().delete() } catch (_: Exception) {}
         try { updateMetaFile().delete() } catch (_: Exception) {}
@@ -368,8 +513,7 @@ class PlumeBridge(
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
                     !activity.packageManager.canRequestPackageInstalls()
                 ) {
-                    pendingInstallAfterPermission = true
-                    pendingExpectedSha256 = expectedSha256
+                    savePendingInstallState(true, expectedSha256)
                     val permIntent = Intent(
                         Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                         Uri.parse("package:${activity.packageName}"),
@@ -378,7 +522,7 @@ class PlumeBridge(
                     emitProgress("need_permission", 98, "请开启「安装未知应用」权限，返回后将自动安装或点击「立即安装」")
                     return@runOnUiThread
                 }
-                pendingInstallAfterPermission = false
+                savePendingInstallState(false, "")
                 val uri = FileProvider.getUriForFile(
                     activity,
                     "${activity.packageName}.fileprovider",
@@ -398,14 +542,19 @@ class PlumeBridge(
     }
 
     fun onActivityResume() {
-        pruneInstalledUpdateCache()
+        submitIO { pruneInstalledUpdateCache() }
+        loadPendingInstallState()
         if (!pendingInstallAfterPermission) return
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
             activity.packageManager.canRequestPackageInstalls()
         ) {
             val sha = pendingExpectedSha256
-            pendingInstallAfterPermission = false
-            installDownloadedAPK(sha)
+            savePendingInstallState(false, "")
+            if (sha256Regex.matches(sha)) {
+                installDownloadedAPK(sha)
+            } else {
+                emitProgress("error", 0, "缺少有效的 SHA-256 校验值，请重新下载")
+            }
         } else {
             emitProgress("need_permission", 98, "尚未开启「安装未知应用」权限，请点击「立即安装」前往授权")
         }
@@ -418,27 +567,29 @@ class PlumeBridge(
 
     @JavascriptInterface
     fun installDownloadedAPK(expectedSha256: String) {
-        Thread({
+        submitIO {
             try {
                 val apkFile = updateApkFile()
                 if (!apkFile.exists() || apkFile.length() <= 0L) {
                     emitProgress("error", 0, "未找到已下载的安装包，请重新下载")
-                    return@Thread
+                    return@submitIO
                 }
-                val exp = expectedSha256.trim().lowercase()
-                if (exp.isNotEmpty()) {
-                    if (!sha256Regex.matches(exp) || computeFileSha256(apkFile) != exp) {
-                        apkFile.delete()
-                        updateShaFile().delete()
-                        emitProgress("error", 0, "本地安装包校验不一致，请重新下载")
-                        return@Thread
-                    }
+                val exp = expectedSha256.trim().lowercase(Locale.ROOT)
+                if (!sha256Regex.matches(exp)) {
+                    emitProgress("error", 0, "缺少有效的 SHA-256 校验值，已拒绝安装")
+                    return@submitIO
+                }
+                if (computeFileSha256(apkFile) != exp) {
+                    apkFile.delete()
+                    updateShaFile().delete()
+                    emitProgress("error", 0, "本地安装包校验不一致，请重新下载")
+                    return@submitIO
                 }
                 launchApkInstaller(apkFile, exp)
             } catch (e: Exception) {
                 emitProgress("error", 0, "调起安装器失败: ${e.message ?: "未知错误"}")
             }
-        }, "plume-apk-installer").start()
+        }
     }
 
     @JavascriptInterface
@@ -466,7 +617,7 @@ class PlumeBridge(
             emitProgress("error", 0, "更新包地址列表无效")
             return
         }
-        val exp = expectedSha256.trim().lowercase()
+        val exp = expectedSha256.trim().lowercase(Locale.ROOT)
         if (urls.isEmpty()) {
             emitProgress("error", 0, "更新包下载地址必须使用 HTTPS 协议")
             return
@@ -480,24 +631,29 @@ class PlumeBridge(
             return
         }
 
-        Thread({
+        val scheduled = submitIO {
             try {
                 val apkFile = updateApkFile()
+                val partFile = updateApkPartFile()
                 val shaFile = updateShaFile()
                 if (hasVerifiedCachedApkFast(exp) && computeFileSha256(apkFile) == exp) {
                     emitProgress("applying", 98, "检测到已下载安装包，正在调起安装...")
                     launchApkInstaller(apkFile, exp)
-                    return@Thread
+                    return@submitIO
                 }
                 emitProgress("downloading", 0, "正在连接更新源...")
                 var success = false
                 var lastErr = "下载失败"
 
                 for ((idx, cleanUrl) in urls.withIndex()) {
+                    if (disposed.get()) {
+                        lastErr = "下载已取消"
+                        break
+                    }
                     var conn: HttpURLConnection? = null
                     try {
                         emitProgress("downloading", 0, "正在连接更新源 (${idx + 1}/${urls.size})...")
-                        if (apkFile.exists()) apkFile.delete()
+                        if (partFile.exists()) partFile.delete()
                         conn = openHttpsConnection(cleanUrl)
                         val status = conn.responseCode
                         if (status != HttpURLConnection.HTTP_OK) {
@@ -505,21 +661,33 @@ class PlumeBridge(
                             continue
                         }
                         val total = conn.contentLengthLong
+                        if (total > MAX_APK_BYTES) {
+                            lastErr = "安装包体积超出限制"
+                            continue
+                        }
                         val digest = MessageDigest.getInstance("SHA-256")
                         var downloaded = 0L
                         var lastPct = -1
                         var lastEmitTs = 0L
+                        var sizeExceeded = false
 
                         conn.inputStream.use { input ->
-                            FileOutputStream(apkFile).use { output ->
+                            FileOutputStream(partFile).use { output ->
                                 val buf = ByteArray(32 * 1024)
                                 while (true) {
+                                    if (disposed.get()) {
+                                        throw IOException("下载已取消")
+                                    }
                                     val n = input.read(buf)
                                     if (n == -1) break
                                     if (n == 0) continue
+                                    downloaded += n
+                                    if (downloaded > MAX_APK_BYTES) {
+                                        sizeExceeded = true
+                                        break
+                                    }
                                     output.write(buf, 0, n)
                                     digest.update(buf, 0, n)
-                                    downloaded += n
                                     val nowTs = System.currentTimeMillis()
                                     if (total > 0) {
                                         val pct = ((downloaded * 90) / total).toInt().coerceIn(0, 90)
@@ -539,14 +707,26 @@ class PlumeBridge(
                                 }
                             }
                         }
+                        if (sizeExceeded) {
+                            partFile.delete()
+                            lastErr = "安装包体积超出限制"
+                            continue
+                        }
 
                         emitProgress("verifying", 94, "正在校验 SHA-256...")
                         val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
                         if (actualSha != exp) {
-                            apkFile.delete()
-                            shaFile.delete()
+                            partFile.delete()
                             lastErr = "SHA-256 校验失败，已取消安装"
                             continue
+                        }
+                        if (!partFile.renameTo(apkFile)) {
+                            apkFile.delete()
+                            if (!partFile.renameTo(apkFile)) {
+                                partFile.delete()
+                                lastErr = "保存安装包失败"
+                                continue
+                            }
                         }
                         try {
                             shaFile.writeText(exp, Charsets.UTF_8)
@@ -559,18 +739,16 @@ class PlumeBridge(
                         success = true
                         break
                     } catch (e: Exception) {
+                        try { partFile.delete() } catch (_: Exception) {}
                         lastErr = "下载失败: ${e.message ?: "未知错误"}"
                     } finally {
-                        try {
-                            conn?.disconnect()
-                        } catch (_: Exception) {
-                        }
+                        disconnectAndUntrack(conn)
                     }
                 }
 
                 if (!success) {
                     emitProgress("error", 0, lastErr)
-                    return@Thread
+                    return@submitIO
                 }
 
                 emitProgress("applying", 98, "正在调起系统安装器...")
@@ -580,7 +758,19 @@ class PlumeBridge(
             } finally {
                 updating.set(false)
             }
-        }, "plume-apk-updater").start()
+        }
+        if (!scheduled) {
+            updating.set(false)
+        }
+    }
+
+    private fun guessMimeType(filename: String): String {
+        val ext = filename.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        if (ext.isNotEmpty()) {
+            val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            if (!mime.isNullOrBlank()) return mime
+        }
+        return "application/octet-stream"
     }
 
     private fun sanitizeFilename(raw: String): String {
@@ -589,28 +779,42 @@ class PlumeBridge(
         return if (cleaned.isEmpty()) "download.bin" else cleaned.take(180)
     }
 
+    private fun closeSessionStreamSafely(sess: NativeDownloadSession) {
+        synchronized(sess.ioLock) {
+            if (!sess.closed) {
+                sess.closed = true
+                try { sess.out.close() } catch (_: Exception) {}
+            }
+        }
+    }
+
     @JavascriptInterface
     fun startFileSave(id: String, filename: String): Boolean {
-        if (!safeIdRegex.matches(id)) return false
+        if (disposed.get() || !safeIdRegex.matches(id)) return false
         return try {
             cancelFileSave(id)
-            val dir = File(activity.cacheDir, "downloads").apply { mkdirs() }
-            val tempFile = File(dir, "$id.part")
-            if (tempFile.exists()) tempFile.delete()
-            val cleanName = sanitizeFilename(filename)
-            val exec = Executors.newSingleThreadExecutor { runnable ->
-                Thread(runnable, "plume-dl-$id").apply { isDaemon = true }
+            synchronized(downloadsLock) {
+                if (downloads.size >= MAX_CONCURRENT_DOWNLOADS) {
+                    return false
+                }
+                val dir = File(activity.cacheDir, "downloads").apply { mkdirs() }
+                val tempFile = File(dir, "$id.part")
+                if (tempFile.exists()) tempFile.delete()
+                val cleanName = sanitizeFilename(filename)
+                val exec = Executors.newSingleThreadExecutor { runnable ->
+                    Thread(runnable, "plume-dl-$id").apply { isDaemon = true }
+                }
+                val sess = NativeDownloadSession(
+                    id = id,
+                    filename = cleanName,
+                    tempFile = tempFile,
+                    out = BufferedOutputStream(FileOutputStream(tempFile), NATIVE_DOWNLOAD_BUFFER_BYTES),
+                    digest = MessageDigest.getInstance("SHA-256"),
+                    executor = exec,
+                )
+                downloads[id] = sess
+                true
             }
-            val sess = NativeDownloadSession(
-                id = id,
-                filename = cleanName,
-                tempFile = tempFile,
-                out = BufferedOutputStream(FileOutputStream(tempFile), NATIVE_DOWNLOAD_BUFFER_BYTES),
-                digest = MessageDigest.getInstance("SHA-256"),
-                executor = exec,
-            )
-            downloads[id] = sess
-            true
         } catch (_: Exception) {
             false
         }
@@ -620,37 +824,53 @@ class PlumeBridge(
     fun writeFileChunk(id: String, base64Chunk: String): Boolean {
         val sess = downloads[id] ?: return false
         if (sess.cancelled.get() || sess.failed.get()) return false
+        var acquired = false
         return try {
             val bytes = Base64.decode(base64Chunk, Base64.DEFAULT)
             if (sess.cancelled.get() || sess.failed.get()) return false
             sess.inFlight.acquire()
+            acquired = true
             if (sess.cancelled.get() || sess.failed.get()) {
                 sess.inFlight.release()
+                acquired = false
                 return false
             }
-            sess.executor.execute {
-                try {
-                    if (!sess.cancelled.get() && !sess.failed.get()) {
-                        sess.out.write(bytes)
-                        sess.digest.update(bytes)
-                        sess.written += bytes.size
+            try {
+                sess.executor.execute {
+                    try {
+                        synchronized(sess.ioLock) {
+                            if (!sess.cancelled.get() && !sess.failed.get() && !sess.closed) {
+                                sess.out.write(bytes)
+                                sess.digest.update(bytes)
+                                sess.written += bytes.size
+                            }
+                        }
+                    } catch (e: Exception) {
+                        sess.failError.compareAndSet(null, e.message ?: "写入失败")
+                        sess.failed.set(true)
+                    } finally {
+                        sess.inFlight.release()
                     }
-                } catch (e: Exception) {
-                    sess.failError.compareAndSet(null, e.message ?: "写入失败")
-                    sess.failed.set(true)
-                } finally {
-                    sess.inFlight.release()
                 }
+                true
+            } catch (_: Exception) {
+                if (acquired) {
+                    sess.inFlight.release()
+                    acquired = false
+                }
+                cancelFileSave(id)
+                false
             }
-            true
         } catch (_: Exception) {
+            if (acquired) {
+                sess.inFlight.release()
+            }
             cancelFileSave(id)
             false
         }
     }
 
-    @JavascriptInterface
-    fun finishFileSave(id: String, expectedSize: Long, expectedSha256: String): String {
+    private fun finishFileSaveInternal(id: String, expectedSize: Long, expectedSha256: String): String {
         val sess = downloads.remove(id)
             ?: return JSONObject().put("ok", false).put("error", "下载会话不存在").toString()
         return try {
@@ -659,51 +879,58 @@ class PlumeBridge(
             if (!drained) {
                 sess.cancelled.set(true)
                 sess.executor.shutdownNow()
-                try { sess.out.close() } catch (_: Exception) {}
+                sess.executor.awaitTermination(2, TimeUnit.SECONDS)
+                closeSessionStreamSafely(sess)
                 try { sess.tempFile.delete() } catch (_: Exception) {}
                 return JSONObject().put("ok", false).put("error", "写入磁盘超时").toString()
             }
-            val written: Long
-            val actualSha: String
             if (sess.cancelled.get()) {
-                try { sess.out.close() } catch (_: Exception) {}
+                closeSessionStreamSafely(sess)
                 try { sess.tempFile.delete() } catch (_: Exception) {}
                 return JSONObject().put("ok", false).put("error", "已取消").toString()
             }
             if (sess.failed.get()) {
-                try { sess.out.close() } catch (_: Exception) {}
+                closeSessionStreamSafely(sess)
                 try { sess.tempFile.delete() } catch (_: Exception) {}
                 return JSONObject().put("ok", false).put("error", sess.failError.get() ?: "写入失败").toString()
             }
-            sess.out.flush()
-            sess.out.close()
-            written = sess.written
-            actualSha = sess.digest.digest().joinToString("") { "%02x".format(it) }
+            val written: Long
+            val actualSha: String
+            synchronized(sess.ioLock) {
+                if (!sess.closed) {
+                    sess.out.flush()
+                    sess.out.close()
+                    sess.closed = true
+                }
+                written = sess.written
+                actualSha = sess.digest.digest().joinToString("") { "%02x".format(it) }
+            }
             if (expectedSize > 0 && written != expectedSize) {
                 sess.tempFile.delete()
                 return JSONObject().put("ok", false).put("error", "下载文件大小校验失败").toString()
             }
-            val expSha = expectedSha256.trim().lowercase()
+            val expSha = expectedSha256.trim().lowercase(Locale.ROOT)
             if (expSha.isNotEmpty() && actualSha != expSha) {
                 sess.tempFile.delete()
                 return JSONObject().put("ok", false).put("error", "下载文件 SHA-256 校验失败").toString()
             }
 
             val savedLabel = "Downloads/PlumeDesk/${sess.filename}"
+            val mimeType = guessMimeType(sess.filename)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val resolver = activity.contentResolver
                 val values = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, sess.filename)
-                    put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+                    put(MediaStore.Downloads.MIME_TYPE, mimeType)
                     put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/PlumeDesk")
                     put(MediaStore.Downloads.IS_PENDING, 1)
                 }
                 val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    ?: throw java.io.IOException("无法创建 MediaStore 下载条目")
+                    ?: throw IOException("无法创建 MediaStore 下载条目")
                 try {
                     resolver.openOutputStream(uri)?.use { dst ->
                         FileInputStream(sess.tempFile).use { src -> src.copyTo(dst, NATIVE_DOWNLOAD_BUFFER_BYTES) }
-                    } ?: throw java.io.IOException("无法打开下载输出流")
+                    } ?: throw IOException("无法打开下载输出流")
                     val doneVals = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
                     resolver.update(uri, doneVals, null, null)
                 } catch (e: Exception) {
@@ -727,9 +954,40 @@ class PlumeBridge(
             sess.tempFile.delete()
             JSONObject().put("ok", true).put("path", savedLabel).put("size", written).toString()
         } catch (e: Exception) {
-            try { sess.out.close() } catch (_: Exception) {}
+            closeSessionStreamSafely(sess)
             try { sess.tempFile.delete() } catch (_: Exception) {}
             JSONObject().put("ok", false).put("error", e.message ?: "保存失败").toString()
+        }
+    }
+
+    @JavascriptInterface
+    fun finishFileSave(id: String, expectedSize: Long, expectedSha256: String): String {
+        return finishFileSaveInternal(id, expectedSize, expectedSha256)
+    }
+
+    @JavascriptInterface
+    fun finishFileSaveAsync(reqId: String, id: String, expectedSize: Long, expectedSha256: String) {
+        val scheduled = submitIO {
+            val resultJson = finishFileSaveInternal(id, expectedSize, expectedSha256)
+            val js = "window.__plumeOnFileSaveResult && window.__plumeOnFileSaveResult(${JSONObject.quote(reqId)}, ${JSONObject.quote(resultJson)});"
+            activity.runOnUiThread {
+                if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                try {
+                    webView.evaluateJavascript(js, null)
+                } catch (_: Exception) {
+                }
+            }
+        }
+        if (!scheduled) {
+            val errJson = JSONObject().put("ok", false).put("error", "保存任务已取消").toString()
+            val js = "window.__plumeOnFileSaveResult && window.__plumeOnFileSaveResult(${JSONObject.quote(reqId)}, ${JSONObject.quote(errJson)});"
+            activity.runOnUiThread {
+                if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                try {
+                    webView.evaluateJavascript(js, null)
+                } catch (_: Exception) {
+                }
+            }
         }
     }
 
@@ -738,22 +996,32 @@ class PlumeBridge(
         val sess = downloads.remove(id) ?: return
         sess.cancelled.set(true)
         sess.executor.shutdown()
+        var terminated = false
         try {
-            if (!sess.executor.awaitTermination(2, TimeUnit.SECONDS)) {
+            terminated = sess.executor.awaitTermination(5, TimeUnit.SECONDS)
+            if (!terminated) {
                 sess.executor.shutdownNow()
+                terminated = sess.executor.awaitTermination(2, TimeUnit.SECONDS)
             }
         } catch (_: InterruptedException) {
             sess.executor.shutdownNow()
             Thread.currentThread().interrupt()
         }
-        try { sess.out.close() } catch (_: Exception) {}
+        closeSessionStreamSafely(sess)
         try { sess.tempFile.delete() } catch (_: Exception) {}
     }
 
     fun cleanup() {
+        disposed.set(true)
+        for (conn in activeConnections.toList()) {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
+        activeConnections.clear()
         for (id in downloads.keys.toList()) {
             cancelFileSave(id)
         }
+        manifestExecutor.shutdownNow()
+        ioExecutor.shutdownNow()
     }
 
     private fun formatMB(bytes: Long): String {
