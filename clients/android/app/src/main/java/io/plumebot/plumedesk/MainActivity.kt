@@ -283,6 +283,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (::bridge.isInitialized) {
+            bridge.onActivityResume()
+        }
         if (::webView.isInitialized) {
             webView.evaluateJavascript(
                 "window.__plumeOnAppResume && window.__plumeOnAppResume();",

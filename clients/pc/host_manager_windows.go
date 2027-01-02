@@ -184,49 +184,9 @@ func isHostServiceRunning() bool {
 	return running
 }
 
-func readLastServiceLogLine() string {
-	candidates := []string{}
-	if pd := strings.TrimSpace(os.Getenv("ProgramData")); pd != "" {
-		candidates = append(candidates, filepath.Join(pd, "PlumeDesk", "host-service.log"))
-	}
-	candidates = append(candidates, filepath.Join(os.TempDir(), "PlumeDesk-host-service.log"))
-
-	for _, p := range candidates {
-		f, err := os.Open(p)
-		if err != nil {
-			continue
-		}
-		info, err := f.Stat()
-		if err != nil || info.Size() == 0 {
-			_ = f.Close()
-			continue
-		}
-		const maxTail = int64(4096)
-		off := int64(0)
-		if info.Size() > maxTail {
-			off = info.Size() - maxTail
-		}
-		buf := make([]byte, info.Size()-off)
-		n, _ := f.ReadAt(buf, off)
-		_ = f.Close()
-		if n <= 0 {
-			continue
-		}
-		lines := strings.Split(strings.TrimSpace(string(buf[:n])), "\n")
-		for i := len(lines) - 1; i >= 0; i-- {
-			line := strings.TrimSpace(lines[i])
-			if line != "" {
-				return line
-			}
-		}
-	}
-	return ""
-}
-
 func (m *hostManager) Status() LocalHostStatus {
 	svcInstalled, svcRunning := queryHostServiceState()
 	m.mu.Lock()
-	lastLog := m.lastLog
 	running := m.running
 	pid := m.pid
 	serverURL := m.serverURL
@@ -234,16 +194,13 @@ func (m *hostManager) Status() LocalHostStatus {
 	lastErr := m.lastErr
 	m.mu.Unlock()
 
+	lastLog := "未启动本机被控"
 	if !running && svcRunning {
-		lastLog = "无人值守服务运行中（SYSTEM + UIAccess · 支持锁屏解锁与任务管理器控制）"
-		if tail := readLastServiceLogLine(); tail != "" {
-			if len(tail) > 120 {
-				tail = tail[:120] + "..."
-			}
-			lastLog = lastLog + " · " + tail
-		}
+		lastLog = "无人值守服务运行中"
 	} else if !running && svcInstalled && !svcRunning {
-		lastLog = "无人值守服务已安装但未运行，请重新开启无人值守服务"
+		lastLog = "无人值守服务已暂停"
+	} else if running {
+		lastLog = "本机被控运行中"
 	}
 
 	return LocalHostStatus{
@@ -259,9 +216,19 @@ func (m *hostManager) Status() LocalHostStatus {
 }
 
 func (m *hostManager) Start(serverURL, hostToken, deviceName string, insecure bool) (LocalHostStatus, error) {
-	if isHostServiceRunning() {
+	svcInstalled, svcRunning := queryHostServiceState()
+	if svcRunning {
 		// Never spawn a competing user-mode host when the SYSTEM unattended service is active.
 		return m.Status(), nil
+	}
+	if svcInstalled {
+		hostExe, err := findHostExe()
+		if err != nil {
+			return m.Status(), err
+		}
+		err = shellExecuteRunAsWait(hostExe, "start-service")
+		m.emitStatus()
+		return m.Status(), err
 	}
 	m.mu.Lock()
 	if m.starting || (m.running && m.cmd != nil && m.cmd.Process != nil) {
@@ -322,7 +289,7 @@ func (m *hostManager) Start(serverURL, hostToken, deviceName string, insecure bo
 	m.serverURL = wsURL
 	m.deviceName = deviceName
 	m.lastErr = ""
-	m.lastLog = fmt.Sprintf("被控进程已启动 (PID %d) → %s", cmd.Process.Pid, wsURL)
+	m.lastLog = "本机被控运行中"
 	m.mu.Unlock()
 	m.emitStatus()
 
@@ -373,7 +340,7 @@ func (m *hostManager) Start(serverURL, hostToken, deviceName string, insecure bo
 	return m.Status(), nil
 }
 
-func (m *hostManager) Stop() (LocalHostStatus, error) {
+func (m *hostManager) stopUserProcess() {
 	m.mu.Lock()
 	cmd := m.cmd
 	waitDone := m.waitDone
@@ -381,12 +348,8 @@ func (m *hostManager) Stop() (LocalHostStatus, error) {
 	m.waitDone = nil
 	m.running = false
 	m.pid = 0
-	m.lastLog = "被控进程已停止"
+	m.lastLog = "未启动本机被控"
 	m.mu.Unlock()
-
-	if cmd == nil && isHostServiceRunning() {
-		return m.Status(), fmt.Errorf("无人值守服务正在运行，请关闭「无人值守服务」开关以停止被控")
-	}
 
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
@@ -397,6 +360,24 @@ func (m *hostManager) Stop() (LocalHostStatus, error) {
 			}
 		}
 	}
+}
+
+func (m *hostManager) Stop() (LocalHostStatus, error) {
+	m.mu.Lock()
+	hasUserProc := m.cmd != nil
+	m.mu.Unlock()
+
+	if !hasUserProc && isHostServiceRunning() {
+		hostExe, err := findHostExe()
+		if err != nil {
+			return m.Status(), err
+		}
+		err = shellExecuteRunAsWait(hostExe, "stop-service")
+		m.emitStatus()
+		return m.Status(), err
+	}
+
+	m.stopUserProcess()
 	m.emitStatus()
 	return m.Status(), nil
 }
@@ -508,7 +489,7 @@ func (m *hostManager) InstallService(serverURL, hostToken, deviceName string, in
 		return "", err
 	}
 	// Stop user-mode local host first to avoid duplicate agents competing for capture/signaling.
-	_, _ = m.Stop()
+	m.stopUserProcess()
 
 	tokFile := resolveServiceTokenPath()
 	if err := os.MkdirAll(filepath.Dir(tokFile), 0700); err != nil {

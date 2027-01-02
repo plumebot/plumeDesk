@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue';
-import { Download, RefreshCw, Server, Loader2 } from 'lucide-vue-next';
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue';
+import { Download, RefreshCw, Server, Loader2, PackageCheck } from 'lucide-vue-next';
 import {
   state,
   isAppUpdating,
@@ -20,6 +20,8 @@ import {
 import { checkForUpdates } from '@/core/updater';
 import {
   applyUpdate,
+  hasDownloadedUpdateAPK,
+  installDownloadedUpdateAPK,
   getAutoStart,
   setAutoStart,
   extractErrorMessage,
@@ -32,11 +34,31 @@ const emit = defineEmits<{
 const autoStartEnabled = ref(false);
 const updProgress = computed(() => state.updateProgress);
 const updating = isAppUpdating;
+const cachedApkReady = ref(false);
+
+function refreshCachedApkStatus() {
+  if (state.platform !== 'android') {
+    cachedApkReady.value = false;
+    return;
+  }
+  const sha = state.updateResult?.asset?.sha256 || '';
+  cachedApkReady.value = hasDownloadedUpdateAPK(sha);
+}
+
+const canInstallApk = computed(
+  () =>
+    state.platform === 'android' &&
+    !updating.value &&
+    (cachedApkReady.value ||
+      ['need_permission', 'ready_to_install', 'done'].includes(updProgress.value?.stage || '')),
+);
 
 const stageLabelMap: Record<string, string> = {
   downloading: '下载中',
   verifying: '校验中',
   applying: '安装中',
+  need_permission: '待授权',
+  ready_to_install: '可安装',
   done: '已完成',
   error: '失败',
   running: '更新中',
@@ -207,6 +229,15 @@ async function doCheckUpdate() {
   }
 }
 
+function doInstallDownloadedApk() {
+  if (updating.value) return;
+  const sha = state.updateResult?.asset?.sha256 || '';
+  const ok = installDownloadedUpdateAPK(sha);
+  if (!ok) {
+    void doApplyUpdate();
+  }
+}
+
 async function doApplyUpdate() {
   if (updating.value) return;
   const res = state.updateResult;
@@ -238,14 +269,32 @@ async function togglePCAutoStart(ev: Event) {
   }
 }
 
+function onResumeCheckApk() {
+  if (!document.hidden) {
+    refreshCachedApkStatus();
+  }
+}
+
+watch(
+  () => [state.updateResult?.asset?.sha256, state.updateProgress?.stage],
+  () => {
+    refreshCachedApkStatus();
+  },
+);
+
 onMounted(async () => {
   if (state.platform === 'pc') {
     autoStartEnabled.value = await getAutoStart();
   }
+  refreshCachedApkStatus();
+  window.addEventListener('focus', onResumeCheckApk);
+  document.addEventListener('visibilitychange', onResumeCheckApk);
   void loadServerUpdateStatus();
 });
 
 onBeforeUnmount(() => {
+  window.removeEventListener('focus', onResumeCheckApk);
+  document.removeEventListener('visibilitychange', onResumeCheckApk);
   stopServerPoll();
 });
 </script>
@@ -351,15 +400,32 @@ onBeforeUnmount(() => {
             {{ state.updateChecking ? '检查中...' : '检查更新' }}
           </button>
           <button
-            v-if="state.updateResult?.hasUpdate"
+            v-if="canInstallApk"
             class="btn primary"
+            type="button"
+            :disabled="updating || state.updateChecking"
+            @click="doInstallDownloadedApk"
+          >
+            <PackageCheck :size="13" />
+            立即安装
+          </button>
+          <button
+            v-if="state.updateResult?.hasUpdate"
+            class="btn"
+            :class="canInstallApk ? 'secondary' : 'primary'"
             type="button"
             :disabled="updating || state.updateChecking"
             @click="doApplyUpdate"
           >
             <Loader2 v-if="updating" :size="13" class="spin" />
             <Download v-else :size="13" />
-            {{ updating ? `${stageBadge(updProgress?.stage)} ${updProgress?.percent ? `${updProgress.percent}%` : '...'}` : `升级至 ${state.updateResult.latestVersion}` }}
+            {{
+              updating
+                ? `${stageBadge(updProgress?.stage)} ${updProgress?.percent ? `${updProgress.percent}%` : '...'}`
+                : canInstallApk
+                  ? '重新下载'
+                  : `升级至 ${state.updateResult.latestVersion}`
+            }}
           </button>
         </div>
 
@@ -383,13 +449,19 @@ onBeforeUnmount(() => {
           </div>
           <div class="mono upd-progress-meta">
             <span class="upd-stage-row">
-              <span class="tag mono" :class="updProgress.stage === 'error' ? '' : updProgress.stage === 'done' ? 'solid' : 'outline'">
+              <span class="tag mono" :class="updProgress.stage === 'error' ? '' : updProgress.stage === 'done' || updProgress.stage === 'ready_to_install' ? 'solid' : 'outline'">
                 {{ stageBadge(updProgress.stage) }}
               </span>
               <span>{{ updProgress.message }}</span>
             </span>
             <span>{{ updating && updProgress.percent <= 0 ? '...' : `${updProgress.percent}%` }}</span>
           </div>
+          <p
+            v-if="state.platform === 'android' && ['need_permission', 'ready_to_install', 'done'].includes(updProgress.stage)"
+            style="margin-top:6px;font-size:11px;color:var(--ink-2);line-height:1.45;"
+          >
+            提示：若系统提示「与现有应用冲突」，通常是旧版与新版签名证书不同，请先卸载旧版再安装；配置固定签名密钥后后续更新可直接覆盖安装。
+          </p>
         </div>
         <p v-if="state.updateError" class="err-text" style="margin-top:10px;">{{ state.updateError }}</p>
       </div>

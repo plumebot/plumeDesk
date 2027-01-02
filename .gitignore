@@ -18,6 +18,7 @@ clients/android/.gradle/
 clients/android/.kotlin/
 clients/android/app/build/
 clients/android/local.properties
+clients/android/keystore.properties
 *.keystore
 *.jks
 out/

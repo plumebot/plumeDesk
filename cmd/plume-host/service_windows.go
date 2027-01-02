@@ -218,6 +218,68 @@ func uninstallService() error {
 	return nil
 }
 
+func startService() error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return fmt.Errorf("连接服务管理器失败（请以管理员权限运行）: %w", err)
+	}
+	defer m.Disconnect()
+
+	s, err := m.OpenService(serviceName)
+	if err != nil {
+		return fmt.Errorf("打开服务 %s 失败: %w", serviceName, err)
+	}
+	defer s.Close()
+
+	st, qerr := s.Query()
+	if qerr == nil && st.State == svc.Running {
+		return nil
+	}
+	if err := s.Start(); err != nil {
+		return fmt.Errorf("启动服务 %s 失败: %w", serviceName, err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		st, qerr = s.Query()
+		if qerr == nil && st.State == svc.Running {
+			return nil
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	return fmt.Errorf("服务 %s 未能在 5 秒内进入运行状态", serviceName)
+}
+
+func stopService() error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return fmt.Errorf("连接服务管理器失败（请以管理员权限运行）: %w", err)
+	}
+	defer m.Disconnect()
+
+	s, err := m.OpenService(serviceName)
+	if err != nil {
+		return fmt.Errorf("打开服务 %s 失败: %w", serviceName, err)
+	}
+	defer s.Close()
+
+	st, qerr := s.Query()
+	if qerr == nil && st.State == svc.Stopped {
+		return nil
+	}
+	if _, err := s.Control(svc.Stop); err != nil {
+		return fmt.Errorf("停止服务 %s 失败: %w", serviceName, err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		st, qerr = s.Query()
+		if qerr == nil && st.State == svc.Stopped {
+			return nil
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	return fmt.Errorf("服务 %s 未能在 5 秒内停止", serviceName)
+}
+
 func runWindowsService(extraArgs []string) error {
 	initServiceFileLog()
 	exePath, err := os.Executable()

@@ -12,7 +12,7 @@ export interface LocalHostStatus {
 }
 
 export interface UpdateProgressEvent {
-  stage: 'downloading' | 'verifying' | 'applying' | 'done' | 'error';
+  stage: 'downloading' | 'verifying' | 'applying' | 'need_permission' | 'ready_to_install' | 'done' | 'error';
   percent: number;
   message: string;
 }
@@ -50,6 +50,8 @@ interface AndroidBridge {
   trustCertHost?: (host: string, allow: boolean) => void;
   fetchUpdateManifest?: (urlsJson: string) => string;
   fetchUpdateManifestAsync?: (reqId: string, urlsJson: string) => void;
+  hasDownloadedAPK?: (sha256: string) => boolean;
+  installDownloadedAPK?: (sha256: string) => void;
   downloadAndInstallAPK?: (url: string, sha256: string) => void;
   downloadAndInstallAPKCandidates?: (urlsJson: string, sha256: string) => void;
   openExternal?: (url: string) => void;
@@ -98,7 +100,7 @@ export async function getAppVersion(): Promise<string> {
       return window.PlumeAndroid.getVersion();
     } catch {}
   }
-  return '0.1.5';
+  return '0.1.6';
 }
 
 export function minimizeWindow(): void {
@@ -325,6 +327,25 @@ export async function resolveEffectiveServerUrl(rawUrl: string): Promise<string>
     } catch {}
   }
   return rawUrl;
+}
+
+export function hasDownloadedUpdateAPK(sha256: string): boolean {
+  if (detectPlatform() === 'android' && window.PlumeAndroid?.hasDownloadedAPK) {
+    try {
+      return Boolean(window.PlumeAndroid.hasDownloadedAPK(sha256 || ''));
+    } catch {}
+  }
+  return false;
+}
+
+export function installDownloadedUpdateAPK(sha256: string): boolean {
+  if (detectPlatform() === 'android' && window.PlumeAndroid?.installDownloadedAPK) {
+    try {
+      window.PlumeAndroid.installDownloadedAPK(sha256 || '');
+      return true;
+    } catch {}
+  }
+  return false;
 }
 
 export async function applyUpdate(

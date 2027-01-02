@@ -1,10 +1,25 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
 
-val appVersionName = (project.findProperty("versionName") as String?) ?: "0.1.5"
-val appVersionCode = ((project.findProperty("versionCode") as String?)?.toIntOrNull()) ?: 6
+val appVersionName = (project.findProperty("versionName") as String?) ?: "0.1.6"
+val appVersionCode = ((project.findProperty("versionCode") as String?)?.toIntOrNull()) ?: 7
+
+val keystoreProps = Properties().apply {
+    val f = rootProject.file("keystore.properties")
+    if (f.exists()) {
+        f.inputStream().use { load(it) }
+    }
+}
+
+fun resolveSigningValue(envKey: String, propKey: String): String? {
+    val envVal = System.getenv(envKey)?.takeIf { it.isNotBlank() }
+    if (envVal != null) return envVal
+    return keystoreProps.getProperty(propKey)?.takeIf { it.isNotBlank() }
+}
 
 android {
     namespace = "io.plumebot.plumedesk"
@@ -22,16 +37,20 @@ android {
         buildConfig = true
     }
 
-    val ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
-    val ksPass = System.getenv("ANDROID_KEYSTORE_PASSWORD")
-    val keyAlias = System.getenv("ANDROID_KEY_ALIAS")
-    val keyPass = System.getenv("ANDROID_KEY_PASSWORD")
-    val hasReleaseKey = !ksPath.isNullOrBlank() && file(ksPath).exists() && !ksPass.isNullOrBlank() && !keyAlias.isNullOrBlank()
+    val rawKsPath = resolveSigningValue("ANDROID_KEYSTORE_PATH", "storeFile")
+    val ksFile = rawKsPath?.let { p ->
+        val candidate = file(p)
+        if (candidate.exists()) candidate else rootProject.file(p)
+    }
+    val ksPass = resolveSigningValue("ANDROID_KEYSTORE_PASSWORD", "storePassword")
+    val keyAlias = resolveSigningValue("ANDROID_KEY_ALIAS", "keyAlias")
+    val keyPass = resolveSigningValue("ANDROID_KEY_PASSWORD", "keyPassword")
+    val hasReleaseKey = ksFile != null && ksFile.exists() && !ksPass.isNullOrBlank() && !keyAlias.isNullOrBlank()
 
     signingConfigs {
         if (hasReleaseKey) {
             create("release") {
-                storeFile = file(ksPath!!)
+                storeFile = ksFile!!
                 storePassword = ksPass
                 this.keyAlias = keyAlias
                 keyPassword = keyPass?.takeIf { it.isNotBlank() } ?: ksPass
@@ -42,7 +61,12 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = if (hasReleaseKey) signingConfigs.getByName("release") else signingConfigs.getByName("debug")
+            signingConfig = if (hasReleaseKey) {
+                signingConfigs.getByName("release")
+            } else {
+                logger.warn("WARNING: Release keystore not configured; falling back to debug signing. Overwrite updates will fail across different build environments.")
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }

@@ -47,9 +47,9 @@ const wsStatusLabel = computed(() => {
 });
 
 const hostBadgeText = computed(() => {
-  if (state.hostStatus?.serviceRunning) return 'SERVICE · SYSTEM';
-  if (state.hostStatus?.running) return 'RUNNING · USER';
-  return 'STOPPED';
+  if (state.hostStatus?.serviceRunning) return '服务运行中';
+  if (state.hostStatus?.running) return '运行中';
+  return '已停止';
 });
 
 const groups = computed(() => {
@@ -210,10 +210,7 @@ async function toggleHostService(ev: Event) {
                 {{ hostBadgeText }}
               </span>
             </h3>
-            <p>{{ state.hostStatus?.lastLog || '开启后自动绑定当前服务器凭证（host_token），免命令行启动被控。' }}</p>
-            <p v-if="state.hostStatus?.running && !state.hostStatus?.serviceRunning" class="user-mode-hint">
-              当前为普通用户模式：锁屏自动解锁、任务管理器及 UAC 窗口控制需开启「无人值守服务」。
-            </p>
+            <p>{{ state.hostStatus?.lastLog || '开启后允许远程控制本机' }}</p>
           </div>
         </div>
         <div class="host-right">
@@ -229,13 +226,13 @@ async function toggleHostService(ev: Event) {
               <span class="slider"></span>
             </label>
           </label>
-          <label class="toggle-lbl" :title="state.hostStatus?.serviceRunning ? '无人值守服务运行中，无需重复开启用户模式被控' : ''">
+          <label class="toggle-lbl">
             <b style="color:var(--ink-1);">开启被控</b>
             <label class="switch">
               <input
                 type="checkbox"
                 :checked="Boolean(state.hostStatus?.running)"
-                :disabled="hostBusy || Boolean(state.hostStatus?.serviceRunning)"
+                :disabled="hostBusy"
                 @change="toggleLocalHost"
               />
               <span class="slider"></span>
@@ -388,7 +385,6 @@ async function toggleHostService(ev: Event) {
 .host-sq { width: 38px; height: 38px; border: 1px solid var(--line-strong); display: grid; place-items: center; font-size: 11px; font-weight: 700; background: var(--bg-0); flex-shrink: 0; }
 .host-strip h3 { font-size: 13.5px; font-weight: 700; display: flex; align-items: center; gap: 8px; margin-bottom: 3px; }
 .host-strip p { font-size: 11.5px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.host-strip .user-mode-hint { margin-top: 3px; color: #f59e0b; white-space: normal; font-size: 11px; }
 .host-right { display: flex; align-items: center; gap: 16px; }
 .toggle-lbl { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--ink-2); }
 

@@ -56,6 +56,10 @@ class PlumeBridge(
     private var lastUpdatePercent = 0
     @Volatile
     private var lastUpdateMessage = "准备下载..."
+    @Volatile
+    private var pendingInstallAfterPermission = false
+    @Volatile
+    private var pendingExpectedSha256 = ""
     private val sha256Regex = Regex("^[a-fA-F0-9]{64}$")
     private val safeIdRegex = Regex("^[A-Za-z0-9_-]{1,64}$")
     private val downloads = ConcurrentHashMap<String, NativeDownloadSession>()
@@ -276,6 +280,122 @@ class PlumeBridge(
         }, "plume-manifest-async").start()
     }
 
+    private fun updateApkFile(): File {
+        val updDir = File(activity.cacheDir, "updates").apply { mkdirs() }
+        return File(updDir, "plumedesk-update.apk")
+    }
+
+    private fun updateShaFile(): File {
+        val updDir = File(activity.cacheDir, "updates").apply { mkdirs() }
+        return File(updDir, "plumedesk-update.sha256")
+    }
+
+    private fun computeFileSha256(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { input ->
+            val buf = ByteArray(32 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun hasVerifiedCachedApkFast(expectedSha256: String): Boolean {
+        val apkFile = updateApkFile()
+        if (!apkFile.exists() || apkFile.length() <= 0L) return false
+        val exp = expectedSha256.trim().lowercase()
+        if (exp.isEmpty()) return true
+        val shaFile = updateShaFile()
+        if (!shaFile.exists()) return false
+        return try {
+            shaFile.readText(Charsets.UTF_8).trim().lowercase() == exp
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun launchApkInstaller(apkFile: File, expectedSha256: String) {
+        activity.runOnUiThread {
+            if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                    !activity.packageManager.canRequestPackageInstalls()
+                ) {
+                    pendingInstallAfterPermission = true
+                    pendingExpectedSha256 = expectedSha256
+                    val permIntent = Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:${activity.packageName}"),
+                    )
+                    activity.startActivity(permIntent)
+                    emitProgress("need_permission", 98, "请开启「安装未知应用」权限，返回后将自动安装或点击「立即安装」")
+                    return@runOnUiThread
+                }
+                pendingInstallAfterPermission = false
+                val uri = FileProvider.getUriForFile(
+                    activity,
+                    "${activity.packageName}.fileprovider",
+                    apkFile,
+                )
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                activity.startActivity(intent)
+                emitProgress("ready_to_install", 100, "已调起系统安装器（如未弹出请点击「立即安装」）")
+            } catch (e: Exception) {
+                emitProgress("error", 0, "调起安装器失败: ${e.message ?: "未知错误"}")
+            }
+        }
+    }
+
+    fun onActivityResume() {
+        if (!pendingInstallAfterPermission) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+            activity.packageManager.canRequestPackageInstalls()
+        ) {
+            val sha = pendingExpectedSha256
+            pendingInstallAfterPermission = false
+            installDownloadedAPK(sha)
+        } else {
+            emitProgress("need_permission", 98, "尚未开启「安装未知应用」权限，请点击「立即安装」前往授权")
+        }
+    }
+
+    @JavascriptInterface
+    fun hasDownloadedAPK(expectedSha256: String): Boolean {
+        return hasVerifiedCachedApkFast(expectedSha256)
+    }
+
+    @JavascriptInterface
+    fun installDownloadedAPK(expectedSha256: String) {
+        Thread({
+            try {
+                val apkFile = updateApkFile()
+                if (!apkFile.exists() || apkFile.length() <= 0L) {
+                    emitProgress("error", 0, "未找到已下载的安装包，请重新下载")
+                    return@Thread
+                }
+                val exp = expectedSha256.trim().lowercase()
+                if (exp.isNotEmpty()) {
+                    if (!sha256Regex.matches(exp) || computeFileSha256(apkFile) != exp) {
+                        apkFile.delete()
+                        updateShaFile().delete()
+                        emitProgress("error", 0, "本地安装包校验不一致，请重新下载")
+                        return@Thread
+                    }
+                }
+                launchApkInstaller(apkFile, exp)
+            } catch (e: Exception) {
+                emitProgress("error", 0, "调起安装器失败: ${e.message ?: "未知错误"}")
+            }
+        }, "plume-apk-installer").start()
+    }
+
     @JavascriptInterface
     fun downloadAndInstallAPK(url: String, expectedSha256: String) {
         downloadAndInstallAPKCandidates(JSONArray().put(url).toString(), expectedSha256)
@@ -312,9 +432,14 @@ class PlumeBridge(
 
         Thread({
             try {
+                val apkFile = updateApkFile()
+                val shaFile = updateShaFile()
+                if (hasVerifiedCachedApkFast(exp) && computeFileSha256(apkFile) == exp) {
+                    emitProgress("applying", 98, "检测到已下载安装包，正在调起安装...")
+                    launchApkInstaller(apkFile, exp)
+                    return@Thread
+                }
                 emitProgress("downloading", 0, "正在连接更新源...")
-                val updDir = File(activity.cacheDir, "updates").apply { mkdirs() }
-                val apkFile = File(updDir, "plumedesk-update.apk")
                 var success = false
                 var lastErr = "下载失败"
 
@@ -369,8 +494,13 @@ class PlumeBridge(
                         val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
                         if (actualSha != exp) {
                             apkFile.delete()
+                            shaFile.delete()
                             lastErr = "SHA-256 校验失败，已取消安装"
                             continue
+                        }
+                        try {
+                            shaFile.writeText(exp, Charsets.UTF_8)
+                        } catch (_: Exception) {
                         }
                         success = true
                         break
@@ -390,36 +520,7 @@ class PlumeBridge(
                 }
 
                 emitProgress("applying", 98, "正在调起系统安装器...")
-                activity.runOnUiThread {
-                    if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
-                    try {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                            !activity.packageManager.canRequestPackageInstalls()
-                        ) {
-                            val permIntent = Intent(
-                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                                Uri.parse("package:${activity.packageName}"),
-                            )
-                            activity.startActivity(permIntent)
-                            emitProgress("done", 100, "请在系统设置允许安装未知应用后重试")
-                            return@runOnUiThread
-                        }
-                        val uri = FileProvider.getUriForFile(
-                            activity,
-                            "${activity.packageName}.fileprovider",
-                            apkFile,
-                        )
-                        val intent = Intent(Intent.ACTION_VIEW).apply {
-                            setDataAndType(uri, "application/vnd.android.package-archive")
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        }
-                        activity.startActivity(intent)
-                        emitProgress("done", 100, "已调起安装器")
-                    } catch (e: Exception) {
-                        emitProgress("error", 0, "调起安装器失败: ${e.message ?: "未知错误"}")
-                    }
-                }
+                launchApkInstaller(apkFile, exp)
             } catch (e: Exception) {
                 emitProgress("error", 0, "更新失败: ${e.message ?: "未知错误"}")
             } finally {

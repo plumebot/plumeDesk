@@ -193,7 +193,7 @@ jobs:
             echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
             echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
           else
-            echo "WARNING: ANDROID_KEYSTORE_BASE64 not set; falling back to debug signing"
+            echo "::warning title=Android Release Signing Missing::ANDROID_KEYSTORE_BASE64 is not set; falling back to an ephemeral debug keystore. Users will NOT be able to overwrite-install APKs across builds. Run scripts/init-android-keystore.ps1 and add the 4 Secrets to GitHub."
           fi
       - name: Build Android APK
         working-directory: clients/android

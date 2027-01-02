@@ -36,6 +36,16 @@ func main() {
 				log.Fatalf("[service] %v", err)
 			}
 			return
+		case "start-service":
+			if err := startService(); err != nil {
+				log.Fatalf("[service] %v", err)
+			}
+			return
+		case "stop-service":
+			if err := stopService(); err != nil {
+				log.Fatalf("[service] %v", err)
+			}
+			return
 		case "service":
 			if err := runWindowsService(os.Args[2:]); err != nil {
 				log.Fatalf("[service] %v", err)

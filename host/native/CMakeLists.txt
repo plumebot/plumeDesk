@@ -38,5 +38,5 @@ if(MSVC)
 endif()
 
 if(MINGW)
-    target_link_options(plume-capture PRIVATE -static-libgcc -static-libstdc++ -Wl,--nxcompat -Wl,--dynamicbase -Wl,--high-entropy-va)
+    target_link_options(plume-capture PRIVATE -static -static-libgcc -static-libstdc++ -Wl,--nxcompat -Wl,--dynamicbase -Wl,--high-entropy-va)
 endif()
