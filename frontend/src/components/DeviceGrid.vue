@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue';
-import { Power, Edit3, Trash2 } from 'lucide-vue-next';
+import { Power, Edit3, Trash2, RefreshCw } from 'lucide-vue-next';
 import { state, activeServer, toast, type DeviceInfo } from '@/stores/app';
 import { updateDeviceMeta, deleteOfflineDevice } from '@/core/api';
 import {
@@ -15,6 +15,7 @@ import {
 const emit = defineEmits<{
   (e: 'connect', device: DeviceInfo, force?: boolean): void;
   (e: 'wol', device: DeviceInfo): void;
+  (e: 'refresh'): void;
 }>();
 
 const activeGroup = ref('ALL');
@@ -25,6 +26,31 @@ const editNote = ref('');
 const editGroup = ref('');
 
 const hostBusy = ref(false);
+const refreshing = ref(false);
+let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+function handleRefresh() {
+  if (refreshing.value) return;
+  refreshing.value = true;
+  emit('refresh');
+  toast('正在刷新设备状态...');
+  if (refreshTimer) clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(() => {
+    refreshing.value = false;
+  }, 900);
+}
+
+const wsStatusLabel = computed(() => {
+  if (state.wsState === 'open') return '已连接';
+  if (state.wsState === 'reconnecting') return '重连中';
+  return '未连接';
+});
+
+const hostBadgeText = computed(() => {
+  if (state.hostStatus?.serviceRunning) return 'SERVICE · SYSTEM';
+  if (state.hostStatus?.running) return 'RUNNING · USER';
+  return 'STOPPED';
+});
 
 const groups = computed(() => {
   const set = new Set<string>();
@@ -181,10 +207,13 @@ async function toggleHostService(ev: Event) {
             <h3>
               允许远程控制本机
               <span class="tag mono" :class="state.hostStatus?.running ? 'solid' : ''">
-                {{ state.hostStatus?.running ? 'RUNNING' : 'STOPPED' }}
+                {{ hostBadgeText }}
               </span>
             </h3>
             <p>{{ state.hostStatus?.lastLog || '开启后自动绑定当前服务器凭证（host_token），免命令行启动被控。' }}</p>
+            <p v-if="state.hostStatus?.running && !state.hostStatus?.serviceRunning" class="user-mode-hint">
+              当前为普通用户模式：锁屏自动解锁、任务管理器及 UAC 窗口控制需开启「无人值守服务」。
+            </p>
           </div>
         </div>
         <div class="host-right">
@@ -200,13 +229,13 @@ async function toggleHostService(ev: Event) {
               <span class="slider"></span>
             </label>
           </label>
-          <label class="toggle-lbl">
+          <label class="toggle-lbl" :title="state.hostStatus?.serviceRunning ? '无人值守服务运行中，无需重复开启用户模式被控' : ''">
             <b style="color:var(--ink-1);">开启被控</b>
             <label class="switch">
               <input
                 type="checkbox"
                 :checked="Boolean(state.hostStatus?.running)"
-                :disabled="hostBusy"
+                :disabled="hostBusy || Boolean(state.hostStatus?.serviceRunning)"
                 @change="toggleLocalHost"
               />
               <span class="slider"></span>
@@ -236,8 +265,18 @@ async function toggleHostService(ev: Event) {
           {{ g === 'ALL' ? `ALL (${state.devices.length})` : g === 'ONLINE' ? `ONLINE (${state.devices.filter(d => d.online).length})` : g }}
         </button>
       </div>
-      <div class="search-wrap">
-        <input v-model="searchQuery" class="input" placeholder="搜索设备名、备注或分组..." />
+      <div class="toolbar-actions">
+        <span class="tag mono ws-chip">
+          <span class="st-dot" :class="state.wsState === 'open' ? 'online' : state.wsState === 'reconnecting' ? 'busy' : 'offline'"></span>
+          {{ wsStatusLabel }}
+        </span>
+        <button class="btn secondary sm" type="button" :disabled="refreshing" @click="handleRefresh">
+          <RefreshCw :size="13" :class="{ spin: refreshing }" />
+          <span>{{ refreshing ? '刷新中' : '刷新' }}</span>
+        </button>
+        <div class="search-wrap">
+          <input v-model="searchQuery" class="input" placeholder="搜索设备名、备注或分组..." />
+        </div>
       </div>
     </div>
 
@@ -349,12 +388,20 @@ async function toggleHostService(ev: Event) {
 .host-sq { width: 38px; height: 38px; border: 1px solid var(--line-strong); display: grid; place-items: center; font-size: 11px; font-weight: 700; background: var(--bg-0); flex-shrink: 0; }
 .host-strip h3 { font-size: 13.5px; font-weight: 700; display: flex; align-items: center; gap: 8px; margin-bottom: 3px; }
 .host-strip p { font-size: 11.5px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.host-strip .user-mode-hint { margin-top: 3px; color: #f59e0b; white-space: normal; font-size: 11px; }
 .host-right { display: flex; align-items: center; gap: 16px; }
 .toggle-lbl { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--ink-2); }
 
 .toolbar-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
-.search-wrap { width: 230px; }
-@media (max-width: 600px) { .search-wrap { width: 100%; } }
+.toolbar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ws-chip { padding: 4px 8px; font-size: 10.5px; }
+.search-wrap { width: 220px; }
+@media (max-width: 600px) {
+  .toolbar-actions { width: 100%; }
+  .search-wrap { flex: 1; min-width: 140px; width: auto; }
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+.spin { animation: spin 0.9s linear infinite; }
 
 .device-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; }
 .dev-card { background: var(--bg-2); border: 1px solid var(--line); border-radius: 2px; display: flex; flex-direction: column; transition: border-color 0.14s; }

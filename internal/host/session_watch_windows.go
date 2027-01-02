@@ -46,8 +46,79 @@ var (
 	modUserenv                    = windows.NewLazySystemDLL("userenv.dll")
 	procCreateEnvironmentBlock    = modUserenv.NewProc("CreateEnvironmentBlock")
 	procDestroyEnvironmentBlock   = modUserenv.NewProc("DestroyEnvironmentBlock")
+	procLookupPrivilegeValueW     = modAdvapi32.NewProc("LookupPrivilegeValueW")
+	procAdjustTokenPrivileges     = modAdvapi32.NewProc("AdjustTokenPrivileges")
 	tokenSessionIDClass           = uint32(12) // TokenSessionId
+	tokenUIAccessClass            = uint32(26) // TokenUIAccess
+	sePrivilegeEnabled            = uint32(0x00000002)
 )
+
+type luid struct {
+	LowPart  uint32
+	HighPart int32
+}
+
+type luidAndAttributes struct {
+	Luid       luid
+	Attributes uint32
+}
+
+type tokenPrivileges struct {
+	PrivilegeCount uint32
+	Privileges     [1]luidAndAttributes
+}
+
+func enableProcessPrivilege(name string) bool {
+	if procLookupPrivilegeValueW.Find() != nil || procAdjustTokenPrivileges.Find() != nil {
+		return false
+	}
+	var tok windows.Token
+	if err := windows.OpenProcessToken(
+		windows.CurrentProcess(),
+		windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY,
+		&tok,
+	); err != nil {
+		return false
+	}
+	defer tok.Close()
+
+	namePtr, err := syscall.UTF16PtrFromString(name)
+	if err != nil {
+		return false
+	}
+	var privID luid
+	ok, _, _ := procLookupPrivilegeValueW.Call(0, uintptr(unsafe.Pointer(namePtr)), uintptr(unsafe.Pointer(&privID)))
+	if ok == 0 {
+		return false
+	}
+	tp := tokenPrivileges{
+		PrivilegeCount: 1,
+		Privileges: [1]luidAndAttributes{
+			{Luid: privID, Attributes: sePrivilegeEnabled},
+		},
+	}
+	aok, _, _ := procAdjustTokenPrivileges.Call(
+		uintptr(tok),
+		0,
+		uintptr(unsafe.Pointer(&tp)),
+		unsafe.Sizeof(tp),
+		0,
+		0,
+	)
+	return aok != 0
+}
+
+func enableServicePrivileges() {
+	for _, priv := range []string{
+		"SeTcbPrivilege",
+		"SeAssignPrimaryTokenPrivilege",
+		"SeIncreaseQuotaPrivilege",
+		"SeDebugPrivilege",
+		"SeSecurityPrivilege",
+	} {
+		_ = enableProcessPrivilege(priv)
+	}
+}
 
 // ActiveConsoleSessionID returns the session ID attached to the physical console.
 func ActiveConsoleSessionID() uint32 {
@@ -198,6 +269,7 @@ func IsSessionLocked() bool {
 }
 
 // CanAccessSecureDesktop reports whether this process is privileged enough to interact with Winlogon/UAC.
+// Only LocalSystem guarantees access to the secure desktop, UIAccess overlays, and elevated windows (e.g. Task Manager).
 func CanAccessSecureDesktop() bool {
 	var tok windows.Token
 	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &tok); err != nil {
@@ -208,11 +280,7 @@ func CanAccessSecureDesktop() bool {
 	if err != nil || u == nil || u.User.Sid == nil {
 		return false
 	}
-	if u.User.Sid.IsWellKnown(windows.WinLocalSystemSid) {
-		return true
-	}
-	_, derr := GetInputDesktopName()
-	return derr == nil
+	return u.User.Sid.IsWellKnown(windows.WinLocalSystemSid)
 }
 
 // SendSAS triggers the Windows Secure Attention Sequence (Ctrl+Alt+Del) via sas.dll.
@@ -416,8 +484,14 @@ func destroyEnvBlock(env *uint16) {
 }
 
 func spawnInSession(exePath string, args []string, sessionID uint32) (windows.Handle, error) {
-	token, err := duplicateSystemTokenForSession(sessionID)
-	if err != nil {
+	isSystem := false
+	uiAccessOK := false
+	token, uiOK, err := duplicateSystemTokenForSession(sessionID)
+	if err == nil {
+		isSystem = true
+		uiAccessOK = uiOK
+	} else {
+		log.Printf("[service] duplicateSystemTokenForSession(%d) failed: %v; falling back to WTSQueryUserToken", sessionID, err)
 		// Fallback to logged-on user token when running without SYSTEM token privileges.
 		var userTok windows.Token
 		if werr := windows.WTSQueryUserToken(sessionID, &userTok); werr != nil {
@@ -426,6 +500,7 @@ func spawnInSession(exePath string, args []string, sessionID uint32) (windows.Ha
 		token = userTok
 	}
 	defer token.Close()
+	log.Printf("[service] spawning worker in session %d (system=%v uiAccess=%v)", sessionID, isSystem, uiAccessOK)
 
 	cmdLine := quoteArg(exePath)
 	for _, a := range args {
@@ -468,14 +543,16 @@ func spawnInSession(exePath string, args []string, sessionID uint32) (windows.Ha
 	return pi.Process, nil
 }
 
-func duplicateSystemTokenForSession(sessionID uint32) (windows.Token, error) {
+func duplicateSystemTokenForSession(sessionID uint32) (windows.Token, bool, error) {
+	enableServicePrivileges()
+
 	var procTok windows.Token
 	if err := windows.OpenProcessToken(
 		windows.CurrentProcess(),
-		windows.TOKEN_DUPLICATE|windows.TOKEN_ASSIGN_PRIMARY|windows.TOKEN_QUERY|windows.TOKEN_ADJUST_DEFAULT|windows.TOKEN_ADJUST_SESSIONID,
+		windows.TOKEN_DUPLICATE|windows.TOKEN_ASSIGN_PRIMARY|windows.TOKEN_QUERY|windows.TOKEN_ADJUST_DEFAULT|windows.TOKEN_ADJUST_SESSIONID|windows.TOKEN_ADJUST_PRIVILEGES,
 		&procTok,
 	); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	defer procTok.Close()
 
@@ -488,7 +565,7 @@ func duplicateSystemTokenForSession(sessionID uint32) (windows.Token, error) {
 		windows.TokenPrimary,
 		&dup,
 	); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
 	sid := sessionID
@@ -500,9 +577,23 @@ func duplicateSystemTokenForSession(sessionID uint32) (windows.Token, error) {
 	)
 	if ok == 0 {
 		_ = dup.Close()
-		return 0, fmt.Errorf("SetTokenInformation(TokenSessionId): %w", err)
+		return 0, false, fmt.Errorf("SetTokenInformation(TokenSessionId): %w", err)
 	}
-	return dup, nil
+
+	uiAccess := uint32(1)
+	uiOK := false
+	uok, _, uerr := procSetTokenInfo.Call(
+		uintptr(dup),
+		uintptr(tokenUIAccessClass),
+		uintptr(unsafe.Pointer(&uiAccess)),
+		unsafe.Sizeof(uiAccess),
+	)
+	if uok != 0 {
+		uiOK = true
+	} else {
+		log.Printf("[service] warning: SetTokenInformation(TokenUIAccess) failed: %v", uerr)
+	}
+	return dup, uiOK, nil
 }
 
 func quoteArg(s string) string {

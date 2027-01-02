@@ -184,23 +184,85 @@ func isHostServiceRunning() bool {
 	return running
 }
 
-func (m *hostManager) Status() LocalHostStatus {
-	svcInstalled := isHostServiceInstalled()
-	m.mu.Lock()
-	st := LocalHostStatus{
-		Running:          m.running,
-		ServiceInstalled: svcInstalled,
-		PID:              m.pid,
-		LastLog:          m.lastLog,
-		ServerURL:        m.serverURL,
-		DeviceName:       m.deviceName,
-		Error:            m.lastErr,
+func readLastServiceLogLine() string {
+	candidates := []string{}
+	if pd := strings.TrimSpace(os.Getenv("ProgramData")); pd != "" {
+		candidates = append(candidates, filepath.Join(pd, "PlumeDesk", "host-service.log"))
 	}
+	candidates = append(candidates, filepath.Join(os.TempDir(), "PlumeDesk-host-service.log"))
+
+	for _, p := range candidates {
+		f, err := os.Open(p)
+		if err != nil {
+			continue
+		}
+		info, err := f.Stat()
+		if err != nil || info.Size() == 0 {
+			_ = f.Close()
+			continue
+		}
+		const maxTail = int64(4096)
+		off := int64(0)
+		if info.Size() > maxTail {
+			off = info.Size() - maxTail
+		}
+		buf := make([]byte, info.Size()-off)
+		n, _ := f.ReadAt(buf, off)
+		_ = f.Close()
+		if n <= 0 {
+			continue
+		}
+		lines := strings.Split(strings.TrimSpace(string(buf[:n])), "\n")
+		for i := len(lines) - 1; i >= 0; i-- {
+			line := strings.TrimSpace(lines[i])
+			if line != "" {
+				return line
+			}
+		}
+	}
+	return ""
+}
+
+func (m *hostManager) Status() LocalHostStatus {
+	svcInstalled, svcRunning := queryHostServiceState()
+	m.mu.Lock()
+	lastLog := m.lastLog
+	running := m.running
+	pid := m.pid
+	serverURL := m.serverURL
+	deviceName := m.deviceName
+	lastErr := m.lastErr
 	m.mu.Unlock()
-	return st
+
+	if !running && svcRunning {
+		lastLog = "无人值守服务运行中（SYSTEM + UIAccess · 支持锁屏解锁与任务管理器控制）"
+		if tail := readLastServiceLogLine(); tail != "" {
+			if len(tail) > 120 {
+				tail = tail[:120] + "..."
+			}
+			lastLog = lastLog + " · " + tail
+		}
+	} else if !running && svcInstalled && !svcRunning {
+		lastLog = "无人值守服务已安装但未运行，请重新开启无人值守服务"
+	}
+
+	return LocalHostStatus{
+		Running:          running || svcRunning,
+		ServiceInstalled: svcInstalled,
+		ServiceRunning:   svcRunning,
+		PID:              pid,
+		LastLog:          lastLog,
+		ServerURL:        serverURL,
+		DeviceName:       deviceName,
+		Error:            lastErr,
+	}
 }
 
 func (m *hostManager) Start(serverURL, hostToken, deviceName string, insecure bool) (LocalHostStatus, error) {
+	if isHostServiceRunning() {
+		// Never spawn a competing user-mode host when the SYSTEM unattended service is active.
+		return m.Status(), nil
+	}
 	m.mu.Lock()
 	if m.starting || (m.running && m.cmd != nil && m.cmd.Process != nil) {
 		m.mu.Unlock()
@@ -322,6 +384,10 @@ func (m *hostManager) Stop() (LocalHostStatus, error) {
 	m.lastLog = "被控进程已停止"
 	m.mu.Unlock()
 
+	if cmd == nil && isHostServiceRunning() {
+		return m.Status(), fmt.Errorf("无人值守服务正在运行，请关闭「无人值守服务」开关以停止被控")
+	}
+
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
 		if waitDone != nil {
@@ -386,6 +452,39 @@ func shellExecuteRunAsWait(exe, params string) error {
 		if err := syscall.GetExitCodeProcess(sei.HProcess, &exitCode); err == nil && exitCode != 0 {
 			return fmt.Errorf("提权操作失败 (exit=%d)", exitCode)
 		}
+	}
+	return nil
+}
+
+func shellExecuteRunAsNoWait(exe, params string) error {
+	verb, err := syscall.UTF16PtrFromString("runas")
+	if err != nil {
+		return err
+	}
+	file, err := syscall.UTF16PtrFromString(exe)
+	if err != nil {
+		return err
+	}
+	args, err := syscall.UTF16PtrFromString(params)
+	if err != nil {
+		return err
+	}
+	dir, err := syscall.UTF16PtrFromString(filepath.Dir(exe))
+	if err != nil {
+		return err
+	}
+	sei := shellExecuteInfoW{
+		CbSize:       uint32(unsafe.Sizeof(shellExecuteInfoW{})),
+		FMask:        0,
+		LpVerb:       verb,
+		LpFile:       file,
+		LpParameters: args,
+		LpDirectory:  dir,
+		NShow:        0, // SW_HIDE
+	}
+	ok, _, callErr := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&sei)))
+	if ok == 0 {
+		return fmt.Errorf("UAC 提权启动失败: %v", callErr)
 	}
 	return nil
 }

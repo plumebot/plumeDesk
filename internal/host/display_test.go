@@ -71,6 +71,41 @@ func TestSuppressedPopupClasses(t *testing.T) {
 	}
 }
 
+func TestStandardOCRCursorsAndMaskSizing(t *testing.T) {
+	if len(standardOCRCursors) != 19 {
+		t.Fatalf("expected 19 standard OCR cursor IDs, got %d", len(standardOCRCursors))
+	}
+	seen := make(map[uintptr]bool, len(standardOCRCursors))
+	for _, id := range standardOCRCursors {
+		if seen[id] {
+			t.Fatalf("duplicate OCR cursor id %d", id)
+		}
+		seen[id] = true
+	}
+	for _, req := range []uintptr{32512, 32513, 32649, 32671, 32672} {
+		if !seen[req] {
+			t.Fatalf("expected OCR cursor id %d in standardOCRCursors", req)
+		}
+	}
+
+	w, h, n := cursorMaskDimensions(0, 0)
+	if w != 32 || h != 32 || n != 128 {
+		t.Fatalf("default mask = %dx%d (%dB), want 32x32 (128B)", w, h, n)
+	}
+	w, h, n = cursorMaskDimensions(48, 48)
+	if w != 48 || h != 48 || n != 288 {
+		t.Fatalf("48px mask = %dx%d (%dB), want 48x48 (288B)", w, h, n)
+	}
+	w, h, n = cursorMaskDimensions(30, 20)
+	if w != 32 || h != 20 || n != 80 {
+		t.Fatalf("aligned mask = %dx%d (%dB), want 32x20 (80B)", w, h, n)
+	}
+	w, h, n = cursorMaskDimensions(500, 500)
+	if w != 128 || h != 128 || n != 2048 {
+		t.Fatalf("clamped mask = %dx%d (%dB), want 128x128 (2048B)", w, h, n)
+	}
+}
+
 func TestPickBestDisplayMode(t *testing.T) {
 	modes := []DisplayMode{
 		{Width: 2560, Height: 1600, Refresh: 165},

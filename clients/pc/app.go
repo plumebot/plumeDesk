@@ -16,6 +16,7 @@ import (
 type LocalHostStatus struct {
 	Running          bool   `json:"running"`
 	ServiceInstalled bool   `json:"serviceInstalled"`
+	ServiceRunning   bool   `json:"serviceRunning"`
 	PID              int    `json:"pid"`
 	LastLog          string `json:"lastLog"`
 	ServerURL        string `json:"serverUrl"`
@@ -93,7 +94,10 @@ func (a *App) updateTrayTooltip() {
 	if a.tray == nil || a.host == nil {
 		return
 	}
-	if a.host.Status().Running {
+	st := a.host.Status()
+	if st.ServiceRunning {
+		a.tray.UpdateTooltip("PlumeDesk - 被控运行中 (服务)")
+	} else if st.Running {
 		a.tray.UpdateTooltip("PlumeDesk - 被控运行中")
 	} else {
 		a.tray.UpdateTooltip("PlumeDesk")
@@ -188,6 +192,7 @@ func (a *App) startup(ctx context.Context) {
 				WindowVisible:    vis,
 				HostRunning:      st.Running,
 				ServiceInstalled: st.ServiceInstalled,
+				ServiceRunning:   st.ServiceRunning,
 				AutoStartEnabled: getAutoStartEnabled(),
 			}
 		},

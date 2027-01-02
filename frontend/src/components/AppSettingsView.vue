@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue';
-import { Download, RefreshCw, Server } from 'lucide-vue-next';
+import { Download, RefreshCw, Server, Loader2 } from 'lucide-vue-next';
 import {
   state,
+  isAppUpdating,
   activeServer,
   toggleTheme,
   persistPrefs,
@@ -22,7 +23,6 @@ import {
   getAutoStart,
   setAutoStart,
   extractErrorMessage,
-  type UpdateProgressEvent,
 } from '@/bridge/native';
 
 const emit = defineEmits<{
@@ -30,10 +30,22 @@ const emit = defineEmits<{
 }>();
 
 const autoStartEnabled = ref(false);
-const updProgress = ref<UpdateProgressEvent | null>(null);
-const updating = computed(() =>
-  Boolean(updProgress.value && ['downloading', 'verifying', 'applying'].includes(updProgress.value.stage)),
-);
+const updProgress = computed(() => state.updateProgress);
+const updating = isAppUpdating;
+
+const stageLabelMap: Record<string, string> = {
+  downloading: '下载中',
+  verifying: '校验中',
+  applying: '安装中',
+  done: '已完成',
+  error: '失败',
+  running: '更新中',
+  restarting: '重启中',
+};
+
+function stageBadge(stage?: string): string {
+  return (stage && stageLabelMap[stage]) || '处理中';
+}
 
 // Remote server self-update state
 const srvUpdStatus = ref<ServerUpdateStatus | null>(null);
@@ -202,14 +214,14 @@ async function doApplyUpdate() {
     toast('未找到当前平台的更新包地址');
     return;
   }
-  updProgress.value = { stage: 'downloading', percent: 0, message: '准备下载...' };
+  state.updateProgress = { stage: 'downloading', percent: 0, message: '准备下载...' };
   try {
     await applyUpdate(res.candidateUrls || res.resolvedUrl, res.asset?.sha256 || '', (evt) => {
-      updProgress.value = evt;
+      state.updateProgress = evt;
       if (evt.stage === 'error') toast(evt.message);
     });
   } catch (e) {
-    updProgress.value = { stage: 'error', percent: 0, message: extractErrorMessage(e, '更新失败') };
+    state.updateProgress = { stage: 'error', percent: 0, message: extractErrorMessage(e, '更新失败') };
   }
 }
 
@@ -235,7 +247,6 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   stopServerPoll();
-  window.__plumeOnUpdateProgress = undefined;
 });
 </script>
 
@@ -334,18 +345,21 @@ onBeforeUnmount(() => {
           <input v-model="state.updateSettings.customMirror" class="input mono" placeholder="如 https://gh-proxy.com/" @change="persistUpdateSettings" />
         </div>
 
-        <div style="display:flex;gap:8px;margin-top:6px;">
-          <button class="btn secondary" type="button" :disabled="state.updateChecking" @click="doCheckUpdate">
-            <RefreshCw :size="13" /> {{ state.updateChecking ? '检查中...' : '检查更新' }}
+        <div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap;">
+          <button class="btn secondary" type="button" :disabled="state.updateChecking || updating" @click="doCheckUpdate">
+            <RefreshCw :size="13" :class="{ spin: state.updateChecking }" />
+            {{ state.updateChecking ? '检查中...' : '检查更新' }}
           </button>
           <button
             v-if="state.updateResult?.hasUpdate"
             class="btn primary"
             type="button"
-            :disabled="updating"
+            :disabled="updating || state.updateChecking"
             @click="doApplyUpdate"
           >
-            <Download :size="13" /> {{ updating ? '更新中...' : `升级至 ${state.updateResult.latestVersion}` }}
+            <Loader2 v-if="updating" :size="13" class="spin" />
+            <Download v-else :size="13" />
+            {{ updating ? `${stageBadge(updProgress?.stage)} ${updProgress?.percent ? `${updProgress.percent}%` : '...'}` : `升级至 ${state.updateResult.latestVersion}` }}
           </button>
         </div>
 
@@ -356,11 +370,25 @@ onBeforeUnmount(() => {
           <pre v-if="state.updateResult.manifest.notes" class="upd-notes">{{ state.updateResult.manifest.notes }}</pre>
         </div>
 
-        <div v-if="updProgress" style="margin-top:10px;">
-          <div class="progress-track"><div class="progress-fill" :style="{ width: `${updProgress.percent}%` }"></div></div>
-          <div class="mono" style="font-size:11px;color:var(--ink-2);display:flex;justify-content:space-between;">
-            <span>{{ updProgress.message }}</span>
-            <span>{{ updProgress.percent }}%</span>
+        <div v-if="updProgress" class="upd-progress-box">
+          <div class="progress-track">
+            <div
+              class="progress-fill"
+              :class="{
+                animated: updating && updProgress.percent > 0,
+                indeterminate: updating && updProgress.percent <= 0,
+              }"
+              :style="updating && updProgress.percent <= 0 ? undefined : { width: `${updProgress.percent}%` }"
+            ></div>
+          </div>
+          <div class="mono upd-progress-meta">
+            <span class="upd-stage-row">
+              <span class="tag mono" :class="updProgress.stage === 'error' ? '' : updProgress.stage === 'done' ? 'solid' : 'outline'">
+                {{ stageBadge(updProgress.stage) }}
+              </span>
+              <span>{{ updProgress.message }}</span>
+            </span>
+            <span>{{ updating && updProgress.percent <= 0 ? '...' : `${updProgress.percent}%` }}</span>
           </div>
         </div>
         <p v-if="state.updateError" class="err-text" style="margin-top:10px;">{{ state.updateError }}</p>
@@ -380,16 +408,18 @@ onBeforeUnmount(() => {
 
         <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;">
           <button class="btn secondary" type="button" :disabled="srvUpdChecking || srvUpdBusy" @click="doCheckServerUpdate">
-            <RefreshCw :size="13" /> {{ srvUpdChecking ? '检查中...' : '检查服务端更新' }}
+            <RefreshCw :size="13" :class="{ spin: srvUpdChecking }" /> {{ srvUpdChecking ? '检查中...' : '检查服务端更新' }}
           </button>
           <button
             v-if="srvUpdStatus?.has_update"
             class="btn primary"
             type="button"
-            :disabled="srvUpdBusy"
+            :disabled="srvUpdBusy || srvUpdChecking"
             @click="doApplyServerUpdate"
           >
-            <Download :size="13" /> {{ srvUpdBusy ? '更新中...' : `更新服务端至 ${srvUpdStatus.latest_version}` }}
+            <Loader2 v-if="srvUpdBusy" :size="13" class="spin" />
+            <Download v-else :size="13" />
+            {{ srvUpdBusy ? `${stageBadge(srvUpdStatus?.state)} ${srvUpdStatus?.percent ? `${srvUpdStatus.percent}%` : '...'}` : `更新服务端至 ${srvUpdStatus.latest_version}` }}
           </button>
         </div>
 
@@ -402,11 +432,25 @@ onBeforeUnmount(() => {
           <pre v-if="srvUpdStatus.notes" class="upd-notes">{{ srvUpdStatus.notes }}</pre>
         </div>
 
-        <div v-if="srvUpdStatus && srvUpdStatus.state !== 'idle'" style="margin-top:10px;">
-          <div class="progress-track"><div class="progress-fill" :style="{ width: `${srvUpdStatus.percent}%` }"></div></div>
-          <div class="mono" style="font-size:11px;color:var(--ink-2);display:flex;justify-content:space-between;">
-            <span>{{ srvUpdStatus.message }}</span>
-            <span>{{ srvUpdStatus.percent }}%</span>
+        <div v-if="srvUpdStatus && srvUpdStatus.state !== 'idle'" class="upd-progress-box">
+          <div class="progress-track">
+            <div
+              class="progress-fill"
+              :class="{
+                animated: srvUpdBusy && srvUpdStatus.percent > 0,
+                indeterminate: srvUpdBusy && srvUpdStatus.percent <= 0,
+              }"
+              :style="srvUpdBusy && srvUpdStatus.percent <= 0 ? undefined : { width: `${srvUpdStatus.percent}%` }"
+            ></div>
+          </div>
+          <div class="mono upd-progress-meta">
+            <span class="upd-stage-row">
+              <span class="tag mono" :class="srvUpdStatus.state === 'error' ? '' : srvUpdStatus.state === 'done' ? 'solid' : 'outline'">
+                {{ stageBadge(srvUpdStatus.state) }}
+              </span>
+              <span>{{ srvUpdStatus.message }}</span>
+            </span>
+            <span>{{ srvUpdBusy && srvUpdStatus.percent <= 0 ? '...' : `${srvUpdStatus.percent}%` }}</span>
           </div>
           <pre v-if="srvUpdStatus.logs?.length" class="upd-notes">{{ srvUpdStatus.logs.join('\n') }}</pre>
         </div>
@@ -420,6 +464,41 @@ onBeforeUnmount(() => {
 .panel-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 16px; }
 .upd-info { margin-top: 12px; padding: 10px; border: 1px solid var(--line); background: var(--bg-0); }
 .upd-notes { margin-top: 6px; font-size: 11.5px; white-space: pre-wrap; color: var(--ink-2); font-family: inherit; max-height: 120px; overflow-y: auto; }
-.progress-track { height: 6px; background: var(--bg-3); border: 1px solid var(--line); margin-bottom: 4px; }
-.progress-fill { height: 100%; background: var(--ink-1); transition: width 0.2s; }
+.upd-progress-box { margin-top: 10px; padding: 9px 10px; border: 1px solid var(--line); background: var(--bg-0); }
+.upd-progress-meta { font-size: 11px; color: var(--ink-2); display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.upd-stage-row { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.progress-track { height: 7px; background: var(--bg-3); border: 1px solid var(--line); margin-bottom: 6px; overflow: hidden; position: relative; }
+.progress-fill { height: 100%; background: var(--ink-1); transition: width 0.25s ease; }
+.progress-fill.animated {
+  background-image: linear-gradient(
+    -45deg,
+    rgba(255, 255, 255, 0.22) 25%,
+    transparent 25%,
+    transparent 50%,
+    rgba(255, 255, 255, 0.22) 50%,
+    rgba(255, 255, 255, 0.22) 75%,
+    transparent 75%,
+    transparent
+  );
+  background-size: 18px 18px;
+  animation: stripe-move 0.9s linear infinite;
+}
+.progress-fill.indeterminate {
+  width: 38%;
+  position: absolute;
+  left: 0;
+  animation: indet-slide 1.2s ease-in-out infinite;
+}
+@keyframes stripe-move {
+  from { background-position: 0 0; }
+  to { background-position: 18px 0; }
+}
+@keyframes indet-slide {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(320%); }
+}
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+.spin { animation: spin 0.9s linear infinite; }
 </style>

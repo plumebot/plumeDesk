@@ -3,7 +3,7 @@ import {
   DEFAULT_GITHUB_REPO,
   type UpdateCheckResult,
 } from '@/core/updater';
-import { detectPlatform, getAppVersion, type LocalHostStatus } from '@/bridge/native';
+import { detectPlatform, getAppVersion, type LocalHostStatus, type UpdateProgressEvent } from '@/bridge/native';
 
 export type ThemeMode = 'dark' | 'light';
 export type ViewName = 'login' | 'onboarding' | 'main' | 'remote';
@@ -134,7 +134,7 @@ const initTheme: ThemeMode =
 
 export const state = reactive({
   platform: detectPlatform(),
-  appVersion: '0.1.4',
+  appVersion: '0.1.5',
   theme: initTheme as ThemeMode,
   view: 'login' as ViewName,
   mainPane: 'devices' as MainPane,
@@ -172,11 +172,16 @@ export const state = reactive({
     ...loadJSON<Partial<UpdateSettings>>(STORAGE_KEYS.update, {}),
   },
   updateResult: null as UpdateCheckResult | null,
+  updateProgress: null as UpdateProgressEvent | null,
   updateChecking: false,
   updateError: '',
 
   toastMessage: '',
 });
+
+export const isAppUpdating = computed(() =>
+  Boolean(state.updateProgress && ['downloading', 'verifying', 'applying'].includes(state.updateProgress.stage)),
+);
 
 export const activeServer = computed<ServerProfile>(() => {
   return state.servers.find((s) => s.id === state.activeServerId) || state.servers[0];

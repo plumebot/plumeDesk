@@ -1508,6 +1508,13 @@ onBeforeUnmount(() => {
 
         <div class="d-sec">
           <div class="d-lbl mono">POWER &amp; UNLOCK</div>
+          <div
+            v-if="!secureDesktopOK"
+            class="mono"
+            style="font-size:10.5px;color:#fbbf24;background:rgba(251,191,36,0.08);border:1px solid rgba(251,191,36,0.3);padding:6px 8px;margin-bottom:8px;line-height:1.45;"
+          >
+            当前为普通用户模式，锁屏解锁/任务管理器/UAC 控制需在电脑端开启「无人值守服务」。
+          </div>
           <div class="setting-row">
             <span>锁屏自动解锁（本地 DPAPI）</span>
             <label class="switch"><input :checked="autoUnlockEnabled" type="checkbox" @change="toggleAutoUnlockPref" /><span class="slider"></span></label>

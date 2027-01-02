@@ -94,6 +94,7 @@ type trayMenuState struct {
 	WindowVisible    bool
 	HostRunning      bool
 	ServiceInstalled bool
+	ServiceRunning   bool
 	AutoStartEnabled bool
 }
 
@@ -366,7 +367,9 @@ func showTrayMenu(hwnd syscall.Handle, tc *trayController) {
 	}
 
 	hostStateTxt := "被控已停止"
-	if st.HostRunning {
+	if st.ServiceRunning {
+		hostStateTxt = "被控运行中 (服务)"
+	} else if st.HostRunning {
 		hostStateTxt = "被控运行中"
 	}
 	verTxt := st.Version

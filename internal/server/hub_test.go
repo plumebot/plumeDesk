@@ -668,3 +668,90 @@ func TestSecurityHeadersMiddleware(t *testing.T) {
 		t.Fatalf("expected X-Content-Type-Options nosniff, got %q", got)
 	}
 }
+
+func TestDeviceListRefreshAndMACHostDeduplication(t *testing.T) {
+	hub := NewHub(Config{Password: "secret123"})
+	ts := httptest.NewServer(http.HandlerFunc(hub.ServeWS))
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	dialAndAuth := func(role string) (*websocket.Conn, proto.SignalMsg) {
+		c, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+		if err != nil {
+			t.Fatalf("dial %s: %v", role, err)
+		}
+		if err := c.WriteJSON(proto.SignalMsg{Type: proto.MsgAuth, Token: "secret123", Role: role}); err != nil {
+			t.Fatalf("auth write %s: %v", role, err)
+		}
+		var resp proto.SignalMsg
+		if err := c.ReadJSON(&resp); err != nil || resp.Type != proto.MsgAuthOK {
+			t.Fatalf("auth %s failed: err=%v resp=%+v", role, err, resp)
+		}
+		return c, resp
+	}
+
+	clientConn, _ := dialAndAuth(proto.RoleClient)
+	defer clientConn.Close()
+	// Drain initial empty device_list
+	var initList proto.SignalMsg
+	if err := clientConn.ReadJSON(&initList); err != nil || initList.Type != proto.MsgDeviceList {
+		t.Fatalf("expected initial device_list, got err=%v msg=%+v", err, initList)
+	}
+
+	// Register first host with MAC
+	host1, auth1 := dialAndAuth(proto.RoleHost)
+	defer host1.Close()
+	_ = host1.WriteJSON(proto.SignalMsg{
+		Type:       proto.MsgHostRegister,
+		DeviceName: "DeskPC",
+		MACAddress: "AA:BB:CC:DD:EE:FF",
+		Width:      1920,
+		Height:     1080,
+	})
+	var list1 proto.SignalMsg
+	if err := clientConn.ReadJSON(&list1); err != nil || list1.Type != proto.MsgDeviceList || len(list1.Devices) != 1 {
+		t.Fatalf("expected 1 device after host1 register, got err=%v msg=%+v", err, list1)
+	}
+
+	// Register second host with the SAME MAC -> should evict host1
+	host2, auth2 := dialAndAuth(proto.RoleHost)
+	defer host2.Close()
+	_ = host2.WriteJSON(proto.SignalMsg{
+		Type:       proto.MsgHostRegister,
+		DeviceName: "DeskPC",
+		MACAddress: "aa:bb:cc:dd:ee:ff",
+		Width:      2560,
+		Height:     1440,
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	var latest proto.SignalMsg
+	for time.Now().Before(deadline) {
+		_ = clientConn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		if err := clientConn.ReadJSON(&latest); err != nil {
+			continue
+		}
+		if latest.Type == proto.MsgDeviceList && len(latest.Devices) == 1 && latest.Devices[0].DeviceID == auth2.DeviceID {
+			break
+		}
+	}
+	_ = clientConn.SetReadDeadline(time.Time{})
+	if len(latest.Devices) != 1 || latest.Devices[0].DeviceID != auth2.DeviceID || latest.Devices[0].Width != 2560 {
+		t.Fatalf("expected host1(%s) evicted by host2(%s), got %+v", auth1.DeviceID, auth2.DeviceID, latest.Devices)
+	}
+	if got := hub.HostCount(); got != 1 {
+		t.Fatalf("expected HostCount=1 after dedup, got %d", got)
+	}
+
+	// Explicit client MsgDeviceList refresh request
+	if err := clientConn.WriteJSON(proto.SignalMsg{Type: proto.MsgDeviceList}); err != nil {
+		t.Fatalf("send device_list refresh: %v", err)
+	}
+	var refreshed proto.SignalMsg
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := clientConn.ReadJSON(&refreshed); err != nil || refreshed.Type != proto.MsgDeviceList {
+		t.Fatalf("expected device_list reply, got err=%v msg=%+v", err, refreshed)
+	}
+	if len(refreshed.Devices) != 1 || !refreshed.Devices[0].Online || refreshed.Devices[0].DeviceID != auth2.DeviceID {
+		t.Fatalf("unexpected refreshed devices: %+v", refreshed.Devices)
+	}
+}

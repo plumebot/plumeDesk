@@ -614,6 +614,15 @@ func (h *Hub) handleMessage(p *peer, msg proto.SignalMsg) {
 	case proto.MsgPing:
 		_ = p.send(proto.SignalMsg{Type: proto.MsgPong})
 
+	case proto.MsgDeviceList:
+		if p.role != proto.RoleClient {
+			return
+		}
+		_ = p.send(proto.SignalMsg{
+			Type:    proto.MsgDeviceList,
+			Devices: h.snapshotDevices(),
+		})
+
 	case proto.MsgHostRegister:
 		if p.role != proto.RoleHost {
 			return
@@ -629,6 +638,7 @@ func (h *Hub) handleMessage(p *peer, msg proto.SignalMsg) {
 		cleanW := clampDim(msg.Width)
 		cleanH := clampDim(msg.Height)
 
+		var staleHosts []*peer
 		h.mu.Lock()
 		p.deviceName = cleanName
 		p.macAddress = cleanMAC
@@ -637,6 +647,14 @@ func (h *Hub) handleMessage(p *peer, msg proto.SignalMsg) {
 		p.encoder = cleanEncoder
 		p.hevcSupported = msg.HEVCSupported
 		key := knownDeviceKey(p.macAddress, p.deviceName, p.id)
+		if cleanMAC != "" {
+			for oid, old := range h.hosts {
+				if old != p && knownDeviceKey(old.macAddress, old.deviceName, old.id) == key {
+					delete(h.hosts, oid)
+					staleHosts = append(staleHosts, old)
+				}
+			}
+		}
 		prev, exists := h.known[key]
 		if !exists && len(h.known) >= maxKnownDevices {
 			h.evictOldestOfflineKnownLocked()
@@ -658,6 +676,11 @@ func (h *Hub) handleMessage(p *peer, msg proto.SignalMsg) {
 		}
 		h.known[key] = kd
 		h.mu.Unlock()
+
+		for _, old := range staleHosts {
+			log.Printf("[signal] evicting duplicate host %s replaced by %s (mac=%s)", old.id, p.id, cleanMAC)
+			_ = old.conn.Close()
+		}
 
 		if h.cfg.OnDevicesChange != nil {
 			go func() {

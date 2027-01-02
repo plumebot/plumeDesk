@@ -50,6 +50,12 @@ class PlumeBridge(
     private val trustedHosts: ConcurrentHashMap.KeySetView<String, Boolean>,
 ) {
     private val updating = AtomicBoolean(false)
+    @Volatile
+    private var lastUpdateStage = "downloading"
+    @Volatile
+    private var lastUpdatePercent = 0
+    @Volatile
+    private var lastUpdateMessage = "准备下载..."
     private val sha256Regex = Regex("^[a-fA-F0-9]{64}$")
     private val safeIdRegex = Regex("^[A-Za-z0-9_-]{1,64}$")
     private val downloads = ConcurrentHashMap<String, NativeDownloadSession>()
@@ -256,6 +262,21 @@ class PlumeBridge(
     }
 
     @JavascriptInterface
+    fun fetchUpdateManifestAsync(reqId: String, urlsJson: String) {
+        Thread({
+            val resultJson = fetchUpdateManifest(urlsJson)
+            val js = "window.__plumeOnManifestResult && window.__plumeOnManifestResult(${JSONObject.quote(reqId)}, ${JSONObject.quote(resultJson)});"
+            activity.runOnUiThread {
+                if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                try {
+                    webView.evaluateJavascript(js, null)
+                } catch (_: Exception) {
+                }
+            }
+        }, "plume-manifest-async").start()
+    }
+
+    @JavascriptInterface
     fun downloadAndInstallAPK(url: String, expectedSha256: String) {
         downloadAndInstallAPKCandidates(JSONArray().put(url).toString(), expectedSha256)
     }
@@ -285,21 +306,22 @@ class PlumeBridge(
             return
         }
         if (!updating.compareAndSet(false, true)) {
-            emitProgress("error", 0, "正在下载更新包，请勿重复操作")
+            emitProgress(lastUpdateStage, lastUpdatePercent, lastUpdateMessage)
             return
         }
 
         Thread({
             try {
-                emitProgress("downloading", 0, "正在下载 APK...")
+                emitProgress("downloading", 0, "正在连接更新源...")
                 val updDir = File(activity.cacheDir, "updates").apply { mkdirs() }
                 val apkFile = File(updDir, "plumedesk-update.apk")
                 var success = false
                 var lastErr = "下载失败"
 
-                for (cleanUrl in urls) {
+                for ((idx, cleanUrl) in urls.withIndex()) {
                     var conn: HttpURLConnection? = null
                     try {
+                        emitProgress("downloading", 0, "正在连接更新源 (${idx + 1}/${urls.size})...")
                         if (apkFile.exists()) apkFile.delete()
                         conn = openHttpsConnection(cleanUrl)
                         val status = conn.responseCode
@@ -311,6 +333,7 @@ class PlumeBridge(
                         val digest = MessageDigest.getInstance("SHA-256")
                         var downloaded = 0L
                         var lastPct = -1
+                        var lastEmitTs = 0L
 
                         conn.inputStream.use { input ->
                             FileOutputStream(apkFile).use { output ->
@@ -322,12 +345,21 @@ class PlumeBridge(
                                     output.write(buf, 0, n)
                                     digest.update(buf, 0, n)
                                     downloaded += n
+                                    val nowTs = System.currentTimeMillis()
                                     if (total > 0) {
                                         val pct = ((downloaded * 90) / total).toInt().coerceIn(0, 90)
-                                        if (pct >= lastPct + 5 || pct == 90) {
+                                        if (pct >= lastPct + 2 || nowTs - lastEmitTs >= 350L || pct == 90) {
                                             lastPct = pct
-                                            emitProgress("downloading", pct, "正在下载 APK...")
+                                            lastEmitTs = nowTs
+                                            emitProgress(
+                                                "downloading",
+                                                pct,
+                                                "正在下载 APK (${formatMB(downloaded)} / ${formatMB(total)})...",
+                                            )
                                         }
+                                    } else if (nowTs - lastEmitTs >= 350L) {
+                                        lastEmitTs = nowTs
+                                        emitProgress("downloading", 0, "正在下载 APK (${formatMB(downloaded)})...")
                                     }
                                 }
                             }
@@ -523,7 +555,15 @@ class PlumeBridge(
         }
     }
 
+    private fun formatMB(bytes: Long): String {
+        val mb = bytes.toDouble() / (1024.0 * 1024.0)
+        return String.format(java.util.Locale.US, "%.1fMB", mb)
+    }
+
     private fun emitProgress(stage: String, percent: Int, message: String) {
+        lastUpdateStage = stage
+        lastUpdatePercent = percent
+        lastUpdateMessage = message
         val obj = JSONObject().apply {
             put("stage", stage)
             put("percent", percent)

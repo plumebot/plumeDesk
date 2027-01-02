@@ -18,6 +18,7 @@ import AppSettingsView from './AppSettingsView.vue';
 const emit = defineEmits<{
   (e: 'connect-device', device: DeviceInfo, force?: boolean): void;
   (e: 'wol-device', device: DeviceInfo): void;
+  (e: 'refresh-devices'): void;
   (e: 'switch-server'): void;
   (e: 'logout'): void;
   (e: 'password-changed', newToken: string): void;
@@ -90,6 +91,7 @@ const emit = defineEmits<{
           v-if="state.mainPane === 'devices'"
           @connect="(d, f) => emit('connect-device', d, f)"
           @wol="(d) => emit('wol-device', d)"
+          @refresh="emit('refresh-devices')"
         />
         <div v-else-if="state.mainPane === 'files'">
           <div class="sec-head"><span class="num">03</span><span>// TRANSFER</span><span class="rule"></span><span class="diamond"></span></div>

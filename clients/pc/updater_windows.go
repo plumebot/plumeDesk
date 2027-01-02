@@ -404,8 +404,10 @@ if not "!ERRORLEVEL!"=="0" (
 )
 if "%PLUME_RESTART_SVC%"=="1" (
   sc.exe start PlumeDeskHost >NUL 2>&1
+  explorer.exe "%PLUME_EXE_PATH%"
+) else (
+  start "" "%PLUME_EXE_PATH%"
 )
-start "" "%PLUME_EXE_PATH%"
 cd /d "%TEMP%"
 start "" /b cmd /c "timeout /t 2 /nobreak >NUL & rmdir /S /Q ""%PLUME_TMP_DIR%"""
 `
@@ -413,13 +415,7 @@ start "" /b cmd /c "timeout /t 2 /nobreak >NUL & rmdir /S /Q ""%PLUME_TMP_DIR%""
 		return err
 	}
 
-	cmd := exec.Command("cmd.exe", "/C", batPath)
-	cmd.Dir = os.TempDir()
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: createNoWindowFlag,
-	}
-	cmd.Env = append(os.Environ(),
+	envVars := append(os.Environ(),
 		fmt.Sprintf("PLUME_PID=%d", pid),
 		"PLUME_EXTRACT_DIR="+extractDir,
 		"PLUME_EXE_DIR="+exeDir,
@@ -427,8 +423,43 @@ start "" /b cmd /c "timeout /t 2 /nobreak >NUL & rmdir /S /Q ""%PLUME_TMP_DIR%""
 		"PLUME_TMP_DIR="+tmpDir,
 		"PLUME_RESTART_SVC="+restartSvc,
 	)
-	if err := cmd.Start(); err != nil {
-		return err
+
+	startBatNormal := func() error {
+		cmd := exec.Command("cmd.exe", "/C", batPath)
+		cmd.Dir = os.TempDir()
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			HideWindow:    true,
+			CreationFlags: createNoWindowFlag,
+		}
+		cmd.Env = envVars
+		return cmd.Start()
+	}
+
+	if restartSvc == "1" {
+		// ShellExecuteExW("runas") does not inherit custom env vars into an elevated child,
+		// so write a small elevated wrapper script that sets them explicitly.
+		elevBatPath := filepath.Join(tmpDir, "apply_elevated.bat")
+		var b strings.Builder
+		b.WriteString("@echo off\r\n")
+		b.WriteString(fmt.Sprintf("set \"PLUME_PID=%d\"\r\n", pid))
+		b.WriteString(fmt.Sprintf("set \"PLUME_EXTRACT_DIR=%s\"\r\n", extractDir))
+		b.WriteString(fmt.Sprintf("set \"PLUME_EXE_DIR=%s\"\r\n", exeDir))
+		b.WriteString(fmt.Sprintf("set \"PLUME_EXE_PATH=%s\"\r\n", exePath))
+		b.WriteString(fmt.Sprintf("set \"PLUME_TMP_DIR=%s\"\r\n", tmpDir))
+		b.WriteString("set \"PLUME_RESTART_SVC=1\"\r\n")
+		b.WriteString(fmt.Sprintf("call \"%s\"\r\n", batPath))
+		if werr := os.WriteFile(elevBatPath, []byte(b.String()), 0644); werr != nil {
+			return werr
+		}
+		if err := shellExecuteRunAsNoWait("cmd.exe", "/C "+syscall.EscapeArg(elevBatPath)); err != nil {
+			if nerr := startBatNormal(); nerr != nil {
+				return nerr
+			}
+		}
+	} else {
+		if err := startBatNormal(); err != nil {
+			return err
+		}
 	}
 	launched = true
 	emitProgress(ctx, "done", 100, "正在重启至新版本...")

@@ -281,6 +281,16 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (::webView.isInitialized) {
+            webView.evaluateJavascript(
+                "window.__plumeOnAppResume && window.__plumeOnAppResume();",
+                null,
+            )
+        }
+    }
+
     override fun onDestroy() {
         globalLayoutListener?.let {
             try {

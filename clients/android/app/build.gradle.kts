@@ -3,8 +3,8 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val appVersionName = (project.findProperty("versionName") as String?) ?: "0.1.4"
-val appVersionCode = ((project.findProperty("versionCode") as String?)?.toIntOrNull()) ?: 5
+val appVersionName = (project.findProperty("versionName") as String?) ?: "0.1.5"
+val appVersionCode = ((project.findProperty("versionCode") as String?)?.toIntOrNull()) ?: 6
 
 android {
     namespace = "io.plumebot.plumedesk"

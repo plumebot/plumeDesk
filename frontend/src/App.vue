@@ -173,6 +173,24 @@ async function refreshHostStatus() {
   }
 }
 
+function onRefreshDevices() {
+  if (!state.token) return;
+  const ok = client.refreshDevices();
+  if (!ok) {
+    void connectSignaling();
+  }
+}
+
+function handleAppResume() {
+  if (state.view === 'main' && state.token) {
+    client.ensureAliveAndRefresh();
+  }
+}
+
+function onVisibilityChange() {
+  if (!document.hidden) handleAppResume();
+}
+
 async function silentCheckUpdate() {
   if (state.platform === 'web' || !state.updateSettings.autoCheck) return;
   try {
@@ -191,6 +209,17 @@ let offHostStatus: (() => void) | null = null;
 let offTrayAction: (() => void) | null = null;
 
 onMounted(async () => {
+  window.__plumeOnUpdateProgress = (evt) => {
+    state.updateProgress = evt;
+    if (evt.stage === 'error' && evt.message) {
+      toast(evt.message);
+    }
+  };
+  window.__plumeOnAppResume = handleAppResume;
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  window.addEventListener('online', handleAppResume);
+  window.addEventListener('focus', handleAppResume);
+
   await initAppMeta();
   void refreshHostStatus();
   if (state.platform === 'pc') {
@@ -224,6 +253,11 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', onVisibilityChange);
+  window.removeEventListener('online', handleAppResume);
+  window.removeEventListener('focus', handleAppResume);
+  window.__plumeOnAppResume = undefined;
+  window.__plumeOnUpdateProgress = undefined;
   offHostStatus?.();
   offTrayAction?.();
   client.closeWS();
@@ -248,6 +282,7 @@ onBeforeUnmount(() => {
     v-else
     @connect-device="onConnectDevice"
     @wol-device="onWOLDevice"
+    @refresh-devices="onRefreshDevices"
     @switch-server="onSwitchServer"
     @logout="onLogout"
     @password-changed="onPasswordChanged"

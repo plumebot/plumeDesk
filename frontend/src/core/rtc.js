@@ -66,6 +66,8 @@ export class PlumeClient {
     this._allowAutoReconnect = true;
     this._reconnectTimer = null;
     this._reconnectDelayMs = 1500;
+    this._lastWSActivityTs = 0;
+    this._refreshFallbackTimer = null;
   }
 
   connectWS(token, totp = '', opts = {}) {
@@ -73,6 +75,7 @@ export class PlumeClient {
       clearTimeout(this._reconnectTimer);
       this._reconnectTimer = null;
     }
+    this._clearRefreshFallback();
     this.stopSession(false);
     if (this.ws) {
       const old = this.ws;
@@ -93,6 +96,7 @@ export class PlumeClient {
     this.ws = ws;
 
     ws.onopen = () => {
+      this._lastWSActivityTs = Date.now();
       this.h.onWSState?.('open');
       const auth = { type: 'auth', token, role: 'client' };
       if (totp) auth.totp = totp;
@@ -100,6 +104,7 @@ export class PlumeClient {
     };
 
     ws.onmessage = (ev) => {
+      this._lastWSActivityTs = Date.now();
       let msg;
       try {
         msg = JSON.parse(ev.data);
@@ -142,11 +147,56 @@ export class PlumeClient {
     this._lastPassword = token || '';
   }
 
+  _clearRefreshFallback() {
+    if (this._refreshFallbackTimer) {
+      clearTimeout(this._refreshFallbackTimer);
+      this._refreshFallbackTimer = null;
+    }
+  }
+
   _startWSPing() {
     this._stopWSPing();
     this.wsPingTimer = setInterval(() => {
-      this.sendSignal({ type: 'ping' });
-    }, 25000);
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        if (this._lastWSActivityTs > 0 && Date.now() - this._lastWSActivityTs > 35000) {
+          this._reconnectDelayMs = 800;
+          try { this.ws.close(); } catch {}
+          return;
+        }
+        this.sendSignal({ type: 'ping' });
+      }
+    }, 15000);
+  }
+
+  refreshDevices() {
+    if (!this._lastPassword) return false;
+    this._clearRefreshFallback();
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this._authenticated) {
+      this.connectWS(this._lastPassword, '', { allowReconnect: true, serverUrl: this._serverUrl });
+      return true;
+    }
+    this.sendSignal({ type: 'device_list' });
+    this.sendSignal({ type: 'ping' });
+    // Fallback reconnect for half-open sockets or older servers that do not reply to MsgDeviceList.
+    this._refreshFallbackTimer = setTimeout(() => {
+      this._refreshFallbackTimer = null;
+      if (!this._manualClose && this._lastPassword) {
+        this._reconnectDelayMs = 800;
+        this.connectWS(this._lastPassword, '', { allowReconnect: true, serverUrl: this._serverUrl });
+      }
+    }, 1500);
+    return true;
+  }
+
+  ensureAliveAndRefresh() {
+    if (!this._lastPassword || this._manualClose) return;
+    const stale = this._lastWSActivityTs > 0 && Date.now() - this._lastWSActivityTs > 20000;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this._authenticated || stale) {
+      this._reconnectDelayMs = 800;
+      this.connectWS(this._lastPassword, '', { allowReconnect: true, serverUrl: this._serverUrl });
+      return;
+    }
+    this.refreshDevices();
   }
 
   _stopWSPing() {
@@ -160,6 +210,7 @@ export class PlumeClient {
     this._manualClose = true;
     this._authenticated = false;
     this._stopWSPing();
+    this._clearRefreshFallback();
     if (this._reconnectTimer) {
       clearTimeout(this._reconnectTimer);
       this._reconnectTimer = null;
@@ -201,6 +252,7 @@ export class PlumeClient {
         this.h.onAuthErr?.(msg.message || '认证失败', msg);
         break;
       case 'device_list':
+        this._clearRefreshFallback();
         this.h.onDevices?.(msg.devices || []);
         break;
       case 'offer':

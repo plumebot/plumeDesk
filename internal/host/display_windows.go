@@ -5,6 +5,7 @@ package host
 import (
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"runtime"
 	"strings"
@@ -37,8 +38,11 @@ const (
 	privacyTimerID   = 1
 	privacyTimerMs   = 16
 	blackBrush       = 4
+	smCxCursor       = 13
+	smCyCursor       = 14
 	smCxVirtual      = 78
 	smCyVirtual      = 79
+	zbidUIAccess     = 2
 
 	hwndTopmost            = ^uintptr(0) // (HWND)-1
 	hwndBottom             = uintptr(1)  // (HWND)1
@@ -73,11 +77,8 @@ const (
 
 var (
 	modGDI32                       = windows.NewLazySystemDLL("gdi32.dll")
-	modMagnification               = windows.NewLazySystemDLL("Magnification.dll")
-	procMagInitialize              = modMagnification.NewProc("MagInitialize")
-	procMagUninitialize            = modMagnification.NewProc("MagUninitialize")
-	procMagShowSystemCursor        = modMagnification.NewProc("MagShowSystemCursor")
 	procGetStockObject             = modGDI32.NewProc("GetStockObject")
+	procCreateWindowInBand         = user32.NewProc("CreateWindowInBand")
 	procSetLayeredWindowAttributes = user32.NewProc("SetLayeredWindowAttributes")
 	procSetWindowDisplayAffinity   = user32.NewProc("SetWindowDisplayAffinity")
 	procShowWindow                 = user32.NewProc("ShowWindow")
@@ -122,8 +123,9 @@ var (
 
 	standardOCRCursors = []uintptr{
 		32512, 32513, 32514, 32515, 32516,
-		32631, 32642, 32643, 32644, 32645,
-		32646, 32648, 32649, 32650, 32651,
+		32631, 32640, 32641, 32642, 32643,
+		32644, 32645, 32646, 32648, 32649,
+		32650, 32651, 32671, 32672,
 	}
 )
 
@@ -224,42 +226,55 @@ type PrivacyScreen struct {
 }
 
 type privacyCursorHider struct {
-	usingMag    bool
-	magInited   bool
 	usingSysCur bool
 	blank       uintptr
 	saved       map[uintptr]uintptr
 }
 
-func (h *privacyCursorHider) Hide(hInst uintptr) {
-	if procMagInitialize.Find() == nil && procMagShowSystemCursor.Find() == nil {
-		if ok, _, _ := procMagInitialize.Call(); ok != 0 {
-			h.magInited = true
-			if shown, _, _ := procMagShowSystemCursor.Call(0); shown != 0 {
-				h.usingMag = true
-				return
-			}
-			if procMagUninitialize.Find() == nil {
-				_, _, _ = procMagUninitialize.Call()
-			}
-			h.magInited = false
-		}
+func cursorMaskDimensions(cw, ch int) (width, height, byteLen int) {
+	if cw <= 0 {
+		cw = 32
 	}
+	if ch <= 0 {
+		ch = 32
+	}
+	if cw < 16 {
+		cw = 16
+	} else if cw > 128 {
+		cw = 128
+	}
+	if ch < 16 {
+		ch = 16
+	} else if ch > 128 {
+		ch = 128
+	}
+	// Align width up to a multiple of 8 for 1-bpp monochrome cursor masks.
+	cw = (cw + 7) &^ 7
+	stride := cw / 8
+	return cw, ch, stride * ch
+}
 
-	// Fallback: replace standard system cursors with a 1x1 transparent cursor.
-	andMask := [1]byte{0xFF}
-	xorMask := [1]byte{0x00}
+func (h *privacyCursorHider) Hide(hInst uintptr) {
+	// Always use native-sized transparent cursor replacement via SetSystemCursor
+	// because MagShowSystemCursor(FALSE) returns TRUE as a no-op without an active zoom transform.
+	cw, ch, maskLen := cursorMaskDimensions(getSystemMetric(smCxCursor), getSystemMetric(smCyCursor))
+	andMask := make([]byte, maskLen)
+	for i := range andMask {
+		andMask[i] = 0xFF
+	}
+	xorMask := make([]byte, maskLen)
 	blank, _, _ := procCreateCursor.Call(
-		hInst, 0, 0, 1, 1,
+		hInst, 0, 0, uintptr(cw), uintptr(ch),
 		uintptr(unsafe.Pointer(&andMask[0])),
 		uintptr(unsafe.Pointer(&xorMask[0])),
 	)
 	if blank == 0 {
+		log.Printf("[privacy] CreateCursor(%dx%d) failed", cw, ch)
 		return
 	}
 	h.blank = blank
 	h.saved = make(map[uintptr]uintptr, len(standardOCRCursors))
-	replaced := false
+	replaced := 0
 	for _, id := range standardOCRCursors {
 		orig, _, _ := procLoadCursorW.Call(0, id)
 		if orig != 0 {
@@ -269,34 +284,30 @@ func (h *privacyCursorHider) Hide(hInst uintptr) {
 		}
 		if dupBlank, _, _ := procCopyIcon.Call(blank); dupBlank != 0 {
 			if ok, _, _ := procSetSystemCursor.Call(dupBlank, id); ok != 0 {
-				replaced = true
+				replaced++
 			} else {
 				_, _, _ = procDestroyCursor.Call(dupBlank)
 			}
 		}
 	}
-	h.usingSysCur = replaced
+	h.usingSysCur = replaced > 0
+	log.Printf("[privacy] system cursor hidden: replaced=%d/%d size=%dx%d", replaced, len(standardOCRCursors), cw, ch)
 }
 
 func (h *privacyCursorHider) Reassert() {
-	if h.usingMag && procMagShowSystemCursor.Find() == nil {
-		_, _, _ = procMagShowSystemCursor.Call(0)
+	if h.blank == 0 || !h.usingSysCur {
+		return
+	}
+	for _, id := range standardOCRCursors {
+		if dupBlank, _, _ := procCopyIcon.Call(h.blank); dupBlank != 0 {
+			if ok, _, _ := procSetSystemCursor.Call(dupBlank, id); ok == 0 {
+				_, _, _ = procDestroyCursor.Call(dupBlank)
+			}
+		}
 	}
 }
 
 func (h *privacyCursorHider) Restore() {
-	if h.usingMag {
-		if procMagShowSystemCursor.Find() == nil {
-			_, _, _ = procMagShowSystemCursor.Call(1)
-		}
-		h.usingMag = false
-	}
-	if h.magInited {
-		if procMagUninitialize.Find() == nil {
-			_, _, _ = procMagUninitialize.Call()
-		}
-		h.magInited = false
-	}
 	if h.usingSysCur {
 		allRestored := len(h.saved) > 0
 		for id, saved := range h.saved {
@@ -479,6 +490,9 @@ func getProcessBaseName(pid uint32) string {
 }
 
 func shouldSuppressPopup(hwnd uintptr, cls string, explorerPID uint32) bool {
+	if cls == "Windows.UI.Core.CoreWindow" {
+		return explorerPID != 0 && getWindowPID(hwnd) == explorerPID
+	}
 	if !isSuppressedPopupClass(cls) {
 		return false
 	}
@@ -626,36 +640,71 @@ func (p *PrivacyScreen) createOverlayWindows(hInst uintptr) ([]privacyWindowEntr
 		}
 	}
 
+	exStyle := uintptr(wsExTopmost | wsExToolWindow | wsExTransparent | wsExLayered | wsExNoActivate)
+	canInBand := procCreateWindowInBand.Find() == nil
+	usedInBand := false
+
 	for _, r := range rects {
 		w := int(r.Right - r.Left)
 		h := int(r.Bottom - r.Top)
 		if w <= 0 || h <= 0 {
 			continue
 		}
-		hwnd, _, createErr := procCreateWindowExW.Call(
-			wsExTopmost|wsExToolWindow|wsExTransparent|wsExLayered|wsExNoActivate,
-			uintptr(unsafe.Pointer(cn)),
-			uintptr(unsafe.Pointer(title)),
-			wsPopup,
-			uintptr(r.Left), uintptr(r.Top), uintptr(w), uintptr(h),
-			0, 0, hInst, 0,
-		)
-		if hwnd == 0 {
-			cleanup()
-			return nil, fmt.Errorf("CreateWindowExW privacy overlay: %w", createErr)
+		var hwnd uintptr
+		var createErr error
+		var affOK uintptr
+		var affErr error
+
+		if canInBand {
+			hwnd, _, _ = procCreateWindowInBand.Call(
+				exStyle,
+				uintptr(unsafe.Pointer(cn)),
+				uintptr(unsafe.Pointer(title)),
+				wsPopup,
+				uintptr(r.Left), uintptr(r.Top), uintptr(w), uintptr(h),
+				0, 0, hInst, 0,
+				zbidUIAccess,
+			)
+			if hwnd != 0 {
+				_, _, _ = procSetLayeredWindowAttributes.Call(hwnd, 0, 255, lwaAlpha)
+				affOK, _, affErr = procSetWindowDisplayAffinity.Call(hwnd, wdaExcludeCap)
+				if affOK != 0 {
+					usedInBand = true
+				} else {
+					_, _, _ = procDestroyWindow.Call(hwnd)
+					hwnd = 0
+				}
+			}
 		}
-		_, _, _ = procSetLayeredWindowAttributes.Call(hwnd, 0, 255, lwaAlpha)
-		// CRITICAL: Only show overlay if OS guarantees it is excluded from screen capture.
-		if ok, _, affErr := procSetWindowDisplayAffinity.Call(hwnd, wdaExcludeCap); ok == 0 {
-			_, _, _ = procDestroyWindow.Call(hwnd)
-			cleanup()
-			return nil, fmt.Errorf("系统不支持防截屏隐私层 (WDA_EXCLUDEFROMCAPTURE): %w", affErr)
+
+		if hwnd == 0 {
+			hwnd, _, createErr = procCreateWindowExW.Call(
+				exStyle,
+				uintptr(unsafe.Pointer(cn)),
+				uintptr(unsafe.Pointer(title)),
+				wsPopup,
+				uintptr(r.Left), uintptr(r.Top), uintptr(w), uintptr(h),
+				0, 0, hInst, 0,
+			)
+			if hwnd == 0 {
+				cleanup()
+				return nil, fmt.Errorf("CreateWindowExW privacy overlay: %w", createErr)
+			}
+			_, _, _ = procSetLayeredWindowAttributes.Call(hwnd, 0, 255, lwaAlpha)
+			// CRITICAL: Only show overlay if OS guarantees it is excluded from screen capture.
+			affOK, _, affErr = procSetWindowDisplayAffinity.Call(hwnd, wdaExcludeCap)
+			if affOK == 0 {
+				_, _, _ = procDestroyWindow.Call(hwnd)
+				cleanup()
+				return nil, fmt.Errorf("系统不支持防截屏隐私层 (WDA_EXCLUDEFROMCAPTURE): %w", affErr)
+			}
 		}
 		created = append(created, privacyWindowEntry{hwnd: hwnd, rect: r})
 	}
 	if len(created) == 0 {
 		return nil, errors.New("未检测到活动显示器")
 	}
+	log.Printf("[privacy] created %d overlay window(s) (uiAccessBand=%v)", len(created), usedInBand)
 	for _, e := range created {
 		_, _, _ = procShowWindow.Call(e.hwnd, swShowNA)
 		w := e.rect.Right - e.rect.Left

@@ -3,6 +3,7 @@ export type PlatformKind = 'pc' | 'android' | 'web';
 export interface LocalHostStatus {
   running: boolean;
   serviceInstalled: boolean;
+  serviceRunning?: boolean;
   pid: number;
   lastLog: string;
   serverUrl: string;
@@ -48,6 +49,7 @@ interface AndroidBridge {
   hideSoftKeyboard?: () => void;
   trustCertHost?: (host: string, allow: boolean) => void;
   fetchUpdateManifest?: (urlsJson: string) => string;
+  fetchUpdateManifestAsync?: (reqId: string, urlsJson: string) => void;
   downloadAndInstallAPK?: (url: string, sha256: string) => void;
   downloadAndInstallAPKCandidates?: (urlsJson: string, sha256: string) => void;
   openExternal?: (url: string) => void;
@@ -69,6 +71,8 @@ declare global {
     };
     PlumeAndroid?: AndroidBridge;
     __plumeOnUpdateProgress?: (evt: UpdateProgressEvent) => void;
+    __plumeOnManifestResult?: (reqId: string, rawJson: string) => void;
+    __plumeOnAppResume?: () => void;
     __plumeOnBackPressed?: () => boolean;
     __plumeOnImeHeight?: (heightPx: number, containerResized?: boolean) => void;
   }
@@ -94,7 +98,7 @@ export async function getAppVersion(): Promise<string> {
       return window.PlumeAndroid.getVersion();
     } catch {}
   }
-  return '0.1.4';
+  return '0.1.5';
 }
 
 export function minimizeWindow(): void {
@@ -238,13 +242,49 @@ export async function fetchNativeUpdateManifest(
   if (p === 'pc' && window.go?.main?.App?.FetchUpdateManifest) {
     return window.go.main.App.FetchUpdateManifest(urls);
   }
-  if (p === 'android' && window.PlumeAndroid?.fetchUpdateManifest) {
-    const raw = window.PlumeAndroid.fetchUpdateManifest(JSON.stringify(urls));
-    const parsed = JSON.parse(raw) as { ok?: boolean; body?: string; usedUrl?: string; error?: string };
-    if (!parsed.ok || !parsed.body) {
-      throw new Error(parsed.error || '无法拉取更新清单');
+  if (p === 'android' && window.PlumeAndroid) {
+    if (window.PlumeAndroid.fetchUpdateManifestAsync) {
+      const reqId = `mf_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const raw = await new Promise<string>((resolve, reject) => {
+        const prev = window.__plumeOnManifestResult;
+        const timer = setTimeout(() => {
+          if (window.__plumeOnManifestResult === handler) {
+            window.__plumeOnManifestResult = prev;
+          }
+          reject(new Error('拉取更新清单超时'));
+        }, 25000);
+        const handler = (id: string, json: string) => {
+          if (id !== reqId) {
+            prev?.(id, json);
+            return;
+          }
+          clearTimeout(timer);
+          window.__plumeOnManifestResult = prev;
+          resolve(json);
+        };
+        window.__plumeOnManifestResult = handler;
+        try {
+          window.PlumeAndroid?.fetchUpdateManifestAsync?.(reqId, JSON.stringify(urls));
+        } catch (err) {
+          clearTimeout(timer);
+          window.__plumeOnManifestResult = prev;
+          reject(err instanceof Error ? err : new Error('拉取更新清单失败'));
+        }
+      });
+      const parsed = JSON.parse(raw) as { ok?: boolean; body?: string; usedUrl?: string; error?: string };
+      if (!parsed.ok || !parsed.body) {
+        throw new Error(parsed.error || '无法拉取更新清单');
+      }
+      return { body: parsed.body, usedUrl: parsed.usedUrl || urls[0] || '' };
     }
-    return { body: parsed.body, usedUrl: parsed.usedUrl || urls[0] || '' };
+    if (window.PlumeAndroid.fetchUpdateManifest) {
+      const raw = window.PlumeAndroid.fetchUpdateManifest(JSON.stringify(urls));
+      const parsed = JSON.parse(raw) as { ok?: boolean; body?: string; usedUrl?: string; error?: string };
+      if (!parsed.ok || !parsed.body) {
+        throw new Error(parsed.error || '无法拉取更新清单');
+      }
+      return { body: parsed.body, usedUrl: parsed.usedUrl || urls[0] || '' };
+    }
   }
   return null;
 }

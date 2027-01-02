@@ -105,8 +105,31 @@ func installService(extraArgs []string) error {
 	defer m.Disconnect()
 
 	if existing, err := m.OpenService(serviceName); err == nil {
+		log.Printf("[service] 检测到已有服务 %s，正在停止并重新安装...", serviceName)
+		_, _ = existing.Control(svc.Stop)
+		stopDeadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(stopDeadline) {
+			st, qerr := existing.Query()
+			if qerr != nil || st.State == svc.Stopped {
+				break
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+		if derr := existing.Delete(); derr != nil {
+			existing.Close()
+			return fmt.Errorf("删除旧服务 %s 失败: %w", serviceName, derr)
+		}
 		existing.Close()
-		return fmt.Errorf("服务 %s 已存在，请先运行 uninstall", serviceName)
+
+		goneDeadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(goneDeadline) {
+			probe, perr := m.OpenService(serviceName)
+			if perr != nil {
+				break
+			}
+			probe.Close()
+			time.Sleep(250 * time.Millisecond)
+		}
 	}
 
 	for _, a := range extraArgs {
@@ -138,10 +161,22 @@ func installService(extraArgs []string) error {
 	_ = ensureSoftwareSASPolicy()
 
 	if err := s.Start(); err != nil {
-		log.Printf("[service] 警告: 服务已安装但立即启动失败: %v", err)
-	} else {
-		log.Printf("[service] 服务 %s 已启动", serviceName)
+		return fmt.Errorf("服务已安装但启动失败: %w", err)
 	}
+	startDeadline := time.Now().Add(5 * time.Second)
+	running := false
+	for time.Now().Before(startDeadline) {
+		st, qerr := s.Query()
+		if qerr == nil && st.State == svc.Running {
+			running = true
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if !running {
+		return fmt.Errorf("服务 %s 已安装但未能在 5 秒内进入运行状态", serviceName)
+	}
+	log.Printf("[service] 服务 %s 已启动", serviceName)
 
 	log.Printf("[service] 已安装 Windows 服务 %s (%s)", serviceName, exePath)
 	return nil
