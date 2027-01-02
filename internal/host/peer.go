@@ -70,6 +70,7 @@ type PeerSession struct {
 	encFPS                 atomic.Int64 // stored as fps * 10
 	mouseInputSeq          atomic.Uint64
 	autoUnlockTriedForLock atomic.Bool
+	lastLocked             atomic.Bool
 	closed                 atomic.Bool
 }
 
@@ -514,6 +515,12 @@ func (ps *PeerSession) sendStatusPong(ts int64) {
 	privOn := ps.privacy != nil && ps.privacy.Enabled()
 	vddAvail := ps.virtualDisplay
 	locked := IsSessionLocked()
+	prevLocked := ps.lastLocked.Swap(locked)
+	if prevLocked != locked && ps.injector != nil {
+		go func() {
+			_ = ps.injector.SyncDesktopNow()
+		}()
+	}
 	if !locked {
 		ps.autoUnlockTriedForLock.Store(false)
 	}
@@ -616,6 +623,13 @@ func (ps *PeerSession) audioLoop() {
 }
 
 func (ps *PeerSession) cursorLoop() {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	var desk ThreadDesktopSwitcher
+	_ = desk.Sync(false)
+	lastDeskSync := time.Now()
+
 	ticker := time.NewTicker(33 * time.Millisecond)
 	defer ticker.Stop()
 
@@ -626,6 +640,10 @@ func (ps *PeerSession) cursorLoop() {
 	first := true
 
 	sendCurrent := func() {
+		if time.Since(lastDeskSync) >= 200*time.Millisecond {
+			_ = desk.Sync(false)
+			lastDeskSync = time.Now()
+		}
 		if ps.syncMonitorRect() {
 			ps.sendStatusPong(0)
 		}

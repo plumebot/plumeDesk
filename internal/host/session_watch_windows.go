@@ -13,10 +13,12 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 const (
 	genericAllDesktop     = 0x10000000
+	desktopInputAccess    = 0x000001FF
 	desktopReadObjects    = 0x0001
 	desktopSwitchDesktop  = 0x0100
 	genericRead           = 0x80000000
@@ -172,11 +174,58 @@ func GetThreadDesktopName() string {
 	return desktopName(hDesk)
 }
 
+// openInputDesktopForInput opens the current input desktop with rights that allow SendInput.
+// Never fall back to read-only rights: SetThreadDesktop accepts them, but SendInput then fails with ERROR_ACCESS_DENIED (5).
+func openInputDesktopForInput() (uintptr, error) {
+	var lastErr error
+	for _, access := range []uintptr{genericAllDesktop, maximumAllowed, desktopInputAccess} {
+		hDesk, _, err := procOpenInputDesktop.Call(0, 0, access)
+		if hDesk != 0 {
+			return hDesk, nil
+		}
+		lastErr = err
+	}
+	return 0, fmt.Errorf("OpenInputDesktop: %w", lastErr)
+}
+
+// ThreadDesktopSwitcher tracks an OS-locked thread's active input desktop handle so that
+// old handles are closed only after switching away (CloseDesktop fails with ERROR_BUSY while active).
+type ThreadDesktopSwitcher struct {
+	ownedDesk uintptr
+	synced    bool
+}
+
+// Sync attaches the calling OS thread to the current input desktop with input-capable rights.
+// When force is true, it always re-opens and re-attaches even if the desktop name matches.
+func (s *ThreadDesktopSwitcher) Sync(force bool) error {
+	hDesk, err := openInputDesktopForInput()
+	if err != nil {
+		return err
+	}
+	inName := desktopName(hDesk)
+	curName := GetThreadDesktopName()
+	if !force && s.synced && inName != "" && strings.EqualFold(inName, curName) {
+		_, _, _ = procCloseDesktop.Call(hDesk)
+		return nil
+	}
+	ok, _, serr := procSetThreadDesktop.Call(hDesk)
+	if ok == 0 {
+		_, _, _ = procCloseDesktop.Call(hDesk)
+		return fmt.Errorf("SetThreadDesktop(%s): %w", inName, serr)
+	}
+	if s.ownedDesk != 0 && s.ownedDesk != hDesk {
+		_, _, _ = procCloseDesktop.Call(s.ownedDesk)
+	}
+	s.ownedDesk = hDesk
+	s.synced = true
+	return nil
+}
+
 // GetInputDesktopName returns the name of the current active input desktop (Default/Winlogon/UAC).
 func GetInputDesktopName() (string, error) {
-	hDesk, _, err := procOpenInputDesktop.Call(0, 0, genericRead|desktopReadObjects|desktopSwitchDesktop)
+	hDesk, _, err := procOpenInputDesktop.Call(0, 0, maximumAllowed)
 	if hDesk == 0 {
-		hDesk, _, err = procOpenInputDesktop.Call(0, 0, maximumAllowed)
+		hDesk, _, err = procOpenInputDesktop.Call(0, 0, genericRead|desktopReadObjects|desktopSwitchDesktop)
 	}
 	if hDesk == 0 {
 		return "", fmt.Errorf("OpenInputDesktop: %w", err)
@@ -188,15 +237,9 @@ func GetInputDesktopName() (string, error) {
 
 // SyncInputDesktop attaches the calling thread to the current input desktop (Default/Winlogon/UAC).
 func SyncInputDesktop() error {
-	hDesk, _, err := procOpenInputDesktop.Call(0, 0, genericAllDesktop)
-	if hDesk == 0 {
-		hDesk, _, err = procOpenInputDesktop.Call(0, 0, genericRead|desktopReadObjects|desktopSwitchDesktop)
-	}
-	if hDesk == 0 {
-		hDesk, _, err = procOpenInputDesktop.Call(0, 0, maximumAllowed)
-	}
-	if hDesk == 0 {
-		return fmt.Errorf("OpenInputDesktop: %w", err)
+	hDesk, err := openInputDesktopForInput()
+	if err != nil {
+		return err
 	}
 	ok, _, serr := procSetThreadDesktop.Call(hDesk)
 	_, _, _ = procCloseDesktop.Call(hDesk)
@@ -208,12 +251,9 @@ func SyncInputDesktop() error {
 
 // SyncInputDesktopIfChanged switches the calling thread's desktop only when it differs from the input desktop.
 func SyncInputDesktopIfChanged() error {
-	hDesk, _, err := procOpenInputDesktop.Call(0, 0, genericRead|desktopReadObjects|desktopSwitchDesktop)
-	if hDesk == 0 {
-		hDesk, _, err = procOpenInputDesktop.Call(0, 0, maximumAllowed)
-	}
-	if hDesk == 0 {
-		return fmt.Errorf("OpenInputDesktop: %w", err)
+	hDesk, err := openInputDesktopForInput()
+	if err != nil {
+		return err
 	}
 	inName := desktopName(hDesk)
 	curName := GetThreadDesktopName()
@@ -227,6 +267,18 @@ func SyncInputDesktopIfChanged() error {
 		return fmt.Errorf("SetThreadDesktop(%s): %w", inName, serr)
 	}
 	return nil
+}
+
+// IsCADRequired reports whether Windows policy requires Ctrl+Alt+Del before showing the sign-in box.
+func IsCADRequired() bool {
+	const keyPath = `SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, keyPath, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	defer k.Close()
+	val, _, err := k.GetIntegerValue("DisableCAD")
+	return err == nil && val == 0
 }
 
 // IsSessionLocked reports whether the current interactive console session is locked (Winlogon).

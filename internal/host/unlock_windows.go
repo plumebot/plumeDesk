@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -283,31 +284,96 @@ func (m *UnlockManager) UnlockNow(injector *InputInjector, overrideSecret string
 	}
 	defer zeroBytes(secretBytes)
 
-	// Wake and dismiss Windows lock screen curtain.
-	injector.MoveRel(1, 0)
-	injector.MoveRel(-1, 0)
-	injector.Key("Space", true)
-	time.Sleep(40 * time.Millisecond)
-	injector.Key("Space", false)
-	time.Sleep(550 * time.Millisecond)
+	// Wait briefly for the Winlogon secure desktop to become active after lock triggers.
+	initialDesk, _ := GetInputDesktopName()
+	sawNonWinlogon := !strings.EqualFold(initialDesk, "Winlogon")
+	winlogonDeadline := time.Now().Add(2500 * time.Millisecond)
+	curDesk := initialDesk
+	for !strings.EqualFold(curDesk, "Winlogon") && time.Now().Before(winlogonDeadline) {
+		if !IsSessionLocked() {
+			return true, "已成功解锁桌面"
+		}
+		time.Sleep(100 * time.Millisecond)
+		curDesk, _ = GetInputDesktopName()
+	}
+	if sawNonWinlogon && strings.EqualFold(curDesk, "Winlogon") {
+		time.Sleep(500 * time.Millisecond)
+	}
 
-	// Inject secret directly via Unicode SendInput (never via clipboard).
-	injector.TypeTextBytes(secretBytes)
+	if serr := injector.SyncDesktopNow(); serr != nil {
+		log.Printf("[unlock] SyncDesktopNow warning before unlock: %v", serr)
+	}
+	injector.ReleaseAllKeys()
+
+	// Wake display and dismiss Windows lock screen curtain.
+	injector.WakeDisplay()
+	injector.MoveRel(2, 0)
+	injector.MoveRel(-2, 0)
+	time.Sleep(150 * time.Millisecond)
+
+	if IsCADRequired() {
+		if err := SendSAS(); err != nil {
+			log.Printf("[unlock] SendSAS warning: %v", err)
+		}
+		time.Sleep(750 * time.Millisecond)
+	} else {
+		injector.Key("Space", true)
+		time.Sleep(45 * time.Millisecond)
+		injector.Key("Space", false)
+		time.Sleep(850 * time.Millisecond)
+	}
+
+	if !IsSessionLocked() {
+		_ = injector.SyncDesktopNow()
+		log.Printf("[unlock] desktop unlocked")
+		return true, "已成功解锁桌面"
+	}
+
+	// Clear any pre-existing characters or space captured by the password box.
+	injector.Key("ControlLeft", true)
+	time.Sleep(20 * time.Millisecond)
+	injector.Key("KeyA", true)
+	time.Sleep(25 * time.Millisecond)
+	injector.Key("KeyA", false)
+	time.Sleep(20 * time.Millisecond)
+	injector.Key("ControlLeft", false)
+	time.Sleep(40 * time.Millisecond)
+	for n := 0; n < 2; n++ {
+		injector.Key("Backspace", true)
+		time.Sleep(25 * time.Millisecond)
+		injector.Key("Backspace", false)
+		time.Sleep(35 * time.Millisecond)
+	}
+	time.Sleep(80 * time.Millisecond)
+
+	if !IsSessionLocked() {
+		_ = injector.SyncDesktopNow()
+		log.Printf("[unlock] desktop unlocked")
+		return true, "已成功解锁桌面"
+	}
+
+	// Inject secret via paced real VK+ScanCode keystrokes (never via clipboard, never logged).
+	injector.TypeSecretBytes(secretBytes, func() bool { return !IsSessionLocked() })
 	zeroBytes(secretBytes)
 
-	time.Sleep(180 * time.Millisecond)
+	// Allow Windows Hello PIN auto-submit before sending Enter.
+	time.Sleep(350 * time.Millisecond)
 	if IsSessionLocked() {
 		injector.Key("Enter", true)
-		time.Sleep(40 * time.Millisecond)
+		time.Sleep(45 * time.Millisecond)
 		injector.Key("Enter", false)
 	}
 
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if !IsSessionLocked() {
+			_ = injector.SyncDesktopNow()
+			log.Printf("[unlock] desktop unlocked")
 			return true, "已成功解锁桌面"
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
+	finalDesk, _ := GetInputDesktopName()
+	log.Printf("[unlock] unlock did not clear lock state (desktop=%q)", finalDesk)
 	return false, "解锁未生效，请检查密码/PIN 是否正确，或直接在画面中输入"
 }

@@ -282,6 +282,7 @@ func stopService() error {
 
 func runWindowsService(extraArgs []string) error {
 	initServiceFileLog()
+	_ = ensureSoftwareSASPolicy()
 	exePath, err := os.Executable()
 	if err != nil {
 		return err

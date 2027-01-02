@@ -4,7 +4,9 @@ package host
 
 import (
 	"reflect"
+	"runtime"
 	"testing"
+	"unsafe"
 )
 
 func TestBuildWorkerArgs(t *testing.T) {
@@ -65,5 +67,56 @@ func TestCalcWorkerRestartBackoff(t *testing.T) {
 	}
 	if got := calcWorkerRestartBackoff(10).Seconds(); got != 30 {
 		t.Fatalf("backoff(10) = %vs, want 30s", got)
+	}
+}
+
+func TestSyncInputDesktopAllowsSendInput(t *testing.T) {
+	errCh := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		var move rawInput
+		move.inputType = inputMouse
+		*(*mouseInput)(unsafe.Pointer(&move.data[0])) = mouseInput{dx: 0, dy: 0, dwFlags: mouseEventMove}
+
+		checkSend := func(stage string) bool {
+			r, err := sendRawDirect(move)
+			if r != 1 {
+				t.Errorf("%s: SendInput returned %d (err=%v), want 1 (read-only desktop handle regression?)", stage, r, err)
+				return false
+			}
+			return true
+		}
+
+		if err := SyncInputDesktop(); err != nil {
+			errCh <- err
+			return
+		}
+		if !checkSend("SyncInputDesktop") {
+			errCh <- nil
+			return
+		}
+
+		if err := SyncInputDesktopIfChanged(); err != nil {
+			errCh <- err
+			return
+		}
+		if !checkSend("SyncInputDesktopIfChanged") {
+			errCh <- nil
+			return
+		}
+
+		var desk ThreadDesktopSwitcher
+		if err := desk.Sync(true); err != nil {
+			errCh <- err
+			return
+		}
+		checkSend("ThreadDesktopSwitcher.Sync(true)")
+		errCh <- nil
+	}()
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("desktop sync failed: %v", err)
 	}
 }

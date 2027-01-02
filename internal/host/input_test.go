@@ -156,3 +156,37 @@ func TestResolveEffectiveMonCountAndVirtualDisplayMismatch(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveASCIIKeystroke(t *testing.T) {
+	cases := []struct {
+		name      string
+		r         rune
+		vkScan    int16
+		capsOn    bool
+		wantVK    uint16
+		wantShift bool
+		wantOK    bool
+	}{
+		{"lower_caps_off", 'a', 0x0041, false, 0x41, false, true},
+		{"lower_caps_on", 'a', 0x0041, true, 0x41, true, true},
+		{"upper_caps_off", 'A', 0x0141, false, 0x41, true, true},
+		{"upper_caps_on", 'A', 0x0141, true, 0x41, false, true},
+		{"digit_caps_on", '1', 0x0031, true, 0x31, false, true},
+		{"symbol_shift_caps_on", '!', 0x0131, true, 0x31, true, true},
+		{"altgr_fallback", '@', 0x0632, false, 0, false, false},
+		{"ctrl_fallback", 'a', 0x0241, false, 0, false, false},
+		{"unmapped_fallback", '~', -1, false, 0, false, false},
+		{"non_ascii_fallback", '中', 0x0041, false, 0, false, false},
+		{"ctrl_char_fallback", '\n', 0x000D, false, 0, false, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vk, shift, ok := resolveASCIIKeystroke(tc.r, tc.vkScan, tc.capsOn)
+			if vk != tc.wantVK || shift != tc.wantShift || ok != tc.wantOK {
+				t.Fatalf("resolveASCIIKeystroke(%q, 0x%x, %v) = (0x%x, %v, %v), want (0x%x, %v, %v)",
+					tc.r, uint16(tc.vkScan), tc.capsOn, vk, shift, ok, tc.wantVK, tc.wantShift, tc.wantOK)
+			}
+		})
+	}
+}

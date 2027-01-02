@@ -3,6 +3,7 @@
 package host
 
 import (
+	"log"
 	"runtime"
 	"sync"
 	"time"
@@ -13,27 +14,30 @@ import (
 )
 
 var (
-	user32                  = windows.NewLazySystemDLL("user32.dll")
-	procSendInput           = user32.NewProc("SendInput")
-	procMapVKeyW            = user32.NewProc("MapVirtualKeyW")
-	procGetSystemMetrics    = user32.NewProc("GetSystemMetrics")
-	procSetDPIAwarenessCtx  = user32.NewProc("SetProcessDpiAwarenessContext")
-	procSetProcessDPIAware  = user32.NewProc("SetProcessDPIAware")
-	shcore                  = windows.NewLazySystemDLL("shcore.dll")
-	procSetProcessDpiAware  = shcore.NewProc("SetProcessDpiAwareness")
-	procOpenClip            = user32.NewProc("OpenClipboard")
-	procCloseClip           = user32.NewProc("CloseClipboard")
-	procEmptyClip           = user32.NewProc("EmptyClipboard")
-	procGetClipData         = user32.NewProc("GetClipboardData")
-	procSetClipData         = user32.NewProc("SetClipboardData")
+	user32                      = windows.NewLazySystemDLL("user32.dll")
+	procSendInput               = user32.NewProc("SendInput")
+	procMapVKeyW                = user32.NewProc("MapVirtualKeyW")
+	procVkKeyScanW              = user32.NewProc("VkKeyScanW")
+	procGetKeyState             = user32.NewProc("GetKeyState")
+	procGetSystemMetrics        = user32.NewProc("GetSystemMetrics")
+	procSetDPIAwarenessCtx      = user32.NewProc("SetProcessDpiAwarenessContext")
+	procSetProcessDPIAware      = user32.NewProc("SetProcessDPIAware")
+	shcore                      = windows.NewLazySystemDLL("shcore.dll")
+	procSetProcessDpiAware      = shcore.NewProc("SetProcessDpiAwareness")
+	procOpenClip                = user32.NewProc("OpenClipboard")
+	procCloseClip               = user32.NewProc("CloseClipboard")
+	procEmptyClip               = user32.NewProc("EmptyClipboard")
+	procGetClipData             = user32.NewProc("GetClipboardData")
+	procSetClipData             = user32.NewProc("SetClipboardData")
 
-	kernel32         = windows.NewLazySystemDLL("kernel32.dll")
-	procGlobalAlloc  = kernel32.NewProc("GlobalAlloc")
-	procGlobalLock   = kernel32.NewProc("GlobalLock")
-	procGlobalUnlock = kernel32.NewProc("GlobalUnlock")
-	procGlobalSize   = kernel32.NewProc("GlobalSize")
-	procGlobalFree   = kernel32.NewProc("GlobalFree")
-	procRtlMoveMem   = kernel32.NewProc("RtlMoveMemory")
+	kernel32                    = windows.NewLazySystemDLL("kernel32.dll")
+	procSetThreadExecutionState = kernel32.NewProc("SetThreadExecutionState")
+	procGlobalAlloc             = kernel32.NewProc("GlobalAlloc")
+	procGlobalLock              = kernel32.NewProc("GlobalLock")
+	procGlobalUnlock            = kernel32.NewProc("GlobalUnlock")
+	procGlobalSize              = kernel32.NewProc("GlobalSize")
+	procGlobalFree              = kernel32.NewProc("GlobalFree")
+	procRtlMoveMem              = kernel32.NewProc("RtlMoveMemory")
 )
 
 const (
@@ -55,6 +59,12 @@ const (
 	keyEventExtendedKey = 0x0001
 	keyEventKeyUp       = 0x0002
 	keyEventUnicode     = 0x0004
+
+	vkLShift  = 0xA0
+	vkCapital = 0x14
+
+	esSystemRequired  = 0x00000001
+	esDisplayRequired = 0x00000002
 
 	cfUnicodeText = 13
 	gmemMoveable  = 0x0002
@@ -140,9 +150,15 @@ func getSystemMetric(index int) int {
 	return int(int32(r))
 }
 
-func sendRawDirect(in rawInput) uintptr {
-	r, _, _ := procSendInput.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in))
-	return r
+func sendRawDirect(in rawInput) (uintptr, error) {
+	r, _, err := procSendInput.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in))
+	return r, err
+}
+
+type inputCmd struct {
+	raw      rawInput
+	syncOnly bool
+	done     chan error
 }
 
 // InputInjector injects mouse/keyboard events via Win32 SendInput on a dedicated OS-locked thread
@@ -157,9 +173,9 @@ type InputInjector struct {
 	monHeight int
 	monCount  int
 
-	cmdCh    chan rawInput
-	closeCh  chan struct{}
-	doneCh   chan struct{}
+	cmdCh     chan inputCmd
+	closeCh   chan struct{}
+	doneCh    chan struct{}
 	closeOnce sync.Once
 	startOnce sync.Once
 }
@@ -167,7 +183,7 @@ type InputInjector struct {
 func NewInputInjector() *InputInjector {
 	return &InputInjector{
 		pressed: make(map[string]KeyInfo),
-		cmdCh:   make(chan rawInput, 256),
+		cmdCh:   make(chan inputCmd, 256),
 		closeCh: make(chan struct{}),
 		doneCh:  make(chan struct{}),
 	}
@@ -184,25 +200,67 @@ func (i *InputInjector) workerLoop() {
 	defer runtime.UnlockOSThread()
 	defer close(i.doneCh)
 
+	var desk ThreadDesktopSwitcher
 	var lastSync time.Time
-	_ = SyncInputDesktopIfChanged()
+	var lastErrLog time.Time
+	_ = desk.Sync(true)
 	lastSync = time.Now()
 
 	for {
 		select {
 		case <-i.closeCh:
 			return
-		case in := <-i.cmdCh:
-			if time.Since(lastSync) >= 150*time.Millisecond {
-				_ = SyncInputDesktopIfChanged()
+		case cmd := <-i.cmdCh:
+			if cmd.syncOnly {
+				err := desk.Sync(true)
+				lastSync = time.Now()
+				if cmd.done != nil {
+					cmd.done <- err
+				}
+				continue
+			}
+			if time.Since(lastSync) >= 50*time.Millisecond {
+				_ = desk.Sync(false)
 				lastSync = time.Now()
 			}
-			if sendRawDirect(in) == 0 {
-				_ = SyncInputDesktopIfChanged()
+			if r, err := sendRawDirect(cmd.raw); r == 0 {
+				_ = desk.Sync(true)
 				lastSync = time.Now()
-				_ = sendRawDirect(in)
+				if r2, err2 := sendRawDirect(cmd.raw); r2 == 0 && time.Since(lastErrLog) >= 2*time.Second {
+					lastErrLog = time.Now()
+					inDesk, _ := GetInputDesktopName()
+					log.Printf("[input] SendInput failed after forced desktop sync: err=%v (prev=%v) threadDesk=%q inputDesk=%q",
+						err2, err, GetThreadDesktopName(), inDesk)
+				}
 			}
 		}
+	}
+}
+
+// SyncDesktopNow forces the dedicated input thread to re-attach to the active input desktop
+// with input-capable rights and waits for completion.
+func (i *InputInjector) SyncDesktopNow() error {
+	i.ensureWorker()
+	done := make(chan error, 1)
+	select {
+	case <-i.closeCh:
+		return nil
+	case i.cmdCh <- inputCmd{syncOnly: true, done: done}:
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-i.closeCh:
+		return nil
+	case <-time.After(2 * time.Second):
+		return nil
+	}
+}
+
+// WakeDisplay nudges Windows to wake the display and stay awake while unlocking.
+func (i *InputInjector) WakeDisplay() {
+	if procSetThreadExecutionState.Find() == nil {
+		_, _, _ = procSetThreadExecutionState.Call(esSystemRequired | esDisplayRequired)
 	}
 }
 
@@ -214,7 +272,7 @@ func (i *InputInjector) sendRaw(in rawInput) {
 	default:
 	}
 	select {
-	case i.cmdCh <- in:
+	case i.cmdCh <- inputCmd{raw: in}:
 	case <-i.closeCh:
 	}
 }
@@ -426,11 +484,97 @@ func (i *InputInjector) sendVK(ki KeyInfo, down bool) {
 
 const maxTypeTextRunes = 4096
 
+func isCapsLockOn() bool {
+	if procGetKeyState.Find() != nil {
+		return false
+	}
+	r, _, _ := procGetKeyState.Call(vkCapital)
+	return (r & 1) != 0
+}
+
+func resolveASCIIKeystroke(r rune, vkScan int16, capsOn bool) (vk uint16, needShift bool, ok bool) {
+	if r < 0x20 || r > 0x7E || vkScan == -1 {
+		return 0, false, false
+	}
+	vk = uint16(vkScan & 0xFF)
+	shiftState := uint16((vkScan >> 8) & 0xFF)
+	// Skip Ctrl/Alt/AltGr chords and fall back to Unicode injection.
+	if (shiftState & 0x06) != 0 {
+		return 0, false, false
+	}
+	needShift = (shiftState & 0x01) != 0
+	if ((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) && capsOn {
+		needShift = !needShift
+	}
+	return vk, needShift, true
+}
+
+func (i *InputInjector) typeRunesPaced(runes []rune, hold, gap time.Duration, shouldAbort func() bool) {
+	if len(runes) == 0 {
+		return
+	}
+	defer func() {
+		for idx := range runes {
+			runes[idx] = 0
+		}
+	}()
+
+	_ = i.SyncDesktopNow()
+	capsOn := isCapsLockOn()
+	shiftScanRaw, _, _ := procMapVKeyW.Call(vkLShift, 0)
+	shiftScan := uint16(shiftScanRaw)
+	canVkScan := procVkKeyScanW.Find() == nil
+
+	for idx, r := range runes {
+		if shouldAbort != nil && shouldAbort() {
+			return
+		}
+		usedVK := false
+		if canVkScan && r >= 0x20 && r <= 0x7E {
+			rawScan, _, _ := procVkKeyScanW.Call(uintptr(uint16(r)))
+			if vk, needShift, ok := resolveASCIIKeystroke(r, int16(rawScan), capsOn); ok {
+				usedVK = true
+				scanRaw, _, _ := procMapVKeyW.Call(uintptr(vk), 0)
+				scan := uint16(scanRaw)
+				if needShift {
+					i.sendKeybd(keybdInput{wVk: vkLShift, wScan: shiftScan})
+					time.Sleep(5 * time.Millisecond)
+				}
+				i.sendKeybd(keybdInput{wVk: vk, wScan: scan})
+				if hold > 0 {
+					time.Sleep(hold)
+				}
+				i.sendKeybd(keybdInput{wVk: vk, wScan: scan, dwFlags: keyEventKeyUp})
+				if needShift {
+					time.Sleep(5 * time.Millisecond)
+					i.sendKeybd(keybdInput{wVk: vkLShift, wScan: shiftScan, dwFlags: keyEventKeyUp})
+				}
+			}
+		}
+		if !usedVK {
+			for _, u := range utf16.Encode([]rune{r}) {
+				i.sendKeybd(keybdInput{wScan: u, dwFlags: keyEventUnicode})
+				if hold > 0 {
+					time.Sleep(hold)
+				}
+				i.sendKeybd(keybdInput{wScan: u, dwFlags: keyEventUnicode | keyEventKeyUp})
+			}
+		}
+		if idx < len(runes)-1 && gap > 0 {
+			time.Sleep(gap)
+		}
+	}
+}
+
 // TypeText injects arbitrary Unicode text (handy for mobile soft keyboards and unlock secrets).
 func (i *InputInjector) TypeText(text string) {
 	runes := []rune(text)
 	if len(runes) > maxTypeTextRunes {
 		runes = runes[:maxTypeTextRunes]
+	}
+	if IsSessionLocked() {
+		i.typeRunesPaced(runes, 10*time.Millisecond, 15*time.Millisecond, nil)
+		return
 	}
 	for _, u := range utf16.Encode(runes) {
 		i.sendKeybd(keybdInput{wScan: u, dwFlags: keyEventUnicode})
@@ -438,8 +582,9 @@ func (i *InputInjector) TypeText(text string) {
 	}
 }
 
-// TypeTextBytes injects Unicode text from a byte slice so callers can immediately zero sensitive memory.
-func (i *InputInjector) TypeTextBytes(secret []byte) {
+// TypeSecretBytes injects a password/PIN from a byte slice using paced real VK+ScanCode keystrokes
+// (with Unicode fallback for non-ASCII) so Windows 10/11 LogonUI accepts it reliably, and zeroes memory.
+func (i *InputInjector) TypeSecretBytes(secret []byte, shouldAbort func() bool) {
 	if len(secret) == 0 {
 		return
 	}
@@ -447,13 +592,12 @@ func (i *InputInjector) TypeTextBytes(secret []byte) {
 	if len(runes) > maxTypeTextRunes {
 		runes = runes[:maxTypeTextRunes]
 	}
-	for _, u := range utf16.Encode(runes) {
-		i.sendKeybd(keybdInput{wScan: u, dwFlags: keyEventUnicode})
-		i.sendKeybd(keybdInput{wScan: u, dwFlags: keyEventUnicode | keyEventKeyUp})
-	}
-	for idx := range runes {
-		runes[idx] = 0
-	}
+	i.typeRunesPaced(runes, 12*time.Millisecond, 22*time.Millisecond, shouldAbort)
+}
+
+// TypeTextBytes injects Unicode text from a byte slice so callers can immediately zero sensitive memory.
+func (i *InputInjector) TypeTextBytes(secret []byte) {
+	i.TypeSecretBytes(secret, nil)
 }
 
 // IsCtrlAltDown reports whether either Ctrl and either Alt modifier are currently pressed.

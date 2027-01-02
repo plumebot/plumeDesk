@@ -289,6 +289,7 @@ function submitUnlockModal() {
     props.client.sendUnlockConfig({ secret: pw, autoUnlock: unlockAutoAfterSave.value });
   } else {
     props.client.sendUnlockNow(pw, unlockSaveCred.value, unlockSaveCred.value ? unlockAutoAfterSave.value : undefined);
+    toast('正在尝试解锁...');
   }
   unlockPasswordInput.value = '';
   unlockModalOpen.value = false;
