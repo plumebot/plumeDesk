@@ -53,7 +53,6 @@ const touchStageEl = ref<HTMLElement | null>(null);
 const videoEl = ref<HTMLVideoElement | null>(null);
 const cursorEl = ref<HTMLElement | null>(null);
 const padOverlayEl = ref<HTMLElement | null>(null);
-const padEditorBarEl = ref<HTMLElement | null>(null);
 const keyboardRef = ref<InstanceType<typeof MobileKeyboardPanel> | null>(null);
 
 const connecting = ref(true);
@@ -95,11 +94,111 @@ const scaleHeight = ref(state.prefs.scaleHeight);
 const codec = ref(state.prefs.codec);
 const hevcSupported = ref(Boolean(props.device.hevc_supported));
 
-const softText = ref('');
 const gamepadOn = ref(false);
 const padEditing = ref(false);
 const physPadCount = ref(0);
 const physPadAvail = ref<boolean | null>(null);
+
+// Virtual gamepad reactive snapshot & add-button modal state
+type PadShape = 'circle' | 'square' | 'pill' | 'diamond';
+type PadItemKind = 'key' | 'mouse' | 'macro';
+interface PadSelectedInfo {
+  id: string;
+  kind: string;
+  label: string;
+  shape: PadShape | null;
+  scale: number;
+  opacity: number;
+}
+interface PadSnapshot {
+  profiles: Array<{ id: string; name: string }>;
+  activeProfileId: string;
+  camEnabled: boolean;
+  camSens: number;
+  selected: PadSelectedInfo | null;
+}
+const padState = ref<PadSnapshot>({
+  profiles: [],
+  activeProfileId: 'fps_default',
+  camEnabled: true,
+  camSens: 1.4,
+  selected: null,
+});
+const padAddModalOpen = ref(false);
+const padAddKind = ref<PadItemKind>('key');
+const padAddSingleCode = ref('KeyE');
+const padAddSingleLabel = ref('E');
+const padAddMouseBtn = ref(0);
+const padAddMouseLabel = ref('LMB');
+const padAddMacroMods = ref<string[]>(['ControlLeft']);
+const padAddMacroMainCode = ref('KeyC');
+const padAddMacroMainLabel = ref('C');
+const padAddShape = ref<PadShape>('circle');
+const padAddCustomLabel = ref('');
+
+const PAD_SHAPES: Array<{ value: PadShape; title: string }> = [
+  { value: 'circle', title: '圆形' },
+  { value: 'square', title: '方形' },
+  { value: 'pill', title: '胶囊' },
+  { value: 'diamond', title: '菱形' },
+];
+const PAD_MOD_OPTIONS = [
+  { code: 'ControlLeft', label: 'Ctrl' },
+  { code: 'ShiftLeft', label: 'Shift' },
+  { code: 'AltLeft', label: 'Alt' },
+  { code: 'MetaLeft', label: 'Win' },
+];
+const PAD_KEY_GROUPS: Array<{ title: string; keys: Array<[string, string]> }> = [
+  {
+    title: '常用 / 控制',
+    keys: [
+      ['Esc', 'Escape'], ['Tab', 'Tab'], ['Space', 'Space'], ['Enter', 'Enter'],
+      ['Shift', 'ShiftLeft'], ['Ctrl', 'ControlLeft'], ['Alt', 'AltLeft'], ['Win', 'MetaLeft'],
+      ['⌫', 'Backspace'], ['Del', 'Delete'], ['↑', 'ArrowUp'], ['↓', 'ArrowDown'],
+      ['←', 'ArrowLeft'], ['→', 'ArrowRight'],
+    ],
+  },
+  {
+    title: '字母 A–Z',
+    keys: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('').map((ch) => [ch, `Key${ch}`] as [string, string]),
+  },
+  {
+    title: '数字 0–9',
+    keys: '1234567890'.split('').map((ch) => [ch, `Digit${ch}`] as [string, string]),
+  },
+  {
+    title: '功能键 F1–F12',
+    keys: Array.from({ length: 12 }, (_, i) => [`F${i + 1}`, `F${i + 1}`] as [string, string]),
+  },
+];
+const PAD_MACRO_KEYS: Array<[string, string]> = [
+  ['C', 'KeyC'], ['V', 'KeyV'], ['X', 'KeyX'], ['Z', 'KeyZ'], ['A', 'KeyA'], ['S', 'KeyS'],
+  ['E', 'KeyE'], ['F', 'KeyF'], ['Q', 'KeyQ'], ['R', 'KeyR'], ['G', 'KeyG'], ['1', 'Digit1'],
+  ['2', 'Digit2'], ['3', 'Digit3'], ['4', 'Digit4'], ['Tab', 'Tab'], ['Esc', 'Escape'],
+  ['Space', 'Space'], ['D', 'KeyD'], ['F4', 'F4'],
+];
+const PAD_MACRO_PRESETS: Array<{ label: string; mods: string[]; mainCode: string; mainLabel: string }> = [
+  { label: 'Ctrl+C', mods: ['ControlLeft'], mainCode: 'KeyC', mainLabel: 'C' },
+  { label: 'Ctrl+V', mods: ['ControlLeft'], mainCode: 'KeyV', mainLabel: 'V' },
+  { label: 'Ctrl+Z', mods: ['ControlLeft'], mainCode: 'KeyZ', mainLabel: 'Z' },
+  { label: 'Ctrl+S', mods: ['ControlLeft'], mainCode: 'KeyS', mainLabel: 'S' },
+  { label: 'Alt+Tab', mods: ['AltLeft'], mainCode: 'Tab', mainLabel: 'Tab' },
+  { label: 'Shift+E', mods: ['ShiftLeft'], mainCode: 'KeyE', mainLabel: 'E' },
+];
+const padAddPreviewCode = computed(() => {
+  if (padAddKind.value === 'key') return padAddSingleCode.value;
+  if (padAddKind.value === 'mouse') return `mouse:${padAddMouseBtn.value}`;
+  return [...padAddMacroMods.value, padAddMacroMainCode.value].filter(Boolean).join('+');
+});
+const padAddPreviewLabel = computed(() => {
+  const custom = padAddCustomLabel.value.trim();
+  if (custom) return custom;
+  if (padAddKind.value === 'key') return padAddSingleLabel.value;
+  if (padAddKind.value === 'mouse') return padAddMouseLabel.value;
+  const modLabels = padAddMacroMods.value
+    .map((m) => PAD_MOD_OPTIONS.find((o) => o.code === m)?.label || m);
+  return [...modLabels, padAddMacroMainLabel.value].filter(Boolean).join('+');
+});
 
 // File transfer state
 const fileReady = ref(false);
@@ -122,6 +221,9 @@ const moreMenuOpen = ref(false);
 const dockTopPct = ref(46);
 const virtualMouseOpen = ref(false);
 const dragLocked = ref(false);
+const cursorVisible = ref(false);
+const cursorShape = ref('default');
+const cursorDragging = ref(false);
 const keyboardOpen = ref(false);
 const keyboardMode = ref<'phone' | 'pc'>('phone');
 const panMode = ref(false);
@@ -488,10 +590,24 @@ function toggleTouchModeQuick() {
   setTouchMode(state.prefs.touchMode === 'trackpad' ? 'direct' : 'trackpad');
 }
 
+function closeVirtualMouse() {
+  virtualMouseOpen.value = false;
+  if (dragLocked.value) {
+    dragLocked.value = false;
+    touchCtrl?.setDragLock(false);
+  }
+}
+
 function toggleVirtualMouse() {
-  virtualMouseOpen.value = !virtualMouseOpen.value;
-  if (virtualMouseOpen.value && state.prefs.touchMode !== 'trackpad') {
+  if (virtualMouseOpen.value) {
+    closeVirtualMouse();
+    return;
+  }
+  virtualMouseOpen.value = true;
+  if (state.prefs.touchMode !== 'trackpad') {
     setTouchMode('trackpad');
+  } else {
+    cursorVisible.value = true;
   }
 }
 
@@ -576,7 +692,10 @@ function toggleOrientation() {
 function toggleVirtualPad() {
   gamepadOn.value = !gamepadOn.value;
   padManager?.setVisible(gamepadOn.value);
-  if (!gamepadOn.value) padEditing.value = false;
+  if (!gamepadOn.value) {
+    padEditing.value = false;
+    padAddModalOpen.value = false;
+  }
 }
 
 function togglePadEdit() {
@@ -585,7 +704,60 @@ function togglePadEdit() {
     padManager?.setVisible(true);
   }
   padEditing.value = !padEditing.value;
+  if (!padEditing.value) padAddModalOpen.value = false;
   padManager?.setEditing(padEditing.value);
+}
+
+function onPadProfileChange(ev: Event) {
+  const id = (ev.target as HTMLSelectElement).value;
+  padManager?.setProfile(id);
+}
+
+function onPadNewProfile() {
+  const name = prompt('输入新键位方案名称：', `自定义方案 ${padState.value.profiles.length + 1}`);
+  if (!name) return;
+  padManager?.createProfile(name);
+}
+
+function onPadToggleMacroMod(code: string) {
+  if (padAddMacroMods.value.includes(code)) {
+    padAddMacroMods.value = padAddMacroMods.value.filter((m) => m !== code);
+  } else {
+    padAddMacroMods.value = [...padAddMacroMods.value, code];
+  }
+}
+
+function onPadApplyMacroPreset(preset: { mods: string[]; mainCode: string; mainLabel: string }) {
+  padAddMacroMods.value = [...preset.mods];
+  padAddMacroMainCode.value = preset.mainCode;
+  padAddMacroMainLabel.value = preset.mainLabel;
+}
+
+function onPadConfirmAdd() {
+  const label = padAddPreviewLabel.value;
+  const spec: Record<string, unknown> = {
+    kind: padAddKind.value,
+    label,
+    shape: padAddShape.value,
+  };
+  if (padAddKind.value === 'key') {
+    spec.code = padAddSingleCode.value;
+  } else if (padAddKind.value === 'mouse') {
+    spec.mouse = padAddMouseBtn.value;
+  } else {
+    spec.macro = padAddPreviewCode.value;
+  }
+  padManager?.addItem(spec);
+  padAddCustomLabel.value = '';
+  padAddModalOpen.value = false;
+  toast(`已添加按钮「${label}」`);
+}
+
+function onPadEditDone() {
+  padEditing.value = false;
+  padAddModalOpen.value = false;
+  padManager?.setEditing(false);
+  toast('键位布局已保存');
 }
 
 function sendKeyEvent(payload: { code: string; down: boolean }) {
@@ -602,12 +774,6 @@ function sendCombo(combo: string) {
 function sendTextRaw(text: string) {
   if (!text) return;
   props.client.sendCtrl({ type: 'type_text', text });
-}
-
-function sendText() {
-  if (!softText.value) return;
-  sendTextRaw(softText.value);
-  softText.value = '';
 }
 
 async function pullClipboard() {
@@ -649,12 +815,6 @@ function onUploadFiles(ev: Event) {
     void fileClient?.uploadFiles(input.files, fileCurPath.value);
     input.value = '';
   }
-}
-
-function onTextKeydown(ev: KeyboardEvent) {
-  if (ev.isComposing) return;
-  ev.preventDefault();
-  sendText();
 }
 
 function onDragEnter() {
@@ -705,8 +865,8 @@ function getFallbackSize() {
 
 function handlePointerLockChange() {
   pointerLocked.value = document.pointerLockElement === videoEl.value;
-  if (!isTouch && !pointerLocked.value && cursorEl.value) {
-    cursorEl.value.classList.add('hidden');
+  if (!isTouch && !pointerLocked.value) {
+    cursorVisible.value = false;
   }
 }
 
@@ -752,6 +912,10 @@ onMounted(async () => {
 
   // Android hardware back closes overlays step-by-step before exiting session
   window.__plumeOnBackPressed = () => {
+    if (padAddModalOpen.value) {
+      padAddModalOpen.value = false;
+      return true;
+    }
     if (unlockModalOpen.value) {
       unlockModalOpen.value = false;
       return true;
@@ -830,6 +994,11 @@ onMounted(async () => {
         onClickFeedback(fb: { x: number; y: number; kind: string }) {
           spawnRipple(fb.x, fb.y, fb.kind);
         },
+        onCursorStateChange(st: { visible: boolean; shape: string; dragging: boolean }) {
+          cursorVisible.value = st.visible;
+          cursorShape.value = st.shape;
+          cursorDragging.value = st.dragging;
+        },
       },
     );
     if (isTouch) {
@@ -850,10 +1019,14 @@ onMounted(async () => {
     try {
       padManager = new VirtualGamepadManager(
         padOverlayEl.value,
-        padEditorBarEl.value,
+        null,
         props.client,
         (m: string) => toast(m),
+        (snap: PadSnapshot) => {
+          padState.value = snap;
+        },
       );
+      padState.value = padManager.getSnapshot();
     } catch (e) {
       console.warn('VirtualGamepadManager init failed', e);
     }
@@ -946,12 +1119,9 @@ onMounted(async () => {
     const hasShape = typeof shape === 'string' && shape.length > 0;
     if (hasShape && videoEl.value) videoEl.value.style.cursor = shape;
     touchCtrl?.applyRemoteCursor(shape, normX, normY);
-    if (hasShape && !isTouch && cursorEl.value) {
-      if (pointerLocked.value && shape !== 'none') {
-        cursorEl.value.classList.remove('hidden');
-      } else {
-        cursorEl.value.classList.add('hidden');
-      }
+    if (hasShape && !isTouch) {
+      cursorVisible.value = pointerLocked.value && shape !== 'none';
+      cursorShape.value = shape || 'default';
     }
   };
   props.client.h.onClipboardData = async (text: string, auto: boolean) => {
@@ -1042,7 +1212,17 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- High-contrast SVG virtual cursor (tip anchored at 0,0) -->
-    <div ref="cursorEl" class="virtual-cursor hidden" :class="{ dragging: dragLocked }">
+    <div
+      ref="cursorEl"
+      class="virtual-cursor"
+      :class="{
+        hidden: !cursorVisible,
+        dragging: dragLocked || cursorDragging,
+        'cursor-text': cursorShape === 'text',
+        'cursor-pointer': cursorShape === 'pointer',
+        'cursor-none': cursorShape === 'none' && !dragLocked && !virtualMouseOpen,
+      }"
+    >
       <svg class="cursor-arrow" width="24" height="24" viewBox="0 0 24 24" fill="none">
         <path
           d="M2 2L2 19.5L6.6 15.2L9.8 22L12.5 20.7L9.3 14.1L15.5 14.1L2 2Z"
@@ -1067,27 +1247,206 @@ onBeforeUnmount(() => {
 
     <!-- Virtual Gamepad Overlay -->
     <div ref="padOverlayEl" class="gamepad-overlay" :class="{ hidden: !gamepadOn, editing: padEditing }"></div>
-    <div ref="padEditorBarEl" class="pad-editor-bar" :class="{ hidden: !padEditing }">
-      <select id="pad-profile-select" class="select" style="width:120px;padding:3px 6px;"></select>
-      <button id="pad-profile-new" type="button" class="btn ghost sm">新建</button>
-      <button id="pad-profile-del" type="button" class="btn ghost sm">删方案</button>
-      <button id="pad-profile-reset" type="button" class="btn ghost sm">重置</button>
-      <button id="pad-add-btn" type="button" class="btn secondary sm">添加</button>
-      <span id="pad-selected-name" class="mono">点选控件可调整</span>
-      <label>缩放 <input id="pad-item-scale" type="range" min="0.6" max="1.8" step="0.05" disabled style="width:64px;" /></label>
-      <label>透明 <input id="pad-item-opacity" type="range" min="0.2" max="1" step="0.05" disabled style="width:64px;" /></label>
-      <label>视角 <input id="pad-cam-sens" type="range" min="0.5" max="3" step="0.1" style="width:64px;" /></label>
-      <button id="pad-item-del" type="button" class="btn ghost sm" disabled>删除</button>
-      <button id="pad-edit-done" type="button" class="btn primary sm">完成</button>
-      <div id="pad-add-form" class="hidden" style="display:flex;gap:4px;width:100%;align-items:center;">
-        <select id="pad-add-kind" class="select" style="width:84px;padding:2px 4px;">
-          <option value="key">按键</option>
-          <option value="mouse">鼠标</option>
-          <option value="macro">组合键</option>
-        </select>
-        <input id="pad-add-label" class="input" placeholder="标签" style="width:72px;padding:2px 6px;" />
-        <input id="pad-add-bind" class="input mono" placeholder="KeyG / 0 / Ctrl+C" style="width:130px;padding:2px 6px;" />
-        <button id="pad-add-confirm" type="button" class="btn primary sm">确定</button>
+
+    <!-- Compact Top Editor Bar -->
+    <div v-if="padEditing" class="pad-editor-bar" @touchstart.stop @click.stop>
+      <select :value="padState.activeProfileId" class="select pad-prof-sel" @change="onPadProfileChange">
+        <option v-for="p in padState.profiles" :key="p.id" :value="p.id">{{ p.name }}</option>
+      </select>
+      <button type="button" class="btn ghost sm" @click="onPadNewProfile">新建</button>
+      <button type="button" class="btn ghost sm" @click="padManager?.deleteProfile()">删方案</button>
+      <button type="button" class="btn ghost sm" @click="padManager?.resetProfiles()">重置</button>
+      <button type="button" class="btn secondary sm" @click="padAddModalOpen = true">+ 新增</button>
+      <label class="pad-sens-ctrl" title="控制右半屏空白区域滑动转视角的开关与灵敏度倍率">
+        <input
+          type="checkbox"
+          :checked="padState.camEnabled"
+          @change="padManager?.setCamEnabled(($event.target as HTMLInputElement).checked)"
+        />
+        <span>灵敏度</span>
+        <input
+          type="range"
+          min="0.5"
+          max="3"
+          step="0.1"
+          :disabled="!padState.camEnabled"
+          :value="padState.camSens"
+          style="width:58px;"
+          @input="padManager?.setCamSens(Number(($event.target as HTMLInputElement).value))"
+        />
+        <span class="mono pad-sens-val">{{ padState.camSens.toFixed(1) }}×</span>
+      </label>
+      <button type="button" class="btn primary sm" @click="onPadEditDone">完成</button>
+    </div>
+
+    <!-- Bottom Contextual Property Bar for Selected Control -->
+    <div v-if="padEditing" class="pad-inspector-bar" @touchstart.stop @click.stop>
+      <span class="mono pad-insp-name">{{ padState.selected ? padState.selected.label : '点选控件调整' }}</span>
+      <div class="pad-shape-group" title="按钮形状">
+        <button
+          v-for="s in PAD_SHAPES"
+          :key="s.value"
+          type="button"
+          class="pad-shape-opt"
+          :class="{ active: padState.selected?.shape === s.value }"
+          :title="s.title"
+          :disabled="!padState.selected || padState.selected.kind === 'joystick'"
+          @click="padManager?.updateSelectedItem({ shape: s.value })"
+        >
+          <span class="pad-shape-glyph" :class="`g-${s.value}`"></span>
+        </button>
+      </div>
+      <label class="pad-insp-slider">
+        缩放
+        <input
+          type="range"
+          min="0.6"
+          max="1.8"
+          step="0.05"
+          :disabled="!padState.selected"
+          :value="padState.selected?.scale ?? 1"
+          style="width:58px;"
+          @input="padManager?.updateSelectedItem({ scale: Number(($event.target as HTMLInputElement).value) })"
+        />
+      </label>
+      <label class="pad-insp-slider">
+        透明
+        <input
+          type="range"
+          min="0.2"
+          max="1"
+          step="0.05"
+          :disabled="!padState.selected"
+          :value="padState.selected?.opacity ?? 0.85"
+          style="width:58px;"
+          @input="padManager?.updateSelectedItem({ opacity: Number(($event.target as HTMLInputElement).value) })"
+        />
+      </label>
+      <button type="button" class="btn ghost sm" :disabled="!padState.selected" @click="padManager?.deleteSelectedItem()">删除</button>
+    </div>
+
+    <!-- Visual Add Button Modal -->
+    <div
+      v-if="padAddModalOpen"
+      class="modal-backdrop"
+      style="z-index:72;"
+      @touchstart.stop
+      @click.self="padAddModalOpen = false"
+    >
+      <div class="modal mech-box pad-add-modal" @click.stop>
+        <div class="modal-head">
+          <b class="mono">GAMEPAD // 新增按钮</b>
+          <button class="icon-btn" type="button" @click="padAddModalOpen = false"><X :size="15" /></button>
+        </div>
+
+        <div class="pad-add-sec">
+          <div class="pad-add-lbl">1. 按钮类型</div>
+          <div class="chip-group">
+            <button type="button" class="chip" :class="{ active: padAddKind === 'key' }" @click="padAddKind = 'key'">单键</button>
+            <button type="button" class="chip" :class="{ active: padAddKind === 'mouse' }" @click="padAddKind = 'mouse'">鼠标键</button>
+            <button type="button" class="chip" :class="{ active: padAddKind === 'macro' }" @click="padAddKind = 'macro'">组合键</button>
+          </div>
+        </div>
+
+        <div v-if="padAddKind === 'key'" class="pad-add-sec pad-key-scroll">
+          <div class="pad-add-lbl">2. 选择按键（自动生成标准键码）</div>
+          <div v-for="grp in PAD_KEY_GROUPS" :key="grp.title" style="margin-bottom:8px;">
+            <div class="pad-grp-title">{{ grp.title }}</div>
+            <div class="pad-key-grid">
+              <button
+                v-for="[lbl, code] in grp.keys"
+                :key="code"
+                type="button"
+                class="pad-pick-key mono"
+                :class="{ active: padAddSingleCode === code }"
+                @click="padAddSingleCode = code; padAddSingleLabel = lbl"
+              >
+                {{ lbl }}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div v-else-if="padAddKind === 'mouse'" class="pad-add-sec">
+          <div class="pad-add-lbl">2. 选择鼠标按键</div>
+          <div class="pad-key-grid">
+            <button type="button" class="pad-pick-key" :class="{ active: padAddMouseBtn === 0 }" @click="padAddMouseBtn = 0; padAddMouseLabel = 'LMB'">左键 (LMB)</button>
+            <button type="button" class="pad-pick-key" :class="{ active: padAddMouseBtn === 2 }" @click="padAddMouseBtn = 2; padAddMouseLabel = 'RMB'">右键 (RMB)</button>
+            <button type="button" class="pad-pick-key" :class="{ active: padAddMouseBtn === 1 }" @click="padAddMouseBtn = 1; padAddMouseLabel = 'MMB'">中键 (MMB)</button>
+          </div>
+        </div>
+
+        <div v-else class="pad-add-sec pad-key-scroll">
+          <div class="pad-add-lbl">2. 快捷预设 或 勾选修饰键 + 主键</div>
+          <div class="pad-key-grid" style="margin-bottom:8px;">
+            <button
+              v-for="pre in PAD_MACRO_PRESETS"
+              :key="pre.label"
+              type="button"
+              class="pad-pick-key mono"
+              @click="onPadApplyMacroPreset(pre)"
+            >
+              {{ pre.label }}
+            </button>
+          </div>
+          <div class="pad-grp-title">修饰键（可多选）</div>
+          <div class="pad-key-grid" style="margin-bottom:8px;">
+            <button
+              v-for="mod in PAD_MOD_OPTIONS"
+              :key="mod.code"
+              type="button"
+              class="pad-pick-key mono"
+              :class="{ active: padAddMacroMods.includes(mod.code) }"
+              @click="onPadToggleMacroMod(mod.code)"
+            >
+              {{ mod.label }}
+            </button>
+          </div>
+          <div class="pad-grp-title">主键</div>
+          <div class="pad-key-grid">
+            <button
+              v-for="[lbl, code] in PAD_MACRO_KEYS"
+              :key="code"
+              type="button"
+              class="pad-pick-key mono"
+              :class="{ active: padAddMacroMainCode === code }"
+              @click="padAddMacroMainCode = code; padAddMacroMainLabel = lbl"
+            >
+              {{ lbl }}
+            </button>
+          </div>
+        </div>
+
+        <div class="pad-add-sec">
+          <div class="pad-add-lbl">3. 按钮形状</div>
+          <div class="pad-key-grid">
+            <button
+              v-for="s in PAD_SHAPES"
+              :key="s.value"
+              type="button"
+              class="pad-pick-key"
+              :class="{ active: padAddShape === s.value }"
+              @click="padAddShape = s.value"
+            >
+              {{ s.title }}
+            </button>
+          </div>
+        </div>
+
+        <div class="pad-add-sec">
+          <div class="pad-add-lbl">4. 显示标签（可选，留空自动使用键名）</div>
+          <input v-model="padAddCustomLabel" class="input" maxlength="16" placeholder="例如：冲刺 / 互动 / 复制" />
+        </div>
+
+        <div class="pad-add-preview mono">
+          <span>显示：<b>{{ padAddPreviewLabel }}</b></span>
+          <span>键码：<b>{{ padAddPreviewCode }}</b></span>
+        </div>
+
+        <div style="display:flex;gap:8px;justify-content:flex-end;">
+          <button type="button" class="btn ghost sm" @click="padAddModalOpen = false">取消</button>
+          <button type="button" class="btn primary sm" @click="onPadConfirmAdd">添加到画布</button>
+        </div>
       </div>
     </div>
 
@@ -1247,7 +1606,7 @@ onBeforeUnmount(() => {
     <VirtualMousePad
       v-if="virtualMouseOpen"
       :drag-locked="dragLocked"
-      @close="virtualMouseOpen = false"
+      @close="closeVirtualMouse"
       @move-delta="(d) => touchCtrl?.moveCursorByDelta(d.dx, d.dy, 1)"
       @wheel="(w) => props.client.sendMouseWheel(w.dx, w.dy)"
       @mouse-btn="(b) => touchCtrl?.sendMouseBtnAtCursor(b.button, b.down)"
@@ -1502,15 +1861,11 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="d-sec">
-          <div class="d-lbl mono">SHORTCUTS &amp; TEXT</div>
-          <div class="chip-group" style="margin-bottom:8px;">
+          <div class="d-lbl mono">SHORTCUTS</div>
+          <div class="chip-group">
             <button v-for="c in ['Escape','Tab','MetaLeft+KeyD','AltLeft+Tab','ControlLeft+KeyC','ControlLeft+KeyV','ControlLeft+AltLeft+Delete']" :key="c" class="chip mono" style="font-size:10px;padding:3px 7px;" @click="sendCombo(c)">
               {{ c.replace(/Left/g,'').replace(/Key/g,'') }}
             </button>
-          </div>
-          <div style="display:flex;gap:6px;">
-            <input v-model="softText" class="input" placeholder="输入文字发送到远端..." @keydown.enter="onTextKeydown" />
-            <button class="btn secondary sm" @click="sendText">发送</button>
           </div>
         </div>
 
@@ -1732,4 +2087,81 @@ onBeforeUnmount(() => {
 .file-list { flex: 1; overflow-y: auto; border: 1px solid var(--line); background: var(--bg-0); }
 .file-row { display: flex; justify-content: space-between; align-items: center; padding: 7px 9px; border-bottom: 1px solid var(--line); font-size: 12px; cursor: pointer; }
 .file-row:hover { background: var(--bg-2); }
+
+/* Gamepad editor bars & add-button modal */
+.pad-prof-sel { width: 122px; padding: 3px 6px; font-size: 11px; }
+.pad-sens-ctrl { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; white-space: nowrap; }
+.pad-sens-val { min-width: 28px; color: #e4e4e7; }
+
+.pad-inspector-bar {
+  position: fixed;
+  bottom: calc(10px + env(safe-area-inset-bottom));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 29;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 7px 12px;
+  background: rgba(16, 16, 19, 0.95);
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  border-radius: 3px;
+  color: #f4f4f5;
+  font-size: 11px;
+  max-width: 94vw;
+}
+.pad-insp-name { min-width: 68px; font-weight: 700; color: #f4f4f5; }
+.pad-insp-slider { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.pad-shape-group { display: inline-flex; gap: 3px; }
+.pad-shape-opt {
+  width: 26px;
+  height: 24px;
+  border-radius: 2px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(255, 255, 255, 0.04);
+  color: #d4d4d8;
+  display: grid;
+  place-items: center;
+}
+.pad-shape-opt.active { background: #f4f4f5; color: #09090b; border-color: #f4f4f5; }
+.pad-shape-opt:disabled { opacity: 0.35; cursor: not-allowed; }
+.pad-shape-glyph { display: block; border: 1.5px solid currentColor; }
+.pad-shape-glyph.g-circle { width: 12px; height: 12px; border-radius: 50%; }
+.pad-shape-glyph.g-square { width: 11px; height: 11px; border-radius: 2px; }
+.pad-shape-glyph.g-pill { width: 15px; height: 9px; border-radius: 99px; }
+.pad-shape-glyph.g-diamond { width: 9px; height: 9px; border-radius: 1px; transform: rotate(45deg); }
+
+.pad-add-modal { width: min(500px, 96vw); max-height: 86vh; overflow-y: auto; }
+.pad-add-sec { margin-bottom: 12px; }
+.pad-add-lbl { font-size: 11px; font-weight: 600; color: var(--ink-2); margin-bottom: 6px; }
+.pad-grp-title { font-size: 10px; color: var(--ink-3); margin-bottom: 4px; letter-spacing: 0.06em; }
+.pad-key-scroll { max-height: 210px; overflow-y: auto; padding-right: 4px; }
+.pad-key-grid { display: flex; flex-wrap: wrap; gap: 4px; }
+.pad-pick-key {
+  min-width: 34px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 2px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-2);
+  color: var(--ink-1);
+  font-size: 11px;
+  font-weight: 600;
+}
+.pad-pick-key.active { background: var(--primary-bg); color: var(--primary-fg); border-color: var(--primary-bg); }
+.pad-add-preview {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 10px;
+  background: var(--bg-0);
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  margin-bottom: 12px;
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+.pad-add-preview b { color: var(--ink-1); }
 </style>

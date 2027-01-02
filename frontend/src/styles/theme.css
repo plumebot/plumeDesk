@@ -344,7 +344,8 @@ button {
   pointer-events: auto;
   touch-action: none;
 }
-.gamepad-overlay.editing .pad-camera-zone {
+.gamepad-overlay.editing .pad-camera-zone,
+.pad-camera-zone.disabled {
   pointer-events: none;
 }
 .pad-items-layer {
@@ -400,11 +401,74 @@ button {
   min-width: 48px;
   min-height: 48px;
   border-radius: 2px;
-  border: 1px solid rgba(255, 255, 255, 0.55);
-  background: rgba(16, 16, 19, 0.58);
+  border: 1.5px solid rgba(255, 255, 255, 0.62);
+  background: rgba(16, 16, 19, 0.62);
   font-size: 12px;
   font-weight: 700;
   padding: 0 10px;
+}
+.pad-btn-float.shape-circle {
+  width: 52px;
+  height: 52px;
+  min-width: 52px;
+  min-height: 52px;
+  border-radius: 50%;
+  padding: 0;
+  font-size: 11px;
+}
+.pad-btn-float.shape-square {
+  width: 50px;
+  height: 50px;
+  min-width: 50px;
+  min-height: 50px;
+  border-radius: 3px;
+  padding: 0 6px;
+}
+.pad-btn-float.shape-pill {
+  min-width: 68px;
+  height: 38px;
+  min-height: 38px;
+  border-radius: 99px;
+  padding: 0 14px;
+  font-size: 11px;
+}
+.pad-btn-float.shape-diamond {
+  width: 48px;
+  height: 48px;
+  min-width: 48px;
+  min-height: 48px;
+  border-radius: 4px;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  overflow: visible;
+}
+.pad-btn-float.shape-diamond::before {
+  content: '';
+  position: absolute;
+  inset: 3px;
+  border-radius: 4px;
+  border: 1.5px solid rgba(255, 255, 255, 0.62);
+  background: rgba(16, 16, 19, 0.62);
+  transform: rotate(45deg);
+  pointer-events: none;
+  z-index: 0;
+}
+.pad-btn-float.shape-diamond.accent::before {
+  border-color: #f4f4f5;
+  background: rgba(24, 24, 28, 0.82);
+}
+.pad-btn-float.shape-diamond.macro::before {
+  border-style: dashed;
+}
+.pad-btn-float.shape-diamond.active::before {
+  background: #f4f4f5;
+  border-color: #f4f4f5;
+}
+.pad-btn-float.shape-diamond span {
+  position: relative;
+  z-index: 1;
+  font-size: 10.5px;
 }
 .pad-btn-float.accent {
   border-color: #f4f4f5;
@@ -416,6 +480,10 @@ button {
 .pad-btn-float.active,
 .pad-btn.pressed {
   background: #f4f4f5;
+  color: #09090b;
+}
+.pad-btn-float.shape-diamond.active {
+  background: transparent;
   color: #09090b;
 }
 .pad-item.selected,

@@ -100,7 +100,7 @@ export async function getAppVersion(): Promise<string> {
       return window.PlumeAndroid.getVersion();
     } catch {}
   }
-  return '0.1.9';
+  return '0.1.10';
 }
 
 export function minimizeWindow(): void {

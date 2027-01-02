@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, onMounted, onBeforeUnmount } from 'vue';
-import { X, GripHorizontal } from 'lucide-vue-next';
+import { X } from 'lucide-vue-next';
 
 const props = defineProps<{
   dragLocked: boolean;
@@ -24,6 +24,11 @@ const leftPressed = ref(false);
 const rightPressed = ref(false);
 const middlePressed = ref(false);
 
+// Prevent synthetic click firing right after touchend on the same button
+let lastTouchDragLockTs = 0;
+let lastTouchDoubleTs = 0;
+let lastTouchCloseTs = 0;
+
 // Floating window drag state
 let draggingPanel = false;
 let panelTouchId: number | null = null;
@@ -45,11 +50,12 @@ let wheelStartY = 0;
 let wheelLastY = 0;
 let wheelAccum = 0;
 let wheelMoved = false;
+let wheelMouseDragging = false;
 
 function clampPanelPos(x: number, y: number) {
   const el = padEl.value;
-  const w = el?.offsetWidth || 168;
-  const h = el?.offsetHeight || 226;
+  const w = el?.offsetWidth || 158;
+  const h = el?.offsetHeight || 256;
   const maxX = Math.max(8, window.innerWidth - w - 8);
   const maxY = Math.max(8, window.innerHeight - h - 8);
   return {
@@ -60,9 +66,9 @@ function clampPanelPos(x: number, y: number) {
 
 function initPosition() {
   const el = padEl.value;
-  const w = el?.offsetWidth || 168;
-  const h = el?.offsetHeight || 226;
-  const p = clampPanelPos(window.innerWidth - w - 16, window.innerHeight - h - 22);
+  const w = el?.offsetWidth || 158;
+  const h = el?.offsetHeight || 256;
+  const p = clampPanelPos(window.innerWidth - w - 18, window.innerHeight - h - 22);
   posX.value = p.x;
   posY.value = p.y;
 }
@@ -156,7 +162,7 @@ function onRightUp() {
   emit('mouse-btn', { button: 2, down: false });
 }
 
-// --- Middle wheel strip ---
+// --- Middle wheel capsule ---
 function onWheelStart(e: TouchEvent) {
   if (e.changedTouches.length === 0) return;
   const t = e.changedTouches[0];
@@ -165,6 +171,7 @@ function onWheelStart(e: TouchEvent) {
   wheelLastY = t.clientY;
   wheelAccum = 0;
   wheelMoved = false;
+  middlePressed.value = true;
 }
 
 function onWheelMove(e: TouchEvent) {
@@ -180,7 +187,6 @@ function onWheelMove(e: TouchEvent) {
     if (Math.abs(wheelAccum) >= 10) {
       const steps = Math.trunc(wheelAccum / 10);
       wheelAccum -= steps * 10;
-      // Slide down -> scroll down (negative Windows delta)
       emit('wheel', { dx: 0, dy: -steps * 60 });
     }
   }
@@ -188,17 +194,57 @@ function onWheelMove(e: TouchEvent) {
 
 function onWheelEnd() {
   if (!wheelMoved && wheelTouchId !== null) {
-    middlePressed.value = true;
     emit('mouse-btn', { button: 1, down: true });
     setTimeout(() => {
       middlePressed.value = false;
       emit('mouse-btn', { button: 1, down: false });
     }, 45);
+  } else {
+    middlePressed.value = false;
   }
   wheelTouchId = null;
 }
 
-// --- Touchpad body surface ---
+function onWheelMouseDown(e: MouseEvent) {
+  wheelMouseDragging = true;
+  wheelStartY = e.clientY;
+  wheelLastY = e.clientY;
+  wheelAccum = 0;
+  wheelMoved = false;
+  middlePressed.value = true;
+  const onMove = (me: MouseEvent) => {
+    if (!wheelMouseDragging) return;
+    const dy = me.clientY - wheelLastY;
+    wheelLastY = me.clientY;
+    if (Math.abs(me.clientY - wheelStartY) > 6) {
+      wheelMoved = true;
+    }
+    wheelAccum += dy;
+    if (Math.abs(wheelAccum) >= 10) {
+      const steps = Math.trunc(wheelAccum / 10);
+      wheelAccum -= steps * 10;
+      emit('wheel', { dx: 0, dy: -steps * 60 });
+    }
+  };
+  const onUp = () => {
+    wheelMouseDragging = false;
+    window.removeEventListener('mousemove', onMove);
+    window.removeEventListener('mouseup', onUp);
+    if (!wheelMoved) {
+      emit('mouse-btn', { button: 1, down: true });
+      setTimeout(() => {
+        middlePressed.value = false;
+        emit('mouse-btn', { button: 1, down: false });
+      }, 45);
+    } else {
+      middlePressed.value = false;
+    }
+  };
+  window.addEventListener('mousemove', onMove);
+  window.addEventListener('mouseup', onUp);
+}
+
+// --- Touchpad palm surface ---
 function onSurfaceStart(e: TouchEvent) {
   const wasEmpty = surfaceTouches.size === 0;
   for (const t of Array.from(e.changedTouches)) {
@@ -257,12 +303,43 @@ function onSurfaceCancel() {
   surfaceTouches.clear();
   surfaceMaxTouches = 0;
 }
+
+// --- Deduplicated action triggers ---
+function triggerClose(fromTouch: boolean) {
+  const now = performance.now();
+  if (fromTouch) {
+    lastTouchCloseTs = now;
+  } else if (now - lastTouchCloseTs < 400) {
+    return;
+  }
+  emit('close');
+}
+
+function triggerDoubleClick(fromTouch: boolean) {
+  const now = performance.now();
+  if (fromTouch) {
+    lastTouchDoubleTs = now;
+  } else if (now - lastTouchDoubleTs < 400) {
+    return;
+  }
+  emit('double-click');
+}
+
+function triggerToggleDragLock(fromTouch: boolean) {
+  const now = performance.now();
+  if (fromTouch) {
+    lastTouchDragLockTs = now;
+  } else if (now - lastTouchDragLockTs < 400) {
+    return;
+  }
+  emit('toggle-drag-lock');
+}
 </script>
 
 <template>
   <div
     ref="padEl"
-    class="vmouse-panel"
+    class="vmouse-wrap"
     :style="{ left: `${posX}px`, top: `${posY}px` }"
     @touchstart.stop.prevent
     @touchmove.stop.prevent
@@ -270,219 +347,322 @@ function onSurfaceCancel() {
     @mousedown.stop
     @click.stop
   >
-    <div
-      class="vmouse-head mono"
-      @touchstart.stop.prevent="onDragStartTouch"
-      @touchmove.stop.prevent="onDragMoveTouch"
-      @touchend.stop.prevent="onDragEndTouch"
-      @touchcancel.stop.prevent="onDragEndTouch"
-      @mousedown.stop.prevent="onDragStartMouse"
+    <button
+      type="button"
+      class="vmouse-close"
+      title="关闭虚拟鼠标"
+      @touchstart.stop
+      @touchend.stop.prevent="triggerClose(true)"
+      @click.stop="triggerClose(false)"
     >
-      <GripHorizontal :size="13" />
-      <span>虚拟鼠标</span>
-      <button
-        type="button"
-        class="vmouse-close"
-        @touchstart.stop
-        @touchend.stop.prevent="emit('close')"
-        @click.stop="emit('close')"
-      >
-        <X :size="13" />
-      </button>
-    </div>
+      <X :size="13" />
+    </button>
 
-    <div class="vmouse-buttons">
-      <button
-        type="button"
-        class="vm-btn mono"
-        :class="{ active: leftPressed || props.dragLocked }"
-        @touchstart.stop.prevent="onLeftDown"
-        @touchend.stop.prevent="onLeftUp"
-        @touchcancel.stop.prevent="onLeftUp"
-        @mousedown.stop.prevent="onLeftDown"
-        @mouseup.stop.prevent="onLeftUp"
-        @mouseleave="onLeftUp"
-      >
-        L
-      </button>
+    <div class="vmouse-body">
+      <!-- Top drag grip bar -->
       <div
-        class="vm-wheel mono"
-        :class="{ active: middlePressed }"
-        @touchstart.stop.prevent="onWheelStart"
-        @touchmove.stop.prevent="onWheelMove"
-        @touchend.stop.prevent="onWheelEnd"
-        @touchcancel.stop.prevent="onWheelEnd"
-      >
-        ⇅
+        class="vmouse-grip"
+        title="按住拖动位置"
+        @touchstart.stop.prevent="onDragStartTouch"
+        @touchmove.stop.prevent="onDragMoveTouch"
+        @touchend.stop.prevent="onDragEndTouch"
+        @touchcancel.stop.prevent="onDragEndTouch"
+        @mousedown.stop.prevent="onDragStartMouse"
+      ></div>
+
+      <!-- Upper split buttons + center scroll wheel capsule -->
+      <div class="vmouse-top">
+        <button
+          type="button"
+          class="vm-btn left mono"
+          :class="{ active: leftPressed || props.dragLocked }"
+          @touchstart.stop.prevent="onLeftDown"
+          @touchend.stop.prevent="onLeftUp"
+          @touchcancel.stop.prevent="onLeftUp"
+          @mousedown.stop.prevent="onLeftDown"
+          @mouseup.stop.prevent="onLeftUp"
+          @mouseleave="onLeftUp"
+        >
+          <span>L</span>
+          <span class="vm-btn-sub">左键</span>
+        </button>
+
+        <button
+          type="button"
+          class="vm-btn right mono"
+          :class="{ active: rightPressed }"
+          @touchstart.stop.prevent="onRightDown"
+          @touchend.stop.prevent="onRightUp"
+          @touchcancel.stop.prevent="onRightUp"
+          @mousedown.stop.prevent="onRightDown"
+          @mouseup.stop.prevent="onRightUp"
+          @mouseleave="onRightUp"
+        >
+          <span>R</span>
+          <span class="vm-btn-sub">右键</span>
+        </button>
+
+        <div
+          class="vm-wheel"
+          :class="{ active: middlePressed }"
+          @touchstart.stop.prevent="onWheelStart"
+          @touchmove.stop.prevent="onWheelMove"
+          @touchend.stop.prevent="onWheelEnd"
+          @touchcancel.stop.prevent="onWheelEnd"
+          @mousedown.stop.prevent="onWheelMouseDown"
+        >
+          <i></i>
+        </div>
       </div>
-      <button
-        type="button"
-        class="vm-btn mono"
-        :class="{ active: rightPressed }"
-        @touchstart.stop.prevent="onRightDown"
-        @touchend.stop.prevent="onRightUp"
-        @touchcancel.stop.prevent="onRightUp"
-        @mousedown.stop.prevent="onRightDown"
-        @mouseup.stop.prevent="onRightUp"
-        @mouseleave="onRightUp"
-      >
-        R
-      </button>
-    </div>
 
-    <div
-      class="vmouse-surface"
-      @touchstart.stop.prevent="onSurfaceStart"
-      @touchmove.stop.prevent="onSurfaceMove"
-      @touchend.stop.prevent="onSurfaceEnd"
-      @touchcancel.stop.prevent="onSurfaceCancel"
-    >
-      <span class="mono">滑板区</span>
-      <span class="vm-hint">轻点左 · 双指右</span>
-    </div>
+      <!-- Ergonomic palm touchpad area -->
+      <div
+        class="vmouse-palm"
+        @touchstart.stop.prevent="onSurfaceStart"
+        @touchmove.stop.prevent="onSurfaceMove"
+        @touchend.stop.prevent="onSurfaceEnd"
+        @touchcancel.stop.prevent="onSurfaceCancel"
+      >
+        <span class="vm-palm-title mono">触控滑板区</span>
+        <span class="vm-palm-hint">轻点左 · 双指右 · 拖动移鼠</span>
+      </div>
 
-    <div class="vmouse-actions">
-      <button
-        type="button"
-        class="vm-act mono"
-        @touchend.stop.prevent="emit('double-click')"
-        @click.stop="emit('double-click')"
-      >
-        2×L 双击
-      </button>
-      <button
-        type="button"
-        class="vm-act mono"
-        :class="{ active: props.dragLocked }"
-        @touchend.stop.prevent="emit('toggle-drag-lock')"
-        @click.stop="emit('toggle-drag-lock')"
-      >
-        {{ props.dragLocked ? '解锁拖拽' : '拖拽锁' }}
-      </button>
+      <!-- Lower capsule actions -->
+      <div class="vmouse-foot">
+        <button
+          type="button"
+          class="vm-pill mono"
+          @touchend.stop.prevent="triggerDoubleClick(true)"
+          @click.stop="triggerDoubleClick(false)"
+        >
+          2× 双击
+        </button>
+        <button
+          type="button"
+          class="vm-pill mono"
+          :class="{ active: props.dragLocked }"
+          @touchend.stop.prevent="triggerToggleDragLock(true)"
+          @click.stop="triggerToggleDragLock(false)"
+        >
+          <span v-if="props.dragLocked" class="vm-lock-dot"></span>
+          <span>{{ props.dragLocked ? '解锁拖拽' : '拖拽锁' }}</span>
+        </button>
+      </div>
     </div>
   </div>
 </template>
 
 <style scoped>
-.vmouse-panel {
+.vmouse-wrap {
   position: fixed;
   z-index: 33;
-  width: 168px;
-  background: rgba(12, 12, 15, 0.92);
-  border: 1px solid rgba(255, 255, 255, 0.34);
-  border-radius: 4px;
-  color: #f4f4f5;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
-  overflow: hidden;
+  width: 158px;
+  height: 256px;
   touch-action: none;
   user-select: none;
 }
 
-.vmouse-head {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  padding: 6px 8px;
-  background: rgba(255, 255, 255, 0.08);
-  border-bottom: 1px solid rgba(255, 255, 255, 0.16);
-  font-size: 11px;
-  font-weight: 700;
-  cursor: move;
-}
-
-.vmouse-head span {
-  flex: 1;
-}
-
 .vmouse-close {
-  width: 22px;
-  height: 22px;
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: rgba(16, 16, 20, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.42);
+  color: #f4f4f5;
   display: grid;
   place-items: center;
-  border-radius: 2px;
-  color: #d4d4d8;
+  z-index: 5;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
 }
 .vmouse-close:active {
-  background: rgba(255, 255, 255, 0.18);
-}
-
-.vmouse-buttons {
-  display: grid;
-  grid-template-columns: 1fr 38px 1fr;
-  height: 46px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.16);
-}
-
-.vm-btn,
-.vm-wheel {
-  display: grid;
-  place-items: center;
-  font-size: 13px;
-  font-weight: 800;
-  color: #f4f4f5;
-  touch-action: none;
-}
-
-.vm-btn {
-  border: none;
-  background: rgba(255, 255, 255, 0.03);
-}
-
-.vm-wheel {
-  border-left: 1px solid rgba(255, 255, 255, 0.16);
-  border-right: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(255, 255, 255, 0.06);
-  font-size: 14px;
-}
-
-.vm-btn.active,
-.vm-wheel.active {
   background: #f4f4f5;
   color: #09090b;
 }
 
-.vmouse-surface {
+.vmouse-body {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: linear-gradient(180deg, rgba(28, 28, 34, 0.94) 0%, rgba(12, 12, 15, 0.95) 62%, rgba(9, 9, 12, 0.96) 100%);
+  border: 1.5px solid rgba(255, 255, 255, 0.42);
+  border-radius: 79px 79px 70px 70px / 72px 72px 62px 62px;
+  color: #f4f4f5;
+  box-shadow:
+    0 18px 40px rgba(0, 0, 0, 0.65),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    inset 0 -10px 24px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+  position: relative;
+}
+
+.vmouse-grip {
+  position: absolute;
+  top: 5px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 36px;
+  height: 5px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.32);
+  cursor: move;
+  z-index: 4;
+  touch-action: none;
+}
+/* Larger invisible touch hit target for easier dragging */
+.vmouse-grip::after {
+  content: '';
+  position: absolute;
+  inset: -8px -18px;
+}
+
+.vmouse-top {
+  position: relative;
   height: 92px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.18);
+  flex-shrink: 0;
+}
+
+.vm-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding-top: 14px;
+  font-size: 13px;
+  font-weight: 800;
+  color: #f4f4f5;
+  background: rgba(255, 255, 255, 0.02);
+  border: none;
+  touch-action: none;
+  transition: background 0.1s, color 0.1s;
+}
+.vm-btn.left {
+  border-right: 1px solid rgba(255, 255, 255, 0.14);
+  padding-right: 16px;
+}
+.vm-btn.right {
+  padding-left: 16px;
+}
+.vm-btn-sub {
+  font-size: 9px;
+  font-weight: 500;
+  opacity: 0.55;
+  margin-top: 1px;
+}
+.vm-btn.active {
+  background: #f4f4f5;
+  color: #09090b;
+}
+
+.vm-wheel {
+  position: absolute;
+  top: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 24px;
+  height: 60px;
+  border-radius: 99px;
+  background: linear-gradient(180deg, #1b1b20 0%, #2c2c34 50%, #151519 100%);
+  border: 1.5px solid rgba(255, 255, 255, 0.52);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.65);
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 4px;
-  background-image:
-    radial-gradient(rgba(255, 255, 255, 0.12) 1px, transparent 1px);
-  background-size: 14px 14px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.16);
+  cursor: ns-resize;
   touch-action: none;
+  z-index: 3;
+}
+.vm-wheel::before,
+.vm-wheel::after {
+  content: '';
+  width: 10px;
+  height: 1.5px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.52);
+}
+.vm-wheel i {
+  display: block;
+  width: 12px;
+  height: 2px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.78);
+}
+.vm-wheel.active {
+  background: #f4f4f5;
+  border-color: #ffffff;
+}
+.vm-wheel.active i,
+.vm-wheel.active::before,
+.vm-wheel.active::after {
+  background: #09090b;
 }
 
-.vmouse-surface span {
-  font-size: 11px;
-  color: rgba(244, 244, 245, 0.72);
+.vmouse-palm {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.11) 1px, transparent 1px);
+  background-size: 13px 13px;
+  padding: 6px 14px;
+  text-align: center;
+  touch-action: none;
+}
+.vm-palm-title {
+  font-size: 10.5px;
+  color: rgba(244, 244, 245, 0.78);
+  letter-spacing: 0.06em;
+  pointer-events: none;
+}
+.vm-palm-hint {
+  font-size: 9px;
+  color: rgba(244, 244, 245, 0.44);
   pointer-events: none;
 }
 
-.vmouse-surface .vm-hint {
-  font-size: 9.5px;
-  color: rgba(244, 244, 245, 0.45);
+.vmouse-foot {
+  padding: 8px 18px 14px;
+  display: flex;
+  gap: 6px;
+  justify-content: center;
+  flex-shrink: 0;
 }
 
-.vmouse-actions {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 1px;
-  background: rgba(255, 255, 255, 0.14);
-}
-
-.vm-act {
-  height: 32px;
-  font-size: 10.5px;
-  font-weight: 700;
-  background: rgba(16, 16, 20, 0.9);
+.vm-pill {
+  flex: 1;
+  height: 28px;
+  border-radius: 99px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.06);
   color: #e4e4e7;
+  font-size: 10px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  white-space: nowrap;
 }
-
-.vm-act.active {
+.vm-pill.active {
   background: #f4f4f5;
   color: #09090b;
+  border-color: #f4f4f5;
+}
+.vm-lock-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #09090b;
+  flex-shrink: 0;
 }
 </style>

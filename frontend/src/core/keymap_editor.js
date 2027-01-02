@@ -6,49 +6,61 @@ function clone(obj) {
   return JSON.parse(JSON.stringify(obj));
 }
 
+const ALLOWED_SHAPES = new Set(['circle', 'square', 'pill', 'diamond']);
+
+function inferDefaultShape(kind, label) {
+  if (kind === 'macro') return 'pill';
+  const text = String(label || '');
+  if (text.length >= 4) return 'pill';
+  return 'circle';
+}
+
 function defaultProfiles() {
   return [
     {
       id: 'fps_default',
       name: 'FPS / 动作默认',
+      camEnabled: true,
       camSens: 1.4,
       items: [
         { id: 'joy_wasd', kind: 'joystick', label: 'WASD', x: 13, y: 74, scale: 1.0, opacity: 0.85 },
-        { id: 'btn_esc', kind: 'key', label: 'Esc', code: 'Escape', x: 8, y: 16, scale: 0.85, opacity: 0.72 },
-        { id: 'btn_shift', kind: 'key', label: 'Shift', code: 'ShiftLeft', x: 76, y: 58, scale: 0.95, opacity: 0.8 },
-        { id: 'btn_e', kind: 'key', label: 'E', code: 'KeyE', x: 85, y: 58, scale: 0.95, opacity: 0.8 },
-        { id: 'btn_f', kind: 'key', label: 'F', code: 'KeyF', x: 93, y: 58, scale: 0.95, opacity: 0.8 },
-        { id: 'btn_r', kind: 'key', label: 'R', code: 'KeyR', x: 76, y: 74, scale: 0.95, opacity: 0.8 },
-        { id: 'btn_space', kind: 'key', label: 'Space', code: 'Space', x: 88, y: 74, scale: 1.05, opacity: 0.82 },
-        { id: 'btn_lmb', kind: 'mouse', label: 'LMB', mouse: 0, x: 79, y: 88, scale: 1.05, opacity: 0.86 },
-        { id: 'btn_rmb', kind: 'mouse', label: 'RMB', mouse: 2, x: 91, y: 88, scale: 1.05, opacity: 0.86 },
+        { id: 'btn_esc', kind: 'key', label: 'Esc', code: 'Escape', shape: 'pill', x: 8, y: 18, scale: 0.85, opacity: 0.72 },
+        { id: 'btn_shift', kind: 'key', label: 'Shift', code: 'ShiftLeft', shape: 'pill', x: 75, y: 58, scale: 0.92, opacity: 0.82 },
+        { id: 'btn_e', kind: 'key', label: 'E', code: 'KeyE', shape: 'circle', x: 85, y: 58, scale: 0.95, opacity: 0.82 },
+        { id: 'btn_f', kind: 'key', label: 'F', code: 'KeyF', shape: 'diamond', x: 93, y: 58, scale: 0.95, opacity: 0.82 },
+        { id: 'btn_r', kind: 'key', label: 'R', code: 'KeyR', shape: 'circle', x: 76, y: 74, scale: 0.95, opacity: 0.82 },
+        { id: 'btn_space', kind: 'key', label: 'Space', code: 'Space', shape: 'pill', x: 88, y: 74, scale: 1.0, opacity: 0.84 },
+        { id: 'btn_lmb', kind: 'mouse', label: 'LMB', mouse: 0, shape: 'circle', x: 79, y: 88, scale: 1.05, opacity: 0.88 },
+        { id: 'btn_rmb', kind: 'mouse', label: 'RMB', mouse: 2, shape: 'square', x: 91, y: 88, scale: 0.95, opacity: 0.86 },
       ],
     },
     {
       id: 'moba_rpg',
       name: 'MOBA / RPG 快捷',
+      camEnabled: false,
       camSens: 1.2,
       items: [
         { id: 'joy_wasd', kind: 'joystick', label: 'WASD', x: 13, y: 74, scale: 1.0, opacity: 0.85 },
-        { id: 'btn_q', kind: 'key', label: 'Q', code: 'KeyQ', x: 72, y: 66, scale: 0.95, opacity: 0.82 },
-        { id: 'btn_w', kind: 'key', label: 'W', code: 'KeyW', x: 80, y: 56, scale: 0.95, opacity: 0.82 },
-        { id: 'btn_e', kind: 'key', label: 'E', code: 'KeyE', x: 88, y: 50, scale: 0.95, opacity: 0.82 },
-        { id: 'btn_r', kind: 'key', label: 'R', code: 'KeyR', x: 94, y: 64, scale: 1.05, opacity: 0.86 },
-        { id: 'btn_1', kind: 'key', label: '1', code: 'Digit1', x: 70, y: 84, scale: 0.85, opacity: 0.78 },
-        { id: 'btn_2', kind: 'key', label: '2', code: 'Digit2', x: 78, y: 84, scale: 0.85, opacity: 0.78 },
-        { id: 'btn_3', kind: 'key', label: '3', code: 'Digit3', x: 86, y: 84, scale: 0.85, opacity: 0.78 },
-        { id: 'btn_macro', kind: 'macro', label: 'Ctrl+1', macro: 'ControlLeft+Digit1', x: 94, y: 84, scale: 0.85, opacity: 0.8 },
+        { id: 'btn_q', kind: 'key', label: 'Q', code: 'KeyQ', shape: 'circle', x: 72, y: 66, scale: 0.95, opacity: 0.82 },
+        { id: 'btn_w', kind: 'key', label: 'W', code: 'KeyW', shape: 'circle', x: 80, y: 56, scale: 0.95, opacity: 0.82 },
+        { id: 'btn_e', kind: 'key', label: 'E', code: 'KeyE', shape: 'circle', x: 88, y: 50, scale: 0.95, opacity: 0.82 },
+        { id: 'btn_r', kind: 'key', label: 'R', code: 'KeyR', shape: 'diamond', x: 94, y: 64, scale: 1.05, opacity: 0.88 },
+        { id: 'btn_1', kind: 'key', label: '1', code: 'Digit1', shape: 'square', x: 70, y: 84, scale: 0.85, opacity: 0.78 },
+        { id: 'btn_2', kind: 'key', label: '2', code: 'Digit2', shape: 'square', x: 78, y: 84, scale: 0.85, opacity: 0.78 },
+        { id: 'btn_3', kind: 'key', label: '3', code: 'Digit3', shape: 'square', x: 86, y: 84, scale: 0.85, opacity: 0.78 },
+        { id: 'btn_macro', kind: 'macro', label: 'Ctrl+1', macro: 'ControlLeft+Digit1', shape: 'pill', x: 94, y: 84, scale: 0.85, opacity: 0.82 },
       ],
     },
   ];
 }
 
 export class VirtualGamepadManager {
-  constructor(overlayEl, editorBarEl, client, onToast) {
+  constructor(overlayEl, editorBarEl, client, onToast, onChange) {
     this.overlayEl = overlayEl;
     this.editorBarEl = editorBarEl;
     this.client = client;
     this.onToast = onToast || (() => {});
+    this.onChange = typeof onChange === 'function' ? onChange : null;
 
     this.visible = false;
     this.editing = false;
@@ -83,6 +95,7 @@ export class VirtualGamepadManager {
       if (!p || typeof p !== 'object' || !Array.isArray(p.items)) continue;
       const pid = typeof p.id === 'string' && safeIdRe.test(p.id) ? p.id : `prof_${Date.now().toString(36)}_${pi}`;
       const pname = String(p.name || `方案 ${out.length + 1}`).slice(0, 32);
+      const camEnabled = typeof p.camEnabled === 'boolean' ? p.camEnabled : true;
       const camSens = clamp(p.camSens, 0.5, 3.0, 1.4);
       const items = [];
       for (let ii = 0; ii < p.items.length && items.length < 40; ii++) {
@@ -91,15 +104,19 @@ export class VirtualGamepadManager {
         const kind = allowedKinds.has(it.kind) ? it.kind : null;
         if (!kind) continue;
         const id = typeof it.id === 'string' && safeIdRe.test(it.id) ? it.id : `item_${Date.now().toString(36)}_${pi}_${ii}`;
+        const label = String(it.label ?? (kind === 'joystick' ? 'WASD' : 'Key')).slice(0, 16);
         const clean = {
           id,
           kind,
-          label: String(it.label ?? (kind === 'joystick' ? 'WASD' : 'Key')).slice(0, 16),
+          label,
           x: clamp(it.x, 4, 96, 50),
           y: clamp(it.y, 8, 95, 50),
           scale: clamp(it.scale, 0.6, 1.8, 1.0),
           opacity: clamp(it.opacity, 0.2, 1.0, 0.85),
         };
+        if (kind !== 'joystick') {
+          clean.shape = ALLOWED_SHAPES.has(it.shape) ? it.shape : inferDefaultShape(kind, label);
+        }
         if (kind === 'key') {
           clean.code = typeof it.code === 'string' ? it.code.slice(0, 64) : 'KeyG';
         } else if (kind === 'mouse') {
@@ -110,7 +127,7 @@ export class VirtualGamepadManager {
         items.push(clean);
       }
       if (items.length > 0) {
-        out.push({ id: pid, name: pname, camSens, items });
+        out.push({ id: pid, name: pname, camEnabled, camSens, items });
       }
     }
     return out;
@@ -149,7 +166,9 @@ export class VirtualGamepadManager {
   setEditing(on) {
     this.editing = Boolean(on);
     this.overlayEl.classList.toggle('editing', this.editing);
-    this.editorBarEl.classList.toggle('hidden', !this.editing);
+    if (this.editorBarEl) {
+      this.editorBarEl.classList.toggle('hidden', !this.editing);
+    }
     if (this.editing) {
       this.releaseAll();
       this._syncEditorControls();
@@ -158,6 +177,149 @@ export class VirtualGamepadManager {
       this._saveProfiles();
     }
     this.render();
+  }
+
+  getSnapshot() {
+    const prof = this.getActiveProfile();
+    const sel = this._getSelectedItem();
+    return {
+      profiles: this.profiles.map((p) => ({ id: p.id, name: p.name })),
+      activeProfileId: this.activeProfileId,
+      camEnabled: prof ? prof.camEnabled !== false : true,
+      camSens: prof ? Number(prof.camSens ?? 1.4) : 1.4,
+      selected: sel
+        ? {
+            id: sel.id,
+            kind: sel.kind,
+            label: sel.label,
+            shape: sel.kind === 'joystick' ? null : (sel.shape || inferDefaultShape(sel.kind, sel.label)),
+            scale: Number(sel.scale ?? 1),
+            opacity: Number(sel.opacity ?? 0.85),
+          }
+        : null,
+    };
+  }
+
+  _emitChange() {
+    this.onChange?.(this.getSnapshot());
+  }
+
+  setProfile(profileId) {
+    if (!this.profiles.some((p) => p.id === profileId)) return;
+    this.activeProfileId = profileId;
+    this.selectedId = null;
+    this.render();
+  }
+
+  createProfile(name) {
+    const trimmed = String(name || '').trim();
+    if (!trimmed) return;
+    const cur = clone(this.getActiveProfile());
+    cur.id = `custom_${Date.now().toString(36)}`;
+    cur.name = trimmed.slice(0, 32);
+    this.profiles.push(cur);
+    this.activeProfileId = cur.id;
+    this.selectedId = null;
+    this._saveProfiles();
+    this.render();
+  }
+
+  deleteProfile() {
+    if (this.profiles.length <= 1) {
+      this.onToast('至少保留一个方案');
+      return;
+    }
+    this.profiles = this.profiles.filter((p) => p.id !== this.activeProfileId);
+    this.activeProfileId = this.profiles[0].id;
+    this.selectedId = null;
+    this._saveProfiles();
+    this.render();
+  }
+
+  resetProfiles() {
+    this.profiles = defaultProfiles();
+    this.activeProfileId = this.profiles[0].id;
+    this.selectedId = null;
+    this._saveProfiles();
+    this.render();
+    this.onToast('已恢复默认键位');
+  }
+
+  addItem(spec) {
+    const prof = this.getActiveProfile();
+    if (!prof || !spec) return;
+    const kind = spec.kind === 'mouse' || spec.kind === 'macro' ? spec.kind : 'key';
+    const label = String(spec.label || 'Key').slice(0, 16);
+    const shape = ALLOWED_SHAPES.has(spec.shape) ? spec.shape : inferDefaultShape(kind, label);
+    const item = {
+      id: `item_${Date.now().toString(36)}_${Math.floor(Math.random() * 1000)}`,
+      kind,
+      label,
+      shape,
+      x: 50,
+      y: 50,
+      scale: 1.0,
+      opacity: 0.88,
+    };
+    if (kind === 'key') item.code = String(spec.code || 'KeyE').slice(0, 64);
+    else if (kind === 'mouse') item.mouse = Math.max(0, Math.min(2, Math.trunc(Number(spec.mouse) || 0)));
+    else if (kind === 'macro') item.macro = String(spec.macro || 'ControlLeft+KeyC').slice(0, 64);
+    prof.items.push(item);
+    this.selectedId = item.id;
+    this._saveProfiles();
+    this.render();
+  }
+
+  updateSelectedItem(patch) {
+    const item = this._getSelectedItem();
+    if (!item || !patch) return;
+    if (typeof patch.scale === 'number' && Number.isFinite(patch.scale)) {
+      item.scale = Math.max(0.6, Math.min(1.8, patch.scale));
+    }
+    if (typeof patch.opacity === 'number' && Number.isFinite(patch.opacity)) {
+      item.opacity = Math.max(0.2, Math.min(1.0, patch.opacity));
+    }
+    if (item.kind !== 'joystick' && typeof patch.shape === 'string' && ALLOWED_SHAPES.has(patch.shape)) {
+      item.shape = patch.shape;
+    }
+    this._saveProfiles();
+    this.render();
+  }
+
+  deleteSelectedItem() {
+    if (!this.selectedId) return;
+    const prof = this.getActiveProfile();
+    if (!prof) return;
+    prof.items = prof.items.filter((i) => i.id !== this.selectedId);
+    this.selectedId = null;
+    this._saveProfiles();
+    this.render();
+  }
+
+  setCamEnabled(on) {
+    const prof = this.getActiveProfile();
+    if (!prof) return;
+    prof.camEnabled = Boolean(on);
+    this._syncCameraZone();
+    this._saveProfiles();
+    this._emitChange();
+  }
+
+  setCamSens(val) {
+    const prof = this.getActiveProfile();
+    if (!prof) return;
+    const n = Number(val);
+    if (!Number.isFinite(n)) return;
+    prof.camSens = Math.max(0.5, Math.min(3.0, Number(n.toFixed(1))));
+    this._saveProfiles();
+    this._emitChange();
+  }
+
+  _syncCameraZone() {
+    if (!this.camZone) return;
+    const prof = this.getActiveProfile();
+    const enabled = prof ? prof.camEnabled !== false : true;
+    this.camZone.classList.toggle('disabled', !enabled);
   }
 
   releaseAll() {
@@ -182,7 +344,8 @@ export class VirtualGamepadManager {
     this.camZone = cam;
 
     cam.addEventListener('touchstart', (e) => {
-      if (!this.visible || this.editing) return;
+      const prof = this.getActiveProfile();
+      if (!this.visible || this.editing || (prof && prof.camEnabled === false)) return;
       if (this.camTouchId !== null) return;
       const t = e.changedTouches[0];
       if (!t) return;
@@ -192,11 +355,12 @@ export class VirtualGamepadManager {
     }, { passive: false });
 
     cam.addEventListener('touchmove', (e) => {
-      if (!this.visible || this.editing || this.camTouchId === null) return;
+      const prof = this.getActiveProfile();
+      if (!this.visible || this.editing || this.camTouchId === null || (prof && prof.camEnabled === false)) return;
       for (const t of e.changedTouches) {
         if (t.identifier !== this.camTouchId) continue;
         e.preventDefault();
-        const sens = this.getActiveProfile()?.camSens || 1.4;
+        const sens = prof?.camSens || 1.4;
         const dx = (t.clientX - this.camLast.x) * sens;
         const dy = (t.clientY - this.camLast.y) * sens;
         this.camLast = { x: t.clientX, y: t.clientY };
@@ -222,6 +386,7 @@ export class VirtualGamepadManager {
   render() {
     const prof = this.getActiveProfile();
     if (!prof) return;
+    this._syncCameraZone();
 
     this.itemsLayer.innerHTML = '';
     for (const item of prof.items) {
@@ -332,10 +497,13 @@ export class VirtualGamepadManager {
   _buildButton(item) {
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'pad-item pad-btn-float';
+    const shape = ALLOWED_SHAPES.has(item.shape) ? item.shape : inferDefaultShape(item.kind, item.label);
+    btn.className = `pad-item pad-btn-float shape-${shape}`;
     if (item.kind === 'mouse') btn.classList.add('accent');
     if (item.kind === 'macro') btn.classList.add('macro');
-    btn.textContent = item.label || item.code || '?';
+    const inner = document.createElement('span');
+    inner.textContent = item.label || item.code || '?';
+    btn.appendChild(inner);
 
     if (!this.editing) {
       const activeIds = new Set();
@@ -598,6 +766,7 @@ export class VirtualGamepadManager {
   }
 
   _syncEditorControls() {
+    this._emitChange();
     const bar = this.editorBarEl;
     if (!bar) return;
     const $b = (id) => bar.querySelector(`#${id}`);

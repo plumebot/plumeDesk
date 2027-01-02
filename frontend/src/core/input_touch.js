@@ -39,6 +39,7 @@ export class TouchInputController {
     // Normalized remote cursor position [0..1]
     this.normX = 0.5;
     this.normY = 0.5;
+    this.cursorShape = 'default';
     this._lastSendTs = 0;
     this._lastLocalInputTs = 0;
     this._moveFlushTimer = null;
@@ -246,8 +247,23 @@ export class TouchInputController {
     }
   }
 
+  _notifyCursorState() {
+    this.opts.onCursorStateChange?.({
+      visible: this.mode === 'trackpad',
+      shape: this.cursorShape,
+      dragging: this.dragLocked || this.doubleDragging,
+    });
+  }
+
   setMode(mode) {
     this.mode = mode === 'direct' ? 'direct' : 'trackpad';
+    if (this.opts.onCursorStateChange) {
+      this._notifyCursorState();
+      if (this.mode === 'trackpad') {
+        this.syncCursorPosition();
+      }
+      return;
+    }
     if (this.cursorEl) {
       if (this.mode === 'trackpad') {
         this.cursorEl.classList.remove('hidden');
@@ -259,6 +275,11 @@ export class TouchInputController {
   }
 
   setCursorShape(shape) {
+    this.cursorShape = shape || 'default';
+    if (this.opts.onCursorStateChange) {
+      this._notifyCursorState();
+      return;
+    }
     if (!this.cursorEl) return;
     this.cursorEl.classList.remove('cursor-text', 'cursor-pointer', 'cursor-none');
     if (shape === 'text') {
@@ -450,7 +471,11 @@ export class TouchInputController {
     const next = Boolean(locked);
     if (next === this.dragLocked) return;
     this.dragLocked = next;
-    this.cursorEl?.classList.toggle('dragging', next);
+    if (this.opts.onCursorStateChange) {
+      this._notifyCursorState();
+    } else {
+      this.cursorEl?.classList.toggle('dragging', next);
+    }
     this.sendMouseBtnAtCursor(0, next);
   }
 
@@ -487,7 +512,11 @@ export class TouchInputController {
       this.doubleDragging = false;
       this.directDown = false;
       this.dragLocked = false;
-      this.cursorEl?.classList.remove('dragging');
+      if (this.opts.onCursorStateChange) {
+        this._notifyCursorState();
+      } else {
+        this.cursorEl?.classList.remove('dragging');
+      }
       this.client.sendMouseBtn(0, false);
     }
     this.touches.clear();
@@ -680,7 +709,11 @@ export class TouchInputController {
         if (this.secondTapArmed && !this.doubleDragging && startDist > 6) {
           this.doubleDragging = true;
           this.secondTapArmed = false;
-          this.cursorEl?.classList.add('dragging');
+          if (this.opts.onCursorStateChange) {
+            this._notifyCursorState();
+          } else {
+            this.cursorEl?.classList.add('dragging');
+          }
           this.client.sendMouseAbs(this.normX, this.normY);
           this.client.sendMouseBtn(0, true, this.normX, this.normY);
         }
@@ -744,7 +777,11 @@ export class TouchInputController {
         // Trackpad mode: release active double-tap drag
         if (this.doubleDragging) {
           this.doubleDragging = false;
-          this.cursorEl?.classList.remove('dragging');
+          if (this.opts.onCursorStateChange) {
+            this._notifyCursorState();
+          } else {
+            this.cursorEl?.classList.remove('dragging');
+          }
           this.client.sendMouseBtn(0, false, this.normX, this.normY);
           return;
         }
@@ -786,7 +823,11 @@ export class TouchInputController {
       if (this.doubleDragging || this.directDown) {
         this.doubleDragging = false;
         this.directDown = false;
-        this.cursorEl?.classList.remove('dragging');
+        if (this.opts.onCursorStateChange) {
+          this._notifyCursorState();
+        } else {
+          this.cursorEl?.classList.remove('dragging');
+        }
         this.client.sendMouseBtn(0, false);
       }
       if (this._pendingRemoteCursor) {
