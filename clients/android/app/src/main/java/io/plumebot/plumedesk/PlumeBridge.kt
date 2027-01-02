@@ -70,6 +70,8 @@ class PlumeBridge(
     private var pendingInstallAfterPermission = false
     @Volatile
     private var pendingExpectedSha256 = ""
+    @Volatile
+    private var lastTargetVersion = ""
     private val sha256Regex = Regex("^[a-fA-F0-9]{64}$")
     private val safeIdRegex = Regex("^[A-Za-z0-9_-]{1,64}$")
     private val downloads = ConcurrentHashMap<String, NativeDownloadSession>()
@@ -300,6 +302,36 @@ class PlumeBridge(
         return File(updDir, "plumedesk-update.sha256")
     }
 
+    private fun updateMetaFile(): File {
+        val updDir = File(activity.cacheDir, "updates").apply { mkdirs() }
+        return File(updDir, "plumedesk-update.meta")
+    }
+
+    private fun clearCachedUpdateFiles() {
+        try { updateApkFile().delete() } catch (_: Exception) {}
+        try { updateShaFile().delete() } catch (_: Exception) {}
+        try { updateMetaFile().delete() } catch (_: Exception) {}
+    }
+
+    private fun pruneInstalledUpdateCache() {
+        val metaFile = updateMetaFile()
+        if (!metaFile.exists()) return
+        try {
+            val obj = JSONObject(metaFile.readText(Charsets.UTF_8))
+            val targetVer = obj.optString("version").trim().removePrefix("v").removePrefix("V")
+            val curVer = BuildConfig.VERSION_NAME.trim().removePrefix("v").removePrefix("V")
+            if (targetVer.isNotEmpty() && targetVer == curVer) {
+                clearCachedUpdateFiles()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    @JavascriptInterface
+    fun clearDownloadedAPK() {
+        clearCachedUpdateFiles()
+    }
+
     private fun computeFileSha256(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
         FileInputStream(file).use { input ->
@@ -314,10 +346,12 @@ class PlumeBridge(
     }
 
     private fun hasVerifiedCachedApkFast(expectedSha256: String): Boolean {
+        pruneInstalledUpdateCache()
         val apkFile = updateApkFile()
         if (!apkFile.exists() || apkFile.length() <= 0L) return false
         val exp = expectedSha256.trim().lowercase()
-        if (exp.isEmpty()) return true
+        // Never report a cached APK as ready without an explicit target SHA-256.
+        if (exp.isEmpty() || !sha256Regex.matches(exp)) return false
         val shaFile = updateShaFile()
         if (!shaFile.exists()) return false
         return try {
@@ -364,6 +398,7 @@ class PlumeBridge(
     }
 
     fun onActivityResume() {
+        pruneInstalledUpdateCache()
         if (!pendingInstallAfterPermission) return
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
             activity.packageManager.canRequestPackageInstalls()
@@ -404,6 +439,11 @@ class PlumeBridge(
                 emitProgress("error", 0, "调起安装器失败: ${e.message ?: "未知错误"}")
             }
         }, "plume-apk-installer").start()
+    }
+
+    @JavascriptInterface
+    fun setUpdateTargetVersion(version: String) {
+        lastTargetVersion = version.trim()
     }
 
     @JavascriptInterface
@@ -510,6 +550,10 @@ class PlumeBridge(
                         }
                         try {
                             shaFile.writeText(exp, Charsets.UTF_8)
+                            updateMetaFile().writeText(
+                                JSONObject().put("sha256", exp).put("version", lastTargetVersion).toString(),
+                                Charsets.UTF_8,
+                            )
                         } catch (_: Exception) {
                         }
                         success = true

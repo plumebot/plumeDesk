@@ -9,9 +9,21 @@
     <title>PlumeDesk</title>
     <link rel="manifest" href="./manifest.json" />
     <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+    <style>
+      #boot-splash{position:fixed;inset:0;background:#09090b;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;color:#f4f4f5;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;letter-spacing:0.2em;}
+      #boot-splash svg{opacity:0.9;}
+    </style>
   </head>
   <body>
-    <div id="app"></div>
+    <div id="app">
+      <div id="boot-splash">
+        <svg width="52" height="52" viewBox="0 0 64 64" fill="none">
+          <polygon points="16,14 44,14 34,32 50,32 40,50 14,50 24,32" stroke="#F4F4F5" stroke-width="3" stroke-linejoin="miter"/>
+          <circle cx="32" cy="32" r="2.6" fill="#F4F4F5"/>
+        </svg>
+        <span>PLUMEDESK</span>
+      </div>
+    </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

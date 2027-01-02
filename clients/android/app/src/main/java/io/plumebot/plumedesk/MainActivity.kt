@@ -19,6 +19,7 @@ import android.webkit.SslErrorHandler
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -224,6 +225,67 @@ class MainActivity : AppCompatActivity() {
         }
 
         webView.webViewClient = object : WebViewClient() {
+            private fun guessAssetMime(path: String): String = when {
+                path.endsWith(".html", true) -> "text/html"
+                path.endsWith(".js", true) || path.endsWith(".mjs", true) -> "application/javascript"
+                path.endsWith(".css", true) -> "text/css"
+                path.endsWith(".json", true) -> "application/json"
+                path.endsWith(".webmanifest", true) -> "application/manifest+json"
+                path.endsWith(".svg", true) -> "image/svg+xml"
+                path.endsWith(".png", true) -> "image/png"
+                path.endsWith(".jpg", true) || path.endsWith(".jpeg", true) -> "image/jpeg"
+                path.endsWith(".webp", true) -> "image/webp"
+                path.endsWith(".gif", true) -> "image/gif"
+                path.endsWith(".ico", true) -> "image/x-icon"
+                path.endsWith(".wasm", true) -> "application/wasm"
+                path.endsWith(".woff2", true) -> "font/woff2"
+                path.endsWith(".woff", true) -> "font/woff"
+                path.endsWith(".ttf", true) -> "font/ttf"
+                else -> "application/octet-stream"
+            }
+
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest,
+            ): WebResourceResponse? {
+                val url = request.url ?: return null
+                if (!url.scheme.equals("http", true) || url.host != "127.0.0.1" || url.port != port) {
+                    return null
+                }
+                if (!request.method.equals("GET", true)) return null
+                val rawPath = url.path ?: "/"
+                if (rawPath.contains('\u0000') || rawPath.contains('\\') || rawPath.contains("..")) {
+                    return null
+                }
+                val rel = rawPath.trimStart('/').ifEmpty { "index.html" }
+                val stream = try {
+                    assets.open("www/$rel")
+                } catch (_: Exception) {
+                    if (rel.substringAfterLast('/').contains('.')) {
+                        return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), null)
+                    }
+                    try {
+                        assets.open("www/index.html")
+                    } catch (_: Exception) {
+                        return null
+                    }
+                }
+                val effectiveRel = if (rel.substringAfterLast('/').contains('.')) rel else "index.html"
+                val cacheControl = if (effectiveRel.startsWith("assets/")) {
+                    "public, max-age=31536000, immutable"
+                } else {
+                    "no-cache"
+                }
+                return WebResourceResponse(
+                    guessAssetMime(effectiveRel),
+                    "utf-8",
+                    200,
+                    "OK",
+                    mapOf("Cache-Control" to cacheControl),
+                    stream,
+                )
+            }
+
             override fun onReceivedSslError(
                 view: WebView,
                 handler: SslErrorHandler,

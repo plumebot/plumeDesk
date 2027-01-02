@@ -32,6 +32,58 @@ export interface DeviceInfo {
   busy: boolean;
 }
 
+export interface KbShortcutItem {
+  label: string;
+  combo: string;
+}
+
+export type DockActionId =
+  | 'keyboard'
+  | 'mouse'
+  | 'touchMode'
+  | 'pan'
+  | 'gamepad'
+  | 'padEdit'
+  | 'orientation'
+  | 'reset'
+  | 'files'
+  | 'drawer'
+  | 'mute'
+  | 'clip'
+  | 'pcKb'
+  | 'privacy'
+  | 'cad';
+
+export const DEFAULT_DOCK_PINNED: DockActionId[] = ['keyboard', 'mouse', 'touchMode', 'pan'];
+export const MAX_DOCK_PINNED = 6;
+
+export const DEFAULT_PHONE_KB_SHORTCUTS: KbShortcutItem[] = [
+  { label: 'Ctrl+C', combo: 'ControlLeft+KeyC' },
+  { label: 'Ctrl+V', combo: 'ControlLeft+KeyV' },
+  { label: 'Ctrl+A', combo: 'ControlLeft+KeyA' },
+  { label: 'Ctrl+Z', combo: 'ControlLeft+KeyZ' },
+  { label: 'Esc', combo: 'Escape' },
+  { label: 'Tab', combo: 'Tab' },
+  { label: '←', combo: 'ArrowLeft' },
+  { label: '↑', combo: 'ArrowUp' },
+  { label: '↓', combo: 'ArrowDown' },
+  { label: '→', combo: 'ArrowRight' },
+];
+
+export const DEFAULT_PC_KB_SHORTCUTS: KbShortcutItem[] = [
+  { label: 'Ctrl+C', combo: 'ControlLeft+KeyC' },
+  { label: 'Ctrl+V', combo: 'ControlLeft+KeyV' },
+  { label: 'Ctrl+X', combo: 'ControlLeft+KeyX' },
+  { label: 'Ctrl+A', combo: 'ControlLeft+KeyA' },
+  { label: 'Ctrl+Z', combo: 'ControlLeft+KeyZ' },
+  { label: 'Ctrl+S', combo: 'ControlLeft+KeyS' },
+  { label: 'Alt+Tab', combo: 'AltLeft+Tab' },
+  { label: 'Win+D', combo: 'MetaLeft+KeyD' },
+  { label: 'Alt+F4', combo: 'AltLeft+F4' },
+  { label: '任务管理', combo: 'ControlLeft+ShiftLeft+Escape' },
+  { label: 'Ctrl+Alt+Del', combo: 'ControlLeft+AltLeft+Delete' },
+];
+
 export interface Prefs {
   mode: 'office' | 'game';
   fps: number;
@@ -43,6 +95,9 @@ export interface Prefs {
   autoClip: boolean;
   physicalGamepad: boolean;
   globalHotkeys: boolean;
+  dockPinnedIds: DockActionId[];
+  phoneKbShortcuts: KbShortcutItem[];
+  pcKbShortcuts: KbShortcutItem[];
 }
 
 export interface UpdateSettings {
@@ -60,6 +115,8 @@ const STORAGE_KEYS = {
   tokenMap: 'plume_tokens',
   prefs: 'plume_prefs',
   update: 'plume_update_settings',
+  devicesCache: 'plume_devices_cache',
+  privacyDevicePrefs: 'plume_privacy_prefs',
 };
 
 function loadJSON<T>(key: string, fallback: T): T {
@@ -88,6 +145,9 @@ const DEFAULT_PREFS: Prefs = {
   autoClip: true,
   physicalGamepad: true,
   globalHotkeys: false,
+  dockPinnedIds: [...DEFAULT_DOCK_PINNED],
+  phoneKbShortcuts: DEFAULT_PHONE_KB_SHORTCUTS.map((x) => ({ ...x })),
+  pcKbShortcuts: DEFAULT_PC_KB_SHORTCUTS.map((x) => ({ ...x })),
 };
 
 const DEFAULT_UPDATE_SETTINGS: UpdateSettings = {
@@ -235,6 +295,33 @@ export function persistPrefs(): void {
 
 export function persistUpdateSettings(): void {
   saveJSON(STORAGE_KEYS.update, state.updateSettings);
+}
+
+export function getCachedDevices(serverId: string): DeviceInfo[] {
+  const map = loadJSON<Record<string, DeviceInfo[]>>(STORAGE_KEYS.devicesCache, {});
+  const list = map[serverId];
+  return Array.isArray(list) ? list : [];
+}
+
+export function setCachedDevices(serverId: string, devices: DeviceInfo[]): void {
+  if (!serverId) return;
+  const map = loadJSON<Record<string, DeviceInfo[]>>(STORAGE_KEYS.devicesCache, {});
+  map[serverId] = devices;
+  saveJSON(STORAGE_KEYS.devicesCache, map);
+}
+
+export function getDevicePrivacyPref(deviceId: string): boolean {
+  if (!deviceId) return false;
+  const map = loadJSON<Record<string, boolean>>(STORAGE_KEYS.privacyDevicePrefs, {});
+  return Boolean(map[deviceId]);
+}
+
+export function setDevicePrivacyPref(deviceId: string, enabled: boolean): void {
+  if (!deviceId) return;
+  const map = loadJSON<Record<string, boolean>>(STORAGE_KEYS.privacyDevicePrefs, {});
+  if (enabled) map[deviceId] = true;
+  else delete map[deviceId];
+  saveJSON(STORAGE_KEYS.privacyDevicePrefs, map);
 }
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null;

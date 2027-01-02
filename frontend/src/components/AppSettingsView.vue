@@ -20,18 +20,28 @@ import {
 import { checkForUpdates } from '@/core/updater';
 import {
   applyUpdate,
+  clearDownloadedUpdateAPK,
+  setUpdateTargetVersion,
   hasDownloadedUpdateAPK,
   installDownloadedUpdateAPK,
   getAutoStart,
   setAutoStart,
+  getLocalPrivacyConfig,
+  setLocalPrivacyConfig,
+  saveLocalPrivacyImage,
+  clearLocalPrivacyImage,
   extractErrorMessage,
+  type LocalPrivacyConfig,
 } from '@/bridge/native';
+import { compressImageFileToBase64 } from '@/core/image_util';
 
 const emit = defineEmits<{
   (e: 'switch-server'): void;
 }>();
 
 const autoStartEnabled = ref(false);
+const localPrivacy = ref<LocalPrivacyConfig>({ mode: 'black', fit: 'cover', hasImage: false });
+const privacyBusy = ref(false);
 const updProgress = computed(() => state.updateProgress);
 const updating = isAppUpdating;
 const cachedApkReady = ref(false);
@@ -41,16 +51,24 @@ function refreshCachedApkStatus() {
     cachedApkReady.value = false;
     return;
   }
-  const sha = state.updateResult?.asset?.sha256 || '';
-  cachedApkReady.value = hasDownloadedUpdateAPK(sha);
+  if (state.updateResult && !state.updateResult.hasUpdate) {
+    cachedApkReady.value = false;
+    clearDownloadedUpdateAPK();
+    if (updProgress.value && ['need_permission', 'ready_to_install', 'done'].includes(updProgress.value.stage)) {
+      state.updateProgress = null;
+    }
+    return;
+  }
+  const sha = state.updateResult?.hasUpdate ? state.updateResult?.asset?.sha256 || '' : '';
+  cachedApkReady.value = Boolean(sha) && hasDownloadedUpdateAPK(sha);
 }
 
 const canInstallApk = computed(
   () =>
     state.platform === 'android' &&
     !updating.value &&
-    (cachedApkReady.value ||
-      ['need_permission', 'ready_to_install', 'done'].includes(updProgress.value?.stage || '')),
+    Boolean(state.updateResult?.hasUpdate) &&
+    (cachedApkReady.value || ['need_permission', 'ready_to_install'].includes(updProgress.value?.stage || '')),
 );
 
 const stageLabelMap: Record<string, string> = {
@@ -246,6 +264,7 @@ async function doApplyUpdate() {
     return;
   }
   state.updateProgress = { stage: 'downloading', percent: 0, message: '准备下载...' };
+  setUpdateTargetVersion(res.latestVersion || '');
   try {
     await applyUpdate(res.candidateUrls || res.resolvedUrl, res.asset?.sha256 || '', (evt) => {
       state.updateProgress = evt;
@@ -282,9 +301,83 @@ watch(
   },
 );
 
+async function updateLocalPrivacyMode(mode: 'black' | 'brand' | 'image') {
+  if (privacyBusy.value) return;
+  if (mode === 'image' && !localPrivacy.value.hasImage) {
+    toast('请先选择一张自定义图片');
+    return;
+  }
+  privacyBusy.value = true;
+  try {
+    const res = await setLocalPrivacyConfig(mode, localPrivacy.value.fit);
+    if (res) {
+      localPrivacy.value = res;
+      toast('已保存本机隐私屏显示设置');
+    }
+  } catch (e) {
+    toast(extractErrorMessage(e, '保存隐私屏设置失败'));
+  } finally {
+    privacyBusy.value = false;
+  }
+}
+
+async function updateLocalPrivacyFit(fit: 'cover' | 'contain' | 'center') {
+  if (privacyBusy.value) return;
+  privacyBusy.value = true;
+  try {
+    const res = await setLocalPrivacyConfig(localPrivacy.value.mode, fit);
+    if (res) {
+      localPrivacy.value = res;
+      toast('已更新图片显示方式');
+    }
+  } catch (e) {
+    toast(extractErrorMessage(e, '更新显示方式失败'));
+  } finally {
+    privacyBusy.value = false;
+  }
+}
+
+async function onPickLocalPrivacyImage(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+  privacyBusy.value = true;
+  try {
+    const comp = await compressImageFileToBase64(file, 1920, 0.88);
+    const res = await saveLocalPrivacyImage(comp.base64, localPrivacy.value.fit);
+    if (res) {
+      localPrivacy.value = res;
+      toast(`已设置本机隐私屏图片 (${comp.width}×${comp.height})`);
+    }
+  } catch (e) {
+    toast(extractErrorMessage(e, '设置隐私屏图片失败'));
+  } finally {
+    privacyBusy.value = false;
+  }
+}
+
+async function onClearLocalPrivacyImage() {
+  if (privacyBusy.value) return;
+  privacyBusy.value = true;
+  try {
+    const res = await clearLocalPrivacyImage();
+    if (res) {
+      localPrivacy.value = res;
+      toast('已清除自定义图片，恢复默认黑屏');
+    }
+  } catch (e) {
+    toast(extractErrorMessage(e, '清除隐私屏图片失败'));
+  } finally {
+    privacyBusy.value = false;
+  }
+}
+
 onMounted(async () => {
   if (state.platform === 'pc') {
-    autoStartEnabled.value = await getAutoStart();
+    const [autoSt, privCfg] = await Promise.all([getAutoStart(), getLocalPrivacyConfig()]);
+    autoStartEnabled.value = autoSt;
+    if (privCfg) localPrivacy.value = privCfg;
   }
   refreshCachedApkStatus();
   window.addEventListener('focus', onResumeCheckApk);
@@ -356,6 +449,38 @@ onBeforeUnmount(() => {
           </div>
           <button class="btn ghost sm" type="button" @click="emit('switch-server')">切换服务器</button>
         </div>
+
+        <template v-if="state.platform === 'pc'">
+          <div class="setting-row" style="flex-direction:column;align-items:stretch;gap:8px;">
+            <div>
+              <div class="label">本机隐私屏显示内容（被控端）</div>
+              <div class="sub">开启隐私屏后物理屏幕显示的内容；断开连接时会自动锁屏</div>
+            </div>
+            <div class="chip-group">
+              <button class="chip" :class="{ active: localPrivacy.mode === 'black' }" type="button" :disabled="privacyBusy" @click="updateLocalPrivacyMode('black')">默认黑屏</button>
+              <button class="chip" :class="{ active: localPrivacy.mode === 'brand' }" type="button" :disabled="privacyBusy" @click="updateLocalPrivacyMode('brand')">官方图标图</button>
+              <button class="chip" :class="{ active: localPrivacy.mode === 'image' }" type="button" :disabled="privacyBusy || !localPrivacy.hasImage" @click="updateLocalPrivacyMode('image')">自定义图片</button>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+              <label class="btn secondary sm" style="cursor:pointer;">
+                选择图片
+                <input type="file" accept="image/*" hidden :disabled="privacyBusy" @change="onPickLocalPrivacyImage" />
+              </label>
+              <button v-if="localPrivacy.hasImage" class="btn ghost sm" type="button" :disabled="privacyBusy" @click="onClearLocalPrivacyImage">清除图片</button>
+              <select
+                v-if="localPrivacy.mode === 'image'"
+                :value="localPrivacy.fit"
+                class="select"
+                style="width:120px;padding:4px 8px;font-size:11.5px;"
+                @change="updateLocalPrivacyFit(($event.target as HTMLSelectElement).value as 'cover' | 'contain' | 'center')"
+              >
+                <option value="cover">铺满裁切</option>
+                <option value="contain">完整居中</option>
+                <option value="center">原尺寸居中</option>
+              </select>
+            </div>
+          </div>
+        </template>
       </div>
 
       <div class="card mech-box">

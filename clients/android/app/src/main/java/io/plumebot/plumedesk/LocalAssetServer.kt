@@ -122,10 +122,15 @@ class LocalAssetServer(private val assets: AssetManager) {
                     val resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     out.write(resp.toByteArray(Charsets.US_ASCII))
                 } else {
+                    val cacheControl = if (rel.startsWith("assets/")) {
+                        "public, max-age=31536000, immutable"
+                    } else {
+                        "no-cache"
+                    }
                     val header = "HTTP/1.1 200 OK\r\n" +
                         "Content-Type: $contentType\r\n" +
                         "Content-Length: ${bytes.size}\r\n" +
-                        "Cache-Control: no-cache\r\n" +
+                        "Cache-Control: $cacheControl\r\n" +
                         "Connection: close\r\n\r\n"
                     out.write(header.toByteArray(Charsets.US_ASCII))
                     if (method == "GET") {

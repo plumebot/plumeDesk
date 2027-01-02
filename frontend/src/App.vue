@@ -1,16 +1,18 @@
 <script setup lang="ts">
-import { onMounted, onBeforeUnmount } from 'vue';
+import { onMounted, onBeforeUnmount, defineAsyncComponent, watch } from 'vue';
 import {
   state,
   activeServer,
   initAppMeta,
   setServerToken,
+  setCachedDevices,
   toast,
   type DeviceInfo,
 } from '@/stores/app';
 import { PlumeClient, supportsWebRTCH265 } from '@/core/rtc.js';
 import { checkForUpdates } from '@/core/updater';
 import {
+  clearDownloadedUpdateAPK,
   getLocalHostStatus,
   onHostStatusEvent,
   onTrayAction,
@@ -18,9 +20,10 @@ import {
   syncTrayContext,
 } from '@/bridge/native';
 import ServerConnectView from './components/ServerConnectView.vue';
-import OnboardingWizard from './components/OnboardingWizard.vue';
 import MainShell from './components/MainShell.vue';
-import RemoteSessionView from './components/RemoteSessionView.vue';
+
+const OnboardingWizard = defineAsyncComponent(() => import('./components/OnboardingWizard.vue'));
+const RemoteSessionView = defineAsyncComponent(() => import('./components/RemoteSessionView.vue'));
 
 const client = new PlumeClient({
   onWSState(st: 'closed' | 'open' | 'reconnecting' | 'error') {
@@ -40,6 +43,7 @@ const client = new PlumeClient({
   },
   onDevices(list: DeviceInfo[]) {
     state.devices = list;
+    setCachedDevices(activeServer.value.id, list);
   },
   onWOLResult(msg: { message?: string; ok?: boolean }) {
     toast(msg.message || (msg.ok ? '已发送 WOL 唤醒包' : 'WOL 唤醒失败'));
@@ -194,7 +198,7 @@ function onVisibilityChange() {
 async function silentCheckUpdate() {
   if (state.platform === 'web' || !state.updateSettings.autoCheck) return;
   try {
-    state.updateResult = await checkForUpdates({
+    const res = await checkForUpdates({
       repo: state.updateSettings.repo,
       channel: state.updateSettings.channel,
       cnAccel: state.updateSettings.cnAccel,
@@ -202,11 +206,24 @@ async function silentCheckUpdate() {
       currentVersion: state.appVersion,
       platform: state.platform,
     });
+    state.updateResult = res;
+    if (state.platform === 'android' && !res.hasUpdate) {
+      clearDownloadedUpdateAPK();
+      state.updateProgress = null;
+    }
   } catch {}
 }
 
 let offHostStatus: (() => void) | null = null;
 let offTrayAction: (() => void) | null = null;
+let updateDelayTimer: ReturnType<typeof setTimeout> | null = null;
+
+watch(
+  () => [state.hostToken, activeServer.value.url, activeServer.value.allowSelfSigned],
+  () => {
+    syncCurrentTrayContext();
+  },
+);
 
 onMounted(async () => {
   window.__plumeOnUpdateProgress = (evt) => {
@@ -220,8 +237,7 @@ onMounted(async () => {
   window.addEventListener('online', handleAppResume);
   window.addEventListener('focus', handleAppResume);
 
-  await initAppMeta();
-  void refreshHostStatus();
+  await Promise.all([initAppMeta(), refreshHostStatus()]);
   if (state.platform === 'pc') {
     offHostStatus = onHostStatusEvent((st) => {
       state.hostStatus = st;
@@ -246,13 +262,20 @@ onMounted(async () => {
       }
     });
   }
-  void silentCheckUpdate();
+  updateDelayTimer = setTimeout(() => {
+    updateDelayTimer = null;
+    void silentCheckUpdate();
+  }, 2500);
   if ('serviceWorker' in navigator && state.platform === 'web') {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
 });
 
 onBeforeUnmount(() => {
+  if (updateDelayTimer) {
+    clearTimeout(updateDelayTimer);
+    updateDelayTimer = null;
+  }
   document.removeEventListener('visibilitychange', onVisibilityChange);
   window.removeEventListener('online', handleAppResume);
   window.removeEventListener('focus', handleAppResume);

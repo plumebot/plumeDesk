@@ -123,12 +123,25 @@ func (a *App) startup(ctx context.Context) {
 			})
 		}
 	})
-	a.fgWatch = startForegroundWatcher(func(fg bool) {
-		if a.ctx != nil {
-			runtime.EventsEmit(a.ctx, "window:foreground", fg)
+	go func() {
+		fg := startForegroundWatcher(func(fg bool) {
+			if a.ctx != nil {
+				runtime.EventsEmit(a.ctx, "window:foreground", fg)
+			}
+		})
+		a.mu.Lock()
+		if a.quitting {
+			a.mu.Unlock()
+			if fg != nil {
+				fg.Close()
+			}
+			return
 		}
-	})
-	a.tray = startTrayIcon("PlumeDesk", trayCallbacks{
+		a.fgWatch = fg
+		a.mu.Unlock()
+	}()
+	go func() {
+		tr := startTrayIcon("PlumeDesk", trayCallbacks{
 		OnShow: a.showWindow,
 		OnHide: a.hideWindow,
 		OnToggleHost: func() {
@@ -197,6 +210,17 @@ func (a *App) startup(ctx context.Context) {
 			}
 		},
 	})
+		a.mu.Lock()
+		if a.quitting {
+			a.mu.Unlock()
+			if tr != nil {
+				tr.Stop()
+			}
+			return
+		}
+		a.tray = tr
+		a.mu.Unlock()
+	}()
 }
 
 func (a *App) beforeClose(ctx context.Context) bool {
@@ -214,8 +238,15 @@ func (a *App) beforeClose(ctx context.Context) bool {
 }
 
 func (a *App) shutdown(ctx context.Context) {
-	if a.fgWatch != nil {
-		a.fgWatch.Close()
+	a.mu.Lock()
+	a.quitting = true
+	fg := a.fgWatch
+	tr := a.tray
+	a.fgWatch = nil
+	a.tray = nil
+	a.mu.Unlock()
+	if fg != nil {
+		fg.Close()
 	}
 	if a.hotkeys != nil {
 		a.hotkeys.Close()
@@ -223,8 +254,8 @@ func (a *App) shutdown(ctx context.Context) {
 	if a.host != nil {
 		_, _ = a.host.Stop()
 	}
-	if a.tray != nil {
-		a.tray.Stop()
+	if tr != nil {
+		tr.Stop()
 	}
 	if a.proxy != nil {
 		a.proxy.Close()
@@ -265,9 +296,11 @@ func (a *App) SyncTrayContext(serverURL, hostToken, deviceName string, insecure 
 func (a *App) WindowQuit() {
 	a.mu.Lock()
 	a.quitting = true
+	fg := a.fgWatch
+	a.fgWatch = nil
 	a.mu.Unlock()
-	if a.fgWatch != nil {
-		a.fgWatch.Close()
+	if fg != nil {
+		fg.Close()
 	}
 	if a.hotkeys != nil {
 		a.hotkeys.Close()
@@ -314,6 +347,22 @@ func (a *App) GetAutoStart() bool {
 
 func (a *App) SetAutoStart(enabled bool) bool {
 	return setAutoStartEnabled(enabled)
+}
+
+func (a *App) GetLocalPrivacyConfig() LocalPrivacyConfig {
+	return readLocalPrivacyConfig()
+}
+
+func (a *App) SetLocalPrivacyConfig(mode, fit string) (LocalPrivacyConfig, error) {
+	return writeLocalPrivacyConfig(mode, fit)
+}
+
+func (a *App) SaveLocalPrivacyImage(base64Data, fit string) (LocalPrivacyConfig, error) {
+	return saveLocalPrivacyImageB64(base64Data, fit)
+}
+
+func (a *App) ClearLocalPrivacyImage() (LocalPrivacyConfig, error) {
+	return clearLocalPrivacyImage()
 }
 
 func (a *App) DownloadAndApplyUpdate(url, sha256Hex string) error {

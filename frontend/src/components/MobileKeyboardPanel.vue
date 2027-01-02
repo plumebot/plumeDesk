@@ -1,7 +1,15 @@
 <script setup lang="ts">
 import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue';
-import { ChevronDown, Hand, MousePointer2, RotateCcw, ZoomIn, ZoomOut } from 'lucide-vue-next';
+import { ChevronDown, Hand, MousePointer2, RotateCcw, Settings2, X, ZoomIn, ZoomOut } from 'lucide-vue-next';
 import { hideAndroidSoftKeyboard } from '@/bridge/native';
+import {
+  state,
+  persistPrefs,
+  DEFAULT_PHONE_KB_SHORTCUTS,
+  DEFAULT_PC_KB_SHORTCUTS,
+  type KbShortcutItem,
+} from '@/stores/app';
+import { COMBO_KEY_GROUPS, formatComboLabel, keyCodeToLabel } from '@/core/keys';
 
 type KeyboardMode = 'phone' | 'pc';
 type PcPage = 'main' | 'fn';
@@ -62,32 +70,75 @@ const activeModList = computed(() => {
 
 const shiftActive = computed(() => modStates.value.ShiftLeft !== 'off');
 
-const PHONE_SHORTCUTS = [
-  { label: 'Ctrl+C', combo: 'ControlLeft+KeyC' },
-  { label: 'Ctrl+V', combo: 'ControlLeft+KeyV' },
-  { label: 'Ctrl+A', combo: 'ControlLeft+KeyA' },
-  { label: 'Ctrl+Z', combo: 'ControlLeft+KeyZ' },
-  { label: 'Esc', combo: 'Escape' },
-  { label: 'Tab', combo: 'Tab' },
-  { label: '←', combo: 'ArrowLeft' },
-  { label: '↑', combo: 'ArrowUp' },
-  { label: '↓', combo: 'ArrowDown' },
-  { label: '→', combo: 'ArrowRight' },
-];
+const phoneShortcuts = computed<KbShortcutItem[]>(() =>
+  Array.isArray(state.prefs.phoneKbShortcuts) ? state.prefs.phoneKbShortcuts : DEFAULT_PHONE_KB_SHORTCUTS,
+);
+const pcCombos = computed<KbShortcutItem[]>(() =>
+  Array.isArray(state.prefs.pcKbShortcuts) ? state.prefs.pcKbShortcuts : DEFAULT_PC_KB_SHORTCUTS,
+);
 
-const PC_COMBOS = [
-  { label: 'Ctrl+C', combo: 'ControlLeft+KeyC' },
-  { label: 'Ctrl+V', combo: 'ControlLeft+KeyV' },
-  { label: 'Ctrl+X', combo: 'ControlLeft+KeyX' },
-  { label: 'Ctrl+A', combo: 'ControlLeft+KeyA' },
-  { label: 'Ctrl+Z', combo: 'ControlLeft+KeyZ' },
-  { label: 'Ctrl+S', combo: 'ControlLeft+KeyS' },
-  { label: 'Alt+Tab', combo: 'AltLeft+Tab' },
-  { label: 'Win+D', combo: 'MetaLeft+KeyD' },
-  { label: 'Alt+F4', combo: 'AltLeft+F4' },
-  { label: '任务管理', combo: 'ControlLeft+ShiftLeft+Escape' },
-  { label: 'Ctrl+Alt+Del', combo: 'ControlLeft+AltLeft+Delete' },
-];
+// Customizable shortcut editor state
+const scEditorOpen = ref(false);
+const scNewKeys = ref<string[]>([]);
+const scCustomLabel = ref('');
+const scPreviewLabel = computed(() => scCustomLabel.value.trim() || formatComboLabel(scNewKeys.value));
+const activeShortcutList = computed<KbShortcutItem[]>(() =>
+  mode.value === 'phone' ? phoneShortcuts.value : pcCombos.value,
+);
+
+function openShortcutEditor() {
+  scNewKeys.value = [];
+  scCustomLabel.value = '';
+  scEditorOpen.value = true;
+}
+
+function toggleScKey(code: string) {
+  if (scNewKeys.value.includes(code)) {
+    scNewKeys.value = scNewKeys.value.filter((c) => c !== code);
+  } else if (scNewKeys.value.length < 6) {
+    scNewKeys.value = [...scNewKeys.value, code];
+  }
+}
+
+function saveShortcutList(next: KbShortcutItem[]) {
+  if (mode.value === 'phone') {
+    state.prefs.phoneKbShortcuts = next;
+  } else {
+    state.prefs.pcKbShortcuts = next;
+  }
+  persistPrefs();
+}
+
+function addCustomShortcut() {
+  if (scNewKeys.value.length === 0) return;
+  const item: KbShortcutItem = {
+    label: scPreviewLabel.value.slice(0, 14),
+    combo: scNewKeys.value.join('+'),
+  };
+  saveShortcutList([...activeShortcutList.value, item]);
+  scNewKeys.value = [];
+  scCustomLabel.value = '';
+}
+
+function moveShortcut(idx: number, dir: -1 | 1) {
+  const arr = [...activeShortcutList.value];
+  const ni = idx + dir;
+  if (ni < 0 || ni >= arr.length) return;
+  [arr[idx], arr[ni]] = [arr[ni], arr[idx]];
+  saveShortcutList(arr);
+}
+
+function removeShortcut(idx: number) {
+  const arr = [...activeShortcutList.value];
+  arr.splice(idx, 1);
+  saveShortcutList(arr);
+}
+
+function resetShortcuts() {
+  saveShortcutList(
+    (mode.value === 'phone' ? DEFAULT_PHONE_KB_SHORTCUTS : DEFAULT_PC_KB_SHORTCUTS).map((x) => ({ ...x })),
+  );
+}
 
 const MAIN_ROWS: KeyDef[][] = [
   [
@@ -482,15 +533,20 @@ onBeforeUnmount(() => {
 
     <!-- Mode 1: Phone system keyboard -->
     <div v-if="mode === 'phone'" class="kb-phone-body">
-      <div class="kb-strip">
-        <button
-          v-for="sc in PHONE_SHORTCUTS"
-          :key="sc.label"
-          type="button"
-          class="kb-chip mono"
-          @click="emit('combo', sc.combo)"
-        >
-          {{ sc.label }}
+      <div class="kb-pc-toolbar">
+        <div class="kb-strip flex-1">
+          <button
+            v-for="(sc, idx) in phoneShortcuts"
+            :key="sc.combo + '_' + idx"
+            type="button"
+            class="kb-chip mono"
+            @click="emit('combo', sc.combo)"
+          >
+            {{ sc.label }}
+          </button>
+        </div>
+        <button type="button" class="kb-page-btn mono" title="自定义快捷按键" @click="openShortcutEditor">
+          <Settings2 :size="12" style="vertical-align:-2px;" /> 自定义
         </button>
       </div>
       <div class="kb-phone-row">
@@ -526,8 +582,8 @@ onBeforeUnmount(() => {
             <button type="button" class="kb-chip mono danger" @click="releaseAllMods">清空</button>
           </template>
           <button
-            v-for="c in PC_COMBOS"
-            :key="c.label"
+            v-for="(c, idx) in pcCombos"
+            :key="c.combo + '_' + idx"
             type="button"
             class="kb-chip mono"
             @click="emit('combo', c.combo)"
@@ -535,6 +591,9 @@ onBeforeUnmount(() => {
             {{ c.label }}
           </button>
         </div>
+        <button type="button" class="kb-page-btn mono" title="自定义快捷按键" @click="openShortcutEditor">
+          <Settings2 :size="12" />
+        </button>
         <button
           type="button"
           class="kb-page-btn mono"
@@ -567,6 +626,80 @@ onBeforeUnmount(() => {
           >
             {{ shiftActive && k.shiftLabel ? k.shiftLabel : k.label }}
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Custom Keyboard Shortcut Bar Editor Modal -->
+    <div
+      v-if="scEditorOpen"
+      class="modal-backdrop"
+      style="z-index:80;"
+      @touchstart.stop
+      @click.self="scEditorOpen = false"
+    >
+      <div class="modal mech-box kb-sc-modal" @click.stop>
+        <div class="modal-head">
+          <b class="mono">SHORTCUTS // {{ mode === 'phone' ? '手机键盘上方' : '电脑键盘上方' }}</b>
+          <button class="icon-btn" type="button" @click="scEditorOpen = false"><X :size="15" /></button>
+        </div>
+
+        <div class="kb-sc-list">
+          <div v-for="(it, idx) in activeShortcutList" :key="it.combo + '_' + idx" class="kb-sc-row">
+            <div style="min-width:0;flex:1;">
+              <b class="mono">{{ it.label }}</b>
+              <span class="mono kb-sc-code">{{ it.combo }}</span>
+            </div>
+            <div style="display:flex;gap:4px;">
+              <button class="btn ghost sm" type="button" @click="moveShortcut(idx, -1)">↑</button>
+              <button class="btn ghost sm" type="button" @click="moveShortcut(idx, 1)">↓</button>
+              <button class="btn ghost sm" type="button" @click="removeShortcut(idx)">删</button>
+            </div>
+          </div>
+          <div v-if="activeShortcutList.length === 0" class="mono" style="font-size:11px;color:var(--ink-3);padding:8px;">
+            暂无快捷按键，请在下方点选添加
+          </div>
+        </div>
+
+        <div class="kb-sc-add">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <span style="font-size:11px;font-weight:600;color:var(--ink-2);">添加新按键/自由组合（最多 6 键）</span>
+            <button class="btn ghost sm" type="button" @click="scNewKeys = []">清空</button>
+          </div>
+          <div class="kb-sc-seq">
+            <span v-if="scNewKeys.length === 0" style="font-size:11px;color:var(--ink-3);">点击下方任意按键加入组合（支持 A+D 等）</span>
+            <span v-for="code in scNewKeys" :key="code" class="kb-sc-pill mono" @click="toggleScKey(code)">
+              {{ keyCodeToLabel(code) }} ×
+            </span>
+          </div>
+          <div class="kb-sc-palette">
+            <div v-for="grp in COMBO_KEY_GROUPS" :key="grp.title" style="margin-bottom:6px;">
+              <div style="font-size:10px;color:var(--ink-3);margin-bottom:3px;">{{ grp.title }}</div>
+              <div class="kb-sc-keys">
+                <button
+                  v-for="[lbl, code] in grp.keys"
+                  :key="code"
+                  type="button"
+                  class="kb-sc-key mono"
+                  :class="{ active: scNewKeys.includes(code) }"
+                  @click="toggleScKey(code)"
+                >
+                  {{ lbl }}
+                </button>
+              </div>
+            </div>
+          </div>
+          <div style="display:flex;gap:6px;margin-top:8px;align-items:center;">
+            <input v-model="scCustomLabel" class="input" maxlength="14" placeholder="显示名称（留空自动生成）" style="flex:1;padding:5px 8px;font-size:11.5px;" />
+            <button class="btn primary sm" type="button" :disabled="scNewKeys.length === 0" @click="addCustomShortcut">
+              + 添加
+            </button>
+          </div>
+        </div>
+
+        <div style="display:flex;justify-content:space-between;margin-top:10px;">
+          <button class="btn ghost sm" type="button" @click="resetShortcuts">恢复默认</button>
+          <button class="btn primary sm" type="button" @click="scEditorOpen = false">完成</button>
         </div>
       </div>
     </div>
@@ -848,5 +981,78 @@ onBeforeUnmount(() => {
     height: 30px;
     font-size: 10.5px;
   }
+}
+
+.kb-sc-modal {
+  width: min(500px, 95vw);
+  max-height: 86vh;
+  overflow-y: auto;
+  color: var(--ink-1);
+}
+.kb-sc-list {
+  max-height: 150px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  background: var(--bg-0);
+  margin-bottom: 10px;
+}
+.kb-sc-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--line);
+  font-size: 11.5px;
+}
+.kb-sc-row:last-child { border-bottom: none; }
+.kb-sc-code { font-size: 10px; color: var(--ink-3); margin-left: 6px; }
+.kb-sc-add {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+.kb-sc-seq {
+  min-height: 28px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+  padding: 4px 6px;
+  border: 1px solid var(--line);
+  background: var(--bg-0);
+  margin-bottom: 6px;
+}
+.kb-sc-pill {
+  padding: 2px 6px;
+  border: 1px solid var(--ink-1);
+  border-radius: 2px;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.kb-sc-palette {
+  max-height: 150px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.kb-sc-keys {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+.kb-sc-key {
+  min-width: 30px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 2px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-2);
+  color: var(--ink-1);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.kb-sc-key.active {
+  background: var(--primary-bg);
+  color: var(--primary-fg);
+  border-color: var(--primary-bg);
 }
 </style>

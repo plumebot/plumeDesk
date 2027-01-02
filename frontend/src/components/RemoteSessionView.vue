@@ -18,8 +18,27 @@ import {
   Unlock,
   ChevronLeft,
   ChevronRight,
+  Shield,
+  Clipboard,
+  SlidersHorizontal,
+  Settings2,
+  Smartphone,
+  Monitor,
+  Zap,
 } from 'lucide-vue-next';
-import { state, persistPrefs, toast, type DeviceInfo } from '@/stores/app';
+import {
+  state,
+  persistPrefs,
+  toast,
+  getDevicePrivacyPref,
+  setDevicePrivacyPref,
+  DEFAULT_DOCK_PINNED,
+  MAX_DOCK_PINNED,
+  type DockActionId,
+  type DeviceInfo,
+} from '@/stores/app';
+import { COMBO_KEY_GROUPS, COMBO_KEY_GROUPS_WITH_MOUSE, formatComboLabel, keyCodeToLabel } from '@/core/keys';
+import { compressImageFileToBase64 } from '@/core/image_util';
 import { PlumeClient, supportsWebRTCH265 } from '@/core/rtc.js';
 import { PCInputController } from '@/core/input_pc.js';
 import { TouchInputController } from '@/core/input_touch.js';
@@ -55,8 +74,52 @@ const cursorEl = ref<HTMLElement | null>(null);
 const padOverlayEl = ref<HTMLElement | null>(null);
 const keyboardRef = ref<InstanceType<typeof MobileKeyboardPanel> | null>(null);
 
+// Inline Scheme A (CAD Reticle) SVG poster so Android WebView never shows its default gray play button.
+const PRECONNECT_POSTER_URL =
+  'data:image/svg+xml;charset=utf-8,' +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" preserveAspectRatio="xMidYMid slice">' +
+      '<defs>' +
+      '<pattern id="g" width="40" height="40" patternUnits="userSpaceOnUse">' +
+      '<path d="M 40 0 L 0 0 0 40" fill="none" stroke="rgba(255,255,255,0.035)" stroke-width="1"/>' +
+      '</pattern>' +
+      '<radialGradient id="r" cx="50%" cy="50%" r="42%">' +
+      '<stop offset="0%" stop-color="rgba(244,244,245,0.07)"/>' +
+      '<stop offset="100%" stop-color="rgba(9,9,11,0)"/>' +
+      '</radialGradient>' +
+      '</defs>' +
+      '<rect width="1280" height="720" fill="#09090b"/>' +
+      '<rect width="1280" height="720" fill="url(#g)"/>' +
+      '<rect width="1280" height="720" fill="url(#r)"/>' +
+      '<g transform="translate(640,340)">' +
+      '<circle r="68" fill="none" stroke="rgba(244,244,245,0.18)" stroke-width="1"/>' +
+      '<path d="M-76,-62 L-76,-76 L-62,-76 M62,-76 L76,-76 L76,-62 M-76,62 L-76,76 L-62,76 M62,76 L76,76 L76,62" fill="none" stroke="rgba(244,244,245,0.45)" stroke-width="1.5"/>' +
+      '<g transform="translate(-44,-44) scale(1.375)">' +
+      '<polygon points="16,14 44,14 34,32 50,32 40,50 14,50 24,32" fill="none" stroke="#f4f4f5" stroke-width="2.6" stroke-linejoin="miter"/>' +
+      '<circle cx="32" cy="32" r="2.6" fill="#f4f4f5"/>' +
+      '</g></g>' +
+      '<text x="640" y="458" text-anchor="middle" fill="rgba(244,244,245,0.72)" font-family="ui-monospace,Consolas,monospace" font-size="18" letter-spacing="5">PLUMEDESK</text>' +
+      '</svg>',
+  );
+
 const connecting = ref(true);
 const connectingText = ref('正在建立低延迟 WebRTC 连接...');
+let connectingFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+function markFrameReady() {
+  if (connectingFallbackTimer) {
+    clearTimeout(connectingFallbackTimer);
+    connectingFallbackTimer = null;
+  }
+  connecting.value = false;
+  nextTick(() => touchCtrl?.syncCursorPosition());
+}
+function scheduleFrameReadyFallback() {
+  if (connectingFallbackTimer) clearTimeout(connectingFallbackTimer);
+  connectingFallbackTimer = setTimeout(() => {
+    connectingFallbackTimer = null;
+    if (connecting.value) markFrameReady();
+  }, 2500);
+}
 const toolbarOpen = ref(false);
 const drawerOpen = ref(false);
 const filePanelOpen = ref(false);
@@ -75,7 +138,11 @@ const actualKbps = ref(0);
 const audioMuted = ref(false);
 const volume = ref(0.85);
 const audioAvailable = ref(false);
-const privacyEnabled = ref(false);
+const privacyEnabled = ref(getDevicePrivacyPref(props.device.device_id));
+const privacyMode = ref<'black' | 'brand' | 'image'>('black');
+const privacyFit = ref<'cover' | 'contain' | 'center'>('cover');
+const privacyHasImage = ref(false);
+const privacyImgBusy = ref(false);
 const virtualDisplay = ref(false);
 const pointerLocked = ref(false);
 const screenLocked = ref(false);
@@ -130,9 +197,8 @@ const padAddSingleCode = ref('KeyE');
 const padAddSingleLabel = ref('E');
 const padAddMouseBtn = ref(0);
 const padAddMouseLabel = ref('LMB');
-const padAddMacroMods = ref<string[]>(['ControlLeft']);
-const padAddMacroMainCode = ref('KeyC');
-const padAddMacroMainLabel = ref('C');
+const padAddMacroSeq = ref<string[]>(['KeyA', 'KeyD']);
+const padAddMacroTrigger = ref<'hold' | 'tap'>('hold');
 const padAddShape = ref<PadShape>('circle');
 const padAddCustomLabel = ref('');
 
@@ -142,62 +208,27 @@ const PAD_SHAPES: Array<{ value: PadShape; title: string }> = [
   { value: 'pill', title: '胶囊' },
   { value: 'diamond', title: '菱形' },
 ];
-const PAD_MOD_OPTIONS = [
-  { code: 'ControlLeft', label: 'Ctrl' },
-  { code: 'ShiftLeft', label: 'Shift' },
-  { code: 'AltLeft', label: 'Alt' },
-  { code: 'MetaLeft', label: 'Win' },
-];
-const PAD_KEY_GROUPS: Array<{ title: string; keys: Array<[string, string]> }> = [
-  {
-    title: '常用 / 控制',
-    keys: [
-      ['Esc', 'Escape'], ['Tab', 'Tab'], ['Space', 'Space'], ['Enter', 'Enter'],
-      ['Shift', 'ShiftLeft'], ['Ctrl', 'ControlLeft'], ['Alt', 'AltLeft'], ['Win', 'MetaLeft'],
-      ['⌫', 'Backspace'], ['Del', 'Delete'], ['↑', 'ArrowUp'], ['↓', 'ArrowDown'],
-      ['←', 'ArrowLeft'], ['→', 'ArrowRight'],
-    ],
-  },
-  {
-    title: '字母 A–Z',
-    keys: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('').map((ch) => [ch, `Key${ch}`] as [string, string]),
-  },
-  {
-    title: '数字 0–9',
-    keys: '1234567890'.split('').map((ch) => [ch, `Digit${ch}`] as [string, string]),
-  },
-  {
-    title: '功能键 F1–F12',
-    keys: Array.from({ length: 12 }, (_, i) => [`F${i + 1}`, `F${i + 1}`] as [string, string]),
-  },
-];
-const PAD_MACRO_KEYS: Array<[string, string]> = [
-  ['C', 'KeyC'], ['V', 'KeyV'], ['X', 'KeyX'], ['Z', 'KeyZ'], ['A', 'KeyA'], ['S', 'KeyS'],
-  ['E', 'KeyE'], ['F', 'KeyF'], ['Q', 'KeyQ'], ['R', 'KeyR'], ['G', 'KeyG'], ['1', 'Digit1'],
-  ['2', 'Digit2'], ['3', 'Digit3'], ['4', 'Digit4'], ['Tab', 'Tab'], ['Esc', 'Escape'],
-  ['Space', 'Space'], ['D', 'KeyD'], ['F4', 'F4'],
-];
-const PAD_MACRO_PRESETS: Array<{ label: string; mods: string[]; mainCode: string; mainLabel: string }> = [
-  { label: 'Ctrl+C', mods: ['ControlLeft'], mainCode: 'KeyC', mainLabel: 'C' },
-  { label: 'Ctrl+V', mods: ['ControlLeft'], mainCode: 'KeyV', mainLabel: 'V' },
-  { label: 'Ctrl+Z', mods: ['ControlLeft'], mainCode: 'KeyZ', mainLabel: 'Z' },
-  { label: 'Ctrl+S', mods: ['ControlLeft'], mainCode: 'KeyS', mainLabel: 'S' },
-  { label: 'Alt+Tab', mods: ['AltLeft'], mainCode: 'Tab', mainLabel: 'Tab' },
-  { label: 'Shift+E', mods: ['ShiftLeft'], mainCode: 'KeyE', mainLabel: 'E' },
+const PAD_KEY_GROUPS = COMBO_KEY_GROUPS;
+const PAD_MACRO_PRESETS: Array<{ label: string; seq: string[]; trigger: 'hold' | 'tap' }> = [
+  { label: 'A+D', seq: ['KeyA', 'KeyD'], trigger: 'hold' },
+  { label: 'W+Shift', seq: ['KeyW', 'ShiftLeft'], trigger: 'hold' },
+  { label: 'E+LMB', seq: ['KeyE', 'mouse:0'], trigger: 'hold' },
+  { label: 'Ctrl+C', seq: ['ControlLeft', 'KeyC'], trigger: 'tap' },
+  { label: 'Ctrl+V', seq: ['ControlLeft', 'KeyV'], trigger: 'tap' },
+  { label: 'Alt+Tab', seq: ['AltLeft', 'Tab'], trigger: 'tap' },
+  { label: 'Ctrl+Shift+Esc', seq: ['ControlLeft', 'ShiftLeft', 'Escape'], trigger: 'tap' },
 ];
 const padAddPreviewCode = computed(() => {
   if (padAddKind.value === 'key') return padAddSingleCode.value;
   if (padAddKind.value === 'mouse') return `mouse:${padAddMouseBtn.value}`;
-  return [...padAddMacroMods.value, padAddMacroMainCode.value].filter(Boolean).join('+');
+  return padAddMacroSeq.value.join('+');
 });
 const padAddPreviewLabel = computed(() => {
   const custom = padAddCustomLabel.value.trim();
   if (custom) return custom;
   if (padAddKind.value === 'key') return padAddSingleLabel.value;
   if (padAddKind.value === 'mouse') return padAddMouseLabel.value;
-  const modLabels = padAddMacroMods.value
-    .map((m) => PAD_MOD_OPTIONS.find((o) => o.code === m)?.label || m);
-  return [...modLabels, padAddMacroMainLabel.value].filter(Boolean).join('+');
+  return formatComboLabel(padAddMacroSeq.value);
 });
 
 // File transfer state
@@ -551,7 +582,215 @@ function changeVolume() {
 
 function togglePrivacy() {
   privacyEnabled.value = !privacyEnabled.value;
+  setDevicePrivacyPref(props.device.device_id, privacyEnabled.value);
   props.client.sendCtrl({ type: 'privacy', privacy_enabled: privacyEnabled.value });
+  toast(privacyEnabled.value ? '已开启隐私屏（重连自动保持，断开后自动锁屏）' : '已关闭隐私屏');
+}
+
+function setRemotePrivacyMode(mode: 'black' | 'brand' | 'image') {
+  if (mode === 'image' && !privacyHasImage.value) {
+    toast('请先上传一张自定义图片');
+    return;
+  }
+  privacyMode.value = mode;
+  props.client.sendCtrl({ type: 'privacy_image', privacy_mode: mode, privacy_fit: privacyFit.value });
+}
+
+function setRemotePrivacyFit(fit: 'cover' | 'contain' | 'center') {
+  privacyFit.value = fit;
+  props.client.sendCtrl({ type: 'privacy_image', privacy_mode: privacyMode.value, privacy_fit: fit });
+}
+
+async function onUploadRemotePrivacyImage(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file || privacyImgBusy.value) return;
+  privacyImgBusy.value = true;
+  try {
+    const comp = await compressImageFileToBase64(file, 1920, 0.85);
+    const chunkSize = 24 * 1024;
+    const total = Math.ceil(comp.base64.length / chunkSize);
+    if (total > 256) {
+      toast('图片过大，请选择更小的图片');
+      return;
+    }
+    for (let i = 0; i < total; i++) {
+      const slice = comp.base64.slice(i * chunkSize, (i + 1) * chunkSize);
+      props.client.sendCtrl({
+        type: 'privacy_image',
+        privacy_fit: privacyFit.value,
+        privacy_image_b64: slice,
+        privacy_seq: i,
+        privacy_total: total,
+      });
+    }
+    privacyMode.value = 'image';
+    privacyHasImage.value = true;
+    toast(`已上传隐私屏图片 (${comp.width}×${comp.height})`);
+  } catch (e) {
+    toast(e instanceof Error ? e.message : '上传隐私屏图片失败');
+  } finally {
+    privacyImgBusy.value = false;
+  }
+}
+
+function clearRemotePrivacyImage() {
+  privacyMode.value = 'black';
+  privacyHasImage.value = false;
+  props.client.sendCtrl({ type: 'privacy_image', privacy_clear: true });
+  toast('已清除隐私屏图片，恢复默认黑屏');
+}
+
+// Customizable floating quick dock (max 6 pinned above "更多")
+const dockEditorOpen = ref(false);
+const ALL_DOCK_ACTIONS: Array<{ id: DockActionId; label: string }> = [
+  { id: 'keyboard', label: '键盘' },
+  { id: 'mouse', label: '鼠标' },
+  { id: 'touchMode', label: '触控板/直触' },
+  { id: 'pan', label: '移屏' },
+  { id: 'gamepad', label: '虚拟手柄' },
+  { id: 'padEdit', label: '编辑键位' },
+  { id: 'orientation', label: '横竖屏' },
+  { id: 'reset', label: '复位画面' },
+  { id: 'files', label: '文件传输' },
+  { id: 'drawer', label: '更多设置' },
+  { id: 'mute', label: '声音/静音' },
+  { id: 'clip', label: '同步剪贴' },
+  { id: 'pcKb', label: '电脑键盘' },
+  { id: 'privacy', label: '隐私屏' },
+  { id: 'cad', label: 'CAD' },
+];
+const dockPinnedIds = computed<DockActionId[]>(() => {
+  const saved = state.prefs.dockPinnedIds;
+  if (Array.isArray(saved) && saved.length > 0) {
+    const valid = saved.filter((id) => ALL_DOCK_ACTIONS.some((a) => a.id === id));
+    return valid.slice(0, MAX_DOCK_PINNED);
+  }
+  return [...DEFAULT_DOCK_PINNED];
+});
+const dockMoreIds = computed<DockActionId[]>(() => {
+  const pinned = new Set(dockPinnedIds.value);
+  return ALL_DOCK_ACTIONS.map((a) => a.id).filter((id) => !pinned.has(id));
+});
+const dockOrderedConfig = computed(() => {
+  const pinned = dockPinnedIds.value;
+  const pinnedSet = new Set(pinned);
+  const rest = ALL_DOCK_ACTIONS.filter((a) => !pinnedSet.has(a.id));
+  const pinnedObjs = pinned.map((id) => ALL_DOCK_ACTIONS.find((a) => a.id === id)!).filter(Boolean);
+  return [
+    ...pinnedObjs.map((a) => ({ ...a, pinned: true })),
+    ...rest.map((a) => ({ ...a, pinned: false })),
+  ];
+});
+
+function getDockShortLabel(id: DockActionId): string {
+  switch (id) {
+    case 'keyboard': return '键盘';
+    case 'mouse': return '鼠标';
+    case 'touchMode': return state.prefs.touchMode === 'trackpad' ? '触控板' : '直触';
+    case 'pan': return panMode.value ? '移屏中' : '移屏';
+    case 'gamepad': return '手柄';
+    case 'padEdit': return '改键位';
+    case 'orientation': return isLandscape.value ? '切竖屏' : '切横屏';
+    case 'reset': return '复位';
+    case 'files': return '文件';
+    case 'drawer': return '设置';
+    case 'mute': return audioMuted.value ? '开声' : '静音';
+    case 'clip': return '剪贴板';
+    case 'pcKb': return 'PC键';
+    case 'privacy': return '隐私屏';
+    case 'cad': return 'CAD';
+  }
+}
+
+function getDockMenuLabel(id: DockActionId): string {
+  switch (id) {
+    case 'keyboard': return '手机键盘';
+    case 'mouse': return '虚拟鼠标';
+    case 'touchMode': return state.prefs.touchMode === 'trackpad' ? '切为直触' : '切为触控板';
+    case 'pan': return panMode.value ? '退出移屏' : '移屏模式';
+    case 'gamepad': return '虚拟手柄';
+    case 'padEdit': return '编辑键位';
+    case 'orientation': return isLandscape.value ? '切竖屏' : '切横屏';
+    case 'reset': return '复位画面';
+    case 'files': return '文件传输';
+    case 'drawer': return '更多设置';
+    case 'mute': return audioMuted.value ? '开声音' : '静音';
+    case 'clip': return '同步剪贴';
+    case 'pcKb': return '电脑键盘';
+    case 'privacy': return privacyEnabled.value ? '关隐私屏' : '隐私屏';
+    case 'cad': return 'CAD';
+  }
+}
+
+function isDockActionActive(id: DockActionId): boolean {
+  if (id === 'keyboard') return keyboardOpen.value;
+  if (id === 'mouse') return virtualMouseOpen.value;
+  if (id === 'touchMode') return state.prefs.touchMode === 'trackpad';
+  if (id === 'pan') return panMode.value;
+  if (id === 'gamepad') return gamepadOn.value;
+  if (id === 'padEdit') return padEditing.value;
+  if (id === 'privacy') return privacyEnabled.value;
+  return false;
+}
+
+function triggerDockAction(id: DockActionId, closeMenu = false) {
+  if (closeMenu && id !== 'mute') moreMenuOpen.value = false;
+  switch (id) {
+    case 'keyboard': toggleKeyboard(); break;
+    case 'mouse': toggleVirtualMouse(); break;
+    case 'touchMode': toggleTouchModeQuick(); break;
+    case 'pan': togglePanMode(); break;
+    case 'gamepad': toggleVirtualPad(); break;
+    case 'padEdit': togglePadEdit(); break;
+    case 'orientation': toggleOrientation(); break;
+    case 'reset': onResetViewport(); break;
+    case 'files': filePanelOpen.value = true; break;
+    case 'drawer': drawerOpen.value = true; break;
+    case 'mute': toggleAudioMute(); break;
+    case 'clip': void pullClipboard(); break;
+    case 'pcKb': openKeyboard('pc'); break;
+    case 'privacy': togglePrivacy(); break;
+    case 'cad': triggerSAS(); break;
+  }
+}
+
+function toggleDockPin(id: DockActionId) {
+  const cur = [...dockPinnedIds.value];
+  const idx = cur.indexOf(id);
+  if (idx >= 0) {
+    if (cur.length <= 1) {
+      toast('快捷栏至少保留 1 项');
+      return;
+    }
+    cur.splice(idx, 1);
+  } else {
+    if (cur.length >= MAX_DOCK_PINNED) {
+      toast(`「更多」上方最多显示 ${MAX_DOCK_PINNED} 项`);
+      return;
+    }
+    cur.push(id);
+  }
+  state.prefs.dockPinnedIds = cur;
+  persistPrefs();
+}
+
+function moveDockPin(id: DockActionId, dir: -1 | 1) {
+  const cur = [...dockPinnedIds.value];
+  const idx = cur.indexOf(id);
+  if (idx < 0) return;
+  const ni = idx + dir;
+  if (ni < 0 || ni >= cur.length) return;
+  [cur[idx], cur[ni]] = [cur[ni], cur[idx]];
+  state.prefs.dockPinnedIds = cur;
+  persistPrefs();
+}
+
+function resetDockPins() {
+  state.prefs.dockPinnedIds = [...DEFAULT_DOCK_PINNED];
+  persistPrefs();
+  toast('已恢复默认快捷栏');
 }
 
 function matchRes(restore: boolean) {
@@ -719,21 +958,26 @@ function onPadNewProfile() {
   padManager?.createProfile(name);
 }
 
-function onPadToggleMacroMod(code: string) {
-  if (padAddMacroMods.value.includes(code)) {
-    padAddMacroMods.value = padAddMacroMods.value.filter((m) => m !== code);
+function onPadToggleMacroKey(code: string) {
+  if (padAddMacroSeq.value.includes(code)) {
+    padAddMacroSeq.value = padAddMacroSeq.value.filter((k) => k !== code);
+  } else if (padAddMacroSeq.value.length < 6) {
+    padAddMacroSeq.value = [...padAddMacroSeq.value, code];
   } else {
-    padAddMacroMods.value = [...padAddMacroMods.value, code];
+    toast('组合键最多支持 6 个按键');
   }
 }
 
-function onPadApplyMacroPreset(preset: { mods: string[]; mainCode: string; mainLabel: string }) {
-  padAddMacroMods.value = [...preset.mods];
-  padAddMacroMainCode.value = preset.mainCode;
-  padAddMacroMainLabel.value = preset.mainLabel;
+function onPadApplyMacroPreset(preset: { seq: string[]; trigger: 'hold' | 'tap' }) {
+  padAddMacroSeq.value = [...preset.seq];
+  padAddMacroTrigger.value = preset.trigger;
 }
 
 function onPadConfirmAdd() {
+  if (padAddKind.value === 'macro' && padAddMacroSeq.value.length === 0) {
+    toast('请至少选择一个按键');
+    return;
+  }
   const label = padAddPreviewLabel.value;
   const spec: Record<string, unknown> = {
     kind: padAddKind.value,
@@ -746,6 +990,7 @@ function onPadConfirmAdd() {
     spec.mouse = padAddMouseBtn.value;
   } else {
     spec.macro = padAddPreviewCode.value;
+    spec.triggerMode = padAddMacroTrigger.value;
   }
   padManager?.addItem(spec);
   padAddCustomLabel.value = '';
@@ -912,6 +1157,10 @@ onMounted(async () => {
 
   // Android hardware back closes overlays step-by-step before exiting session
   window.__plumeOnBackPressed = () => {
+    if (dockEditorOpen.value) {
+      dockEditorOpen.value = false;
+      return true;
+    }
     if (padAddModalOpen.value) {
       padAddModalOpen.value = false;
       return true;
@@ -1057,19 +1306,29 @@ onMounted(async () => {
       videoEl.value.play().catch(() => {});
       toast('浏览器限制自动播放声音，点击声音图标开启');
     });
-    connecting.value = false;
-    nextTick(() => touchCtrl?.syncCursorPosition());
+    if (videoEl.value.readyState >= 2) {
+      markFrameReady();
+    } else {
+      scheduleFrameReadyFallback();
+    }
   };
 
   props.client.h.onCtrlOpen = () => {
     sendModeUpdate();
+    if (getDevicePrivacyPref(props.device.device_id)) {
+      privacyEnabled.value = true;
+      props.client.sendCtrl({ type: 'privacy', privacy_enabled: true });
+    }
   };
   props.client.h.onTrack = onTrackFn;
   props.client.h.onRTCState = (st: string) => {
     if (st === 'connecting') connectingText.value = '正在打洞直连 / 协商传输通道...';
     else if (st === 'connected') {
-      connecting.value = false;
-      nextTick(() => touchCtrl?.syncCursorPosition());
+      if (videoEl.value && videoEl.value.readyState >= 2) {
+        markFrameReady();
+      } else {
+        scheduleFrameReadyFallback();
+      }
     } else if (st === 'disconnected') toast('网络波动，正在尝试恢复...');
   };
   props.client.h.onStats = (s: { rtt: number; fps: number; mbps: number; pathType: string; width: number; height: number; lossPct: number; health: 'good' | 'warn' | 'bad' }) => {
@@ -1099,6 +1358,13 @@ onMounted(async () => {
     if (typeof info.actualKbps === 'number') actualKbps.value = info.actualKbps;
     if (typeof info.audioAvailable === 'boolean') audioAvailable.value = info.audioAvailable;
     if (typeof info.privacyEnabled === 'boolean') privacyEnabled.value = info.privacyEnabled;
+    if (info.privacyMode === 'black' || info.privacyMode === 'brand' || info.privacyMode === 'image') {
+      privacyMode.value = info.privacyMode;
+    }
+    if (info.privacyFit === 'cover' || info.privacyFit === 'contain' || info.privacyFit === 'center') {
+      privacyFit.value = info.privacyFit;
+    }
+    if (typeof info.privacyHasImage === 'boolean') privacyHasImage.value = info.privacyHasImage;
     if (typeof info.virtualDisplay === 'boolean') virtualDisplay.value = info.virtualDisplay;
     if (typeof info.screenLocked === 'boolean') screenLocked.value = info.screenLocked;
     if (typeof info.unlockConfigured === 'boolean') unlockConfigured.value = info.unlockConfigured;
@@ -1152,6 +1418,10 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  if (connectingFallbackTimer) {
+    clearTimeout(connectingFallbackTimer);
+    connectingFallbackTimer = null;
+  }
   if (gestureHintTimer) {
     clearTimeout(gestureHintTimer);
     gestureHintTimer = null;
@@ -1207,7 +1477,16 @@ onBeforeUnmount(() => {
     <!-- Fullscreen touch capture stage with transformable video layer -->
     <div ref="touchStageEl" class="touch-stage">
       <div class="video-transform" :style="videoTransformStyle">
-        <video ref="videoEl" class="remote-video" autoplay playsinline :muted="audioMuted"></video>
+        <video
+          ref="videoEl"
+          class="remote-video"
+          :poster="PRECONNECT_POSTER_URL"
+          autoplay
+          playsinline
+          :muted="audioMuted"
+          @loadeddata="markFrameReady"
+          @playing="markFrameReady"
+        ></video>
       </div>
     </div>
 
@@ -1377,7 +1656,16 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-else class="pad-add-sec pad-key-scroll">
-          <div class="pad-add-lbl">2. 快捷预设 或 勾选修饰键 + 主键</div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <span class="pad-add-lbl" style="margin:0;">2. 自由组合任意按键（最多 6 键，如 A+D）</span>
+            <button type="button" class="btn ghost sm" @click="padAddMacroSeq = []">清空</button>
+          </div>
+          <div class="pad-combo-seq">
+            <span v-if="padAddMacroSeq.length === 0" style="font-size:11px;color:var(--ink-3);">请点击下方按键加入组合序列</span>
+            <span v-for="code in padAddMacroSeq" :key="code" class="pad-combo-pill mono" @click="onPadToggleMacroKey(code)">
+              {{ keyCodeToLabel(code) }} ×
+            </span>
+          </div>
           <div class="pad-key-grid" style="margin-bottom:8px;">
             <button
               v-for="pre in PAD_MACRO_PRESETS"
@@ -1389,31 +1677,25 @@ onBeforeUnmount(() => {
               {{ pre.label }}
             </button>
           </div>
-          <div class="pad-grp-title">修饰键（可多选）</div>
-          <div class="pad-key-grid" style="margin-bottom:8px;">
-            <button
-              v-for="mod in PAD_MOD_OPTIONS"
-              :key="mod.code"
-              type="button"
-              class="pad-pick-key mono"
-              :class="{ active: padAddMacroMods.includes(mod.code) }"
-              @click="onPadToggleMacroMod(mod.code)"
-            >
-              {{ mod.label }}
-            </button>
+          <div v-for="grp in COMBO_KEY_GROUPS_WITH_MOUSE" :key="grp.title" style="margin-bottom:7px;">
+            <div class="pad-grp-title">{{ grp.title }}</div>
+            <div class="pad-key-grid">
+              <button
+                v-for="[lbl, code] in grp.keys"
+                :key="code"
+                type="button"
+                class="pad-pick-key mono"
+                :class="{ active: padAddMacroSeq.includes(code) }"
+                @click="onPadToggleMacroKey(code)"
+              >
+                {{ lbl }}
+              </button>
+            </div>
           </div>
-          <div class="pad-grp-title">主键</div>
-          <div class="pad-key-grid">
-            <button
-              v-for="[lbl, code] in PAD_MACRO_KEYS"
-              :key="code"
-              type="button"
-              class="pad-pick-key mono"
-              :class="{ active: padAddMacroMainCode === code }"
-              @click="padAddMacroMainCode = code; padAddMacroMainLabel = lbl"
-            >
-              {{ lbl }}
-            </button>
+          <div class="pad-grp-title" style="margin-top:6px;">触发模式</div>
+          <div class="chip-group">
+            <button type="button" class="chip" :class="{ active: padAddMacroTrigger === 'hold' }" @click="padAddMacroTrigger = 'hold'">按住联动（游戏）</button>
+            <button type="button" class="chip" :class="{ active: padAddMacroTrigger === 'tap' }" @click="padAddMacroTrigger = 'tap'">一键点按（快捷键）</button>
           </div>
         </div>
 
@@ -1454,8 +1736,21 @@ onBeforeUnmount(() => {
       <div class="drop-box mono">DROP // 松手上传文件至远端电脑</div>
     </div>
 
-    <div v-if="connecting" class="connecting-overlay">
-      <div class="mono" style="font-size:13px;letter-spacing:0.14em;">{{ connectingText }}</div>
+    <div v-if="connecting" class="connecting-overlay cad-reticle-bg">
+      <div class="cad-reticle">
+        <span class="cr cr-tl"></span>
+        <span class="cr cr-tr"></span>
+        <span class="cr cr-bl"></span>
+        <span class="cr cr-br"></span>
+        <svg width="58" height="58" viewBox="0 0 64 64" fill="none">
+          <polygon points="16,14 44,14 34,32 50,32 40,50 14,50 24,32" stroke="#F4F4F5" stroke-width="2.8" stroke-linejoin="miter" />
+          <circle cx="32" cy="32" r="2.7" fill="#F4F4F5" />
+        </svg>
+      </div>
+      <div style="text-align:center;">
+        <div class="mono" style="font-size:12px;letter-spacing:0.22em;color:#f4f4f5;margin-bottom:4px;">PLUMEDESK</div>
+        <div class="mono" style="font-size:11px;letter-spacing:0.1em;color:#a1a1aa;">{{ connectingText }}</div>
+      </div>
       <button class="btn ghost sm" type="button" @click="disconnect">返回设备列表</button>
     </div>
 
@@ -1510,44 +1805,34 @@ onBeforeUnmount(() => {
 
         <template v-if="dockExpanded">
           <button
+            v-for="id in dockPinnedIds"
+            :key="id"
             type="button"
             class="m-dock-btn"
-            :class="{ active: keyboardOpen }"
-            @click="toggleKeyboard"
+            :class="{ active: isDockActionActive(id) }"
+            @click="triggerDockAction(id)"
           >
-            <Keyboard :size="15" />
-            <span>键盘</span>
+            <Keyboard v-if="id === 'keyboard'" :size="15" />
+            <Mouse v-else-if="id === 'mouse'" :size="15" />
+            <MousePointer2 v-else-if="id === 'touchMode'" :size="15" />
+            <Hand v-else-if="id === 'pan'" :size="15" />
+            <Gamepad2 v-else-if="id === 'gamepad'" :size="15" />
+            <SlidersHorizontal v-else-if="id === 'padEdit'" :size="15" />
+            <Smartphone v-else-if="id === 'orientation'" :size="15" />
+            <RotateCcw v-else-if="id === 'reset'" :size="15" />
+            <FolderOpen v-else-if="id === 'files'" :size="15" />
+            <Settings2 v-else-if="id === 'drawer'" :size="15" />
+            <VolumeX v-else-if="id === 'mute' && audioMuted" :size="15" />
+            <Volume2 v-else-if="id === 'mute'" :size="15" />
+            <Clipboard v-else-if="id === 'clip'" :size="15" />
+            <Monitor v-else-if="id === 'pcKb'" :size="15" />
+            <Shield v-else-if="id === 'privacy'" :size="15" />
+            <Zap v-else-if="id === 'cad'" :size="15" />
+            <span>{{ getDockShortLabel(id) }}</span>
           </button>
           <button
             type="button"
-            class="m-dock-btn"
-            :class="{ active: virtualMouseOpen }"
-            @click="toggleVirtualMouse"
-          >
-            <Mouse :size="15" />
-            <span>鼠标</span>
-          </button>
-          <button
-            type="button"
-            class="m-dock-btn"
-            :class="{ active: state.prefs.touchMode === 'trackpad' }"
-            @click="toggleTouchModeQuick"
-          >
-            <MousePointer2 :size="15" />
-            <span>{{ state.prefs.touchMode === 'trackpad' ? '触控板' : '直触' }}</span>
-          </button>
-          <button
-            type="button"
-            class="m-dock-btn"
-            :class="{ active: panMode }"
-            @click="togglePanMode"
-          >
-            <Hand :size="15" />
-            <span>{{ panMode ? '移屏中' : '移屏' }}</span>
-          </button>
-          <button
-            type="button"
-            class="m-dock-btn"
+            class="m-dock-btn m-dock-more"
             :class="{ active: moreMenuOpen }"
             @click="moreMenuOpen = !moreMenuOpen"
           >
@@ -1567,17 +1852,56 @@ onBeforeUnmount(() => {
         @touchend.stop
         @click.stop
       >
-        <button class="fm-item" :class="{ active: gamepadOn }" @click="toggleVirtualPad(); moreMenuOpen = false">虚拟手柄</button>
-        <button class="fm-item" :class="{ active: padEditing }" @click="togglePadEdit(); moreMenuOpen = false">编辑键位</button>
-        <button class="fm-item" @click="toggleOrientation(); moreMenuOpen = false">{{ isLandscape ? '切竖屏' : '切横屏' }}</button>
-        <button class="fm-item" @click="onResetViewport(); moreMenuOpen = false">复位画面</button>
-        <button class="fm-item" @click="filePanelOpen = true; moreMenuOpen = false">文件传输</button>
-        <button class="fm-item" @click="drawerOpen = true; moreMenuOpen = false">更多设置</button>
-        <button class="fm-item" @click="toggleAudioMute()">{{ audioMuted ? '开声音' : '静音' }}</button>
-        <button class="fm-item" @click="pullClipboard(); moreMenuOpen = false">同步剪贴</button>
-        <button class="fm-item" @click="openKeyboard('pc')">电脑键盘</button>
-        <button class="fm-item" @click="triggerSAS(); moreMenuOpen = false">CAD</button>
+        <button
+          v-for="id in dockMoreIds"
+          :key="id"
+          class="fm-item"
+          :class="{ active: isDockActionActive(id) }"
+          @click="triggerDockAction(id, true)"
+        >
+          {{ getDockMenuLabel(id) }}
+        </button>
+        <button class="fm-item" @click="dockEditorOpen = true; moreMenuOpen = false">自定义栏</button>
         <button class="fm-item danger" @click="disconnect">断开连接</button>
+      </div>
+
+      <!-- Custom Quick Dock Editor Modal -->
+      <div
+        v-if="dockEditorOpen"
+        class="modal-backdrop"
+        style="z-index:74;"
+        @touchstart.stop
+        @click.self="dockEditorOpen = false"
+      >
+        <div class="modal mech-box pad-add-modal" @click.stop>
+          <div class="modal-head">
+            <b class="mono">DOCK // 自定义快捷栏 ({{ dockPinnedIds.length }}/{{ MAX_DOCK_PINNED }})</b>
+            <button class="icon-btn" type="button" @click="dockEditorOpen = false"><X :size="15" /></button>
+          </div>
+          <p class="desc" style="margin-bottom:10px;">
+            勾选的项目将显示在「更多」按钮上方（最多 {{ MAX_DOCK_PINNED }} 项），其余自动收纳至「更多」菜单。
+          </p>
+          <div class="dock-cfg-list">
+            <div v-for="item in dockOrderedConfig" :key="item.id" class="dock-cfg-row">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+                <span style="font-size:12.5px;font-weight:600;">{{ item.label }}</span>
+                <span class="tag mono" :class="item.pinned ? 'solid' : ''">{{ item.pinned ? '快捷栏' : '更多内' }}</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:5px;">
+                <button v-if="item.pinned" class="btn ghost sm" type="button" @click="moveDockPin(item.id, -1)">↑</button>
+                <button v-if="item.pinned" class="btn ghost sm" type="button" @click="moveDockPin(item.id, 1)">↓</button>
+                <label class="switch">
+                  <input type="checkbox" :checked="item.pinned" @change="toggleDockPin(item.id)" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+            </div>
+          </div>
+          <div style="display:flex;justify-content:space-between;margin-top:12px;">
+            <button class="btn ghost sm" type="button" @click="resetDockPins">恢复默认</button>
+            <button class="btn primary sm" type="button" @click="dockEditorOpen = false">完成</button>
+          </div>
+        </div>
       </div>
 
       <!-- Viewport reset chip when zoomed or panned -->
@@ -1837,6 +2161,32 @@ onBeforeUnmount(() => {
           </div>
           <div class="setting-row"><span>弱网自适应 (ABR)</span><label class="switch"><input v-model="state.prefs.autoBitrate" type="checkbox" @change="sendModeUpdate" /><span class="slider"></span></label></div>
           <div class="setting-row"><span>隐私屏</span><label class="switch"><input :checked="privacyEnabled" type="checkbox" @change="togglePrivacy" /><span class="slider"></span></label></div>
+          <div style="font-size:10.5px;color:var(--ink-3);margin-top:-4px;margin-bottom:6px;line-height:1.4;">
+            开启后重连自动保持；断开连接时远端将自动锁屏。
+          </div>
+          <div class="chip-group" style="margin-bottom:6px;">
+            <button type="button" class="chip" :class="{ active: privacyMode === 'black' }" style="padding:3px 7px;font-size:10.5px;" @click="setRemotePrivacyMode('black')">默认黑屏</button>
+            <button type="button" class="chip" :class="{ active: privacyMode === 'brand' }" style="padding:3px 7px;font-size:10.5px;" @click="setRemotePrivacyMode('brand')">官方图</button>
+            <button type="button" class="chip" :class="{ active: privacyMode === 'image' }" :disabled="!privacyHasImage" style="padding:3px 7px;font-size:10.5px;" @click="setRemotePrivacyMode('image')">自定义图</button>
+          </div>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;margin-bottom:6px;">
+            <label class="btn secondary sm" style="cursor:pointer;padding:3px 8px;font-size:10.5px;">
+              {{ privacyImgBusy ? '上传中...' : '上传隐私图片' }}
+              <input type="file" accept="image/*" hidden :disabled="privacyImgBusy" @change="onUploadRemotePrivacyImage" />
+            </label>
+            <button v-if="privacyHasImage" class="btn ghost sm" type="button" style="padding:3px 8px;font-size:10.5px;" @click="clearRemotePrivacyImage">清除</button>
+            <select
+              v-if="privacyMode === 'image'"
+              :value="privacyFit"
+              class="select"
+              style="width:94px;padding:3px 6px;font-size:10.5px;"
+              @change="setRemotePrivacyFit(($event.target as HTMLSelectElement).value as 'cover' | 'contain' | 'center')"
+            >
+              <option value="cover">铺满</option>
+              <option value="contain">适应</option>
+              <option value="center">居中</option>
+            </select>
+          </div>
           <div style="display:flex;gap:6px;margin-top:6px;">
             <button class="btn secondary sm full" @click="matchRes(false)">匹配比例</button>
             <button class="btn secondary sm full" @click="matchRes(true)">恢复原分辨率</button>
@@ -1908,8 +2258,35 @@ onBeforeUnmount(() => {
 .video-transform { width: 100%; height: 100%; transform-origin: center center; }
 .remote-video { width: 100%; height: 100%; object-fit: contain; display: block; pointer-events: auto; }
 .drop-overlay, .connecting-overlay {
-  position: absolute; inset: 0; background: rgba(9, 9, 11, 0.86); color: #f4f4f5;
-  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; z-index: 40;
+  position: absolute; inset: 0; background: rgba(9, 9, 11, 0.94); color: #f4f4f5;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; z-index: 40;
+}
+.cad-reticle-bg {
+  background:
+    radial-gradient(circle at 50% 48%, rgba(244, 244, 245, 0.065) 0%, rgba(9, 9, 11, 0) 56%),
+    linear-gradient(to right, rgba(255, 255, 255, 0.035) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.035) 1px, transparent 1px),
+    #09090b;
+  background-size: 100% 100%, 28px 28px, 28px 28px, 100% 100%;
+}
+.cad-reticle {
+  position: relative; width: 108px; height: 108px;
+  display: grid; place-items: center;
+}
+.cad-reticle::before, .cad-reticle::after {
+  content: ""; position: absolute; inset: 0; border-radius: 50%;
+  border: 1px solid rgba(244, 244, 245, 0.16);
+  animation: cad-pulse-ring 2.4s ease-out infinite;
+}
+.cad-reticle::after { animation-delay: 1.2s; }
+.cad-reticle .cr { position: absolute; width: 10px; height: 10px; border-color: rgba(244, 244, 245, 0.5); border-style: solid; }
+.cad-reticle .cr-tl { top: -8px; left: -8px; border-width: 1.5px 0 0 1.5px; }
+.cad-reticle .cr-tr { top: -8px; right: -8px; border-width: 1.5px 1.5px 0 0; }
+.cad-reticle .cr-bl { bottom: -8px; left: -8px; border-width: 0 0 1.5px 1.5px; }
+.cad-reticle .cr-br { bottom: -8px; right: -8px; border-width: 0 1.5px 1.5px 0; }
+@keyframes cad-pulse-ring {
+  0% { transform: scale(0.88); opacity: 0.7; }
+  100% { transform: scale(1.48); opacity: 0; }
 }
 .drop-box { border: 1px dashed #f4f4f5; padding: 24px 36px; font-size: 13px; }
 .uu-top-anchor { position: absolute; top: 0; left: 50%; transform: translateX(-50%); z-index: 25; display: flex; flex-direction: column; align-items: center; }
@@ -2012,6 +2389,45 @@ onBeforeUnmount(() => {
   background: #f4f4f5;
   color: #09090b;
   border-color: #f4f4f5;
+}
+.m-dock-more {
+  border-top: 1px solid rgba(255, 255, 255, 0.14);
+  margin-top: 2px;
+}
+.dock-cfg-list {
+  max-height: 280px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  background: var(--bg-0);
+}
+.dock-cfg-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--line);
+}
+.dock-cfg-row:last-child { border-bottom: none; }
+.pad-combo-seq {
+  min-height: 30px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+  padding: 4px 6px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-0);
+  border-radius: 2px;
+  margin-bottom: 8px;
+}
+.pad-combo-pill {
+  padding: 2px 7px;
+  border: 1px solid var(--ink-1);
+  border-radius: 2px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
 }
 
 .float-menu {

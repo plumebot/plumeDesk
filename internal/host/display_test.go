@@ -133,3 +133,29 @@ func TestPickBestDisplayMode(t *testing.T) {
 		t.Fatalf("expected false when all display modes are invalid")
 	}
 }
+
+func TestPrivacyComputeDrawRectAndBrandOverlay(t *testing.T) {
+	// 16:9 window with 1:1 image:
+	dx, dy, dw, dh := computeDrawRect(1920, 1080, 500, 500, PrivacyFitCover)
+	if dw != 1920 || dh != 1920 || dx != 0 || dy != -420 {
+		t.Fatalf("cover rect = (%d,%d,%d,%d), want (0,-420,1920,1920)", dx, dy, dw, dh)
+	}
+	dx, dy, dw, dh = computeDrawRect(1920, 1080, 500, 500, PrivacyFitContain)
+	if dw != 1080 || dh != 1080 || dx != 420 || dy != 0 {
+		t.Fatalf("contain rect = (%d,%d,%d,%d), want (420,0,1080,1080)", dx, dy, dw, dh)
+	}
+	dx, dy, dw, dh = computeDrawRect(1920, 1080, 500, 500, PrivacyFitCenter)
+	if dw != 500 || dh != 500 || dx != 710 || dy != 290 {
+		t.Fatalf("center rect = (%d,%d,%d,%d), want (710,290,500,500)", dx, dy, dw, dh)
+	}
+	// Oversized image in center mode should scale down to fit inside viewport.
+	_, _, dw, dh = computeDrawRect(1280, 720, 2560, 1440, PrivacyFitCenter)
+	if dw != 1280 || dh != 720 {
+		t.Fatalf("clamped center rect = %dx%d, want 1280x720", dw, dh)
+	}
+
+	buf, w, h := buildBrandOverlayBGRA()
+	if w != 512 || h != 512 || len(buf) != 512*512*4 {
+		t.Fatalf("brand overlay unexpected size: %dx%d len=%d", w, h, len(buf))
+	}
+}

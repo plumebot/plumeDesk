@@ -4,11 +4,13 @@ package host
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -192,6 +194,9 @@ type PeerSession struct {
 	injector    *InputInjector
 	gamepad        *GamepadInjector
 	privacy        *PrivacyScreen
+	privUploadMu   sync.Mutex
+	privUploadChunks []string
+	privUploadFit  string
 	displayCtrl    *DisplayController
 	unlockMgr      *UnlockManager
 	cursorMon      *CursorMonitor
@@ -735,6 +740,8 @@ func (ps *PeerSession) sendStatusPong(ts int64) {
 	audioOn := ps.audioEnabled.Load()
 	padAvail := ps.gamepad != nil && ps.gamepad.Available()
 	privOn := ps.privacy != nil && ps.privacy.Enabled()
+	privCfg := LoadPrivacyConfig()
+	privHasImg := HasPrivacyImage()
 	vddAvail := ps.virtualDisplay
 	unlockCfg := ps.unlockMgr != nil && ps.unlockMgr.Configured()
 	autoUnlockOn := ps.unlockMgr != nil && ps.unlockMgr.AutoUnlockEnabled()
@@ -757,6 +764,9 @@ func (ps *PeerSession) sendStatusPong(ts int64) {
 		GamepadAvailable: &padAvail,
 		GamepadActive:    &padActive,
 		PrivacyEnabled:   &privOn,
+		PrivacyMode:      privCfg.Mode,
+		PrivacyFit:       privCfg.Fit,
+		PrivacyHasImage:  &privHasImg,
 		VirtualDisplay:   &vddAvail,
 		ScreenLocked:     &locked,
 		UnlockConfigured: &unlockCfg,
@@ -1237,6 +1247,78 @@ func (ps *PeerSession) handleCtrlJSON(data []byte) {
 		}
 		ps.sendStatusPong(0)
 
+	case proto.CtrlPrivacyImage:
+		if msg.PrivacyClear {
+			if err := ClearPrivacyImage(); err != nil {
+				log.Printf("[privacy:%s] clear image failed: %v", ps.sessionID, err)
+			} else if ps.privacy != nil {
+				ps.privacy.ReloadImage()
+			}
+			ps.privUploadMu.Lock()
+			ps.privUploadChunks = nil
+			ps.privUploadMu.Unlock()
+			ps.sendStatusPong(0)
+			return
+		}
+		if msg.PrivacyImageB64 != "" && msg.PrivacyTotal > 0 {
+			const maxChunks = 256
+			if msg.PrivacyTotal > maxChunks || msg.PrivacySeq < 0 || msg.PrivacySeq >= msg.PrivacyTotal {
+				return
+			}
+			ps.privUploadMu.Lock()
+			if msg.PrivacySeq == 0 || len(ps.privUploadChunks) != msg.PrivacyTotal {
+				ps.privUploadChunks = make([]string, msg.PrivacyTotal)
+				ps.privUploadFit = msg.PrivacyFit
+			}
+			ps.privUploadChunks[msg.PrivacySeq] = msg.PrivacyImageB64
+			complete := true
+			for _, ch := range ps.privUploadChunks {
+				if ch == "" {
+					complete = false
+					break
+				}
+			}
+			var joined string
+			fit := ps.privUploadFit
+			if complete {
+				joined = strings.Join(ps.privUploadChunks, "")
+				ps.privUploadChunks = nil
+			}
+			ps.privUploadMu.Unlock()
+			if complete {
+				if idx := strings.Index(joined, ","); idx >= 0 && strings.HasPrefix(joined[:idx], "data:") {
+					joined = joined[idx+1:]
+				}
+				if raw, err := base64.StdEncoding.DecodeString(joined); err != nil {
+					log.Printf("[privacy:%s] decode image failed: %v", ps.sessionID, err)
+				} else if err := SavePrivacyImageBytes(raw, fit); err != nil {
+					log.Printf("[privacy:%s] save image failed: %v", ps.sessionID, err)
+				} else {
+					log.Printf("[privacy:%s] custom privacy image saved (%d bytes, fit=%s)", ps.sessionID, len(raw), fit)
+					if ps.privacy != nil {
+						ps.privacy.ReloadImage()
+					}
+				}
+			}
+			ps.sendStatusPong(0)
+			return
+		}
+		if msg.PrivacyMode != "" || msg.PrivacyFit != "" {
+			cfg := LoadPrivacyConfig()
+			if msg.PrivacyMode != "" {
+				cfg.Mode = msg.PrivacyMode
+			}
+			if msg.PrivacyFit != "" {
+				cfg.Fit = msg.PrivacyFit
+			}
+			if err := SavePrivacyConfig(cfg); err != nil {
+				log.Printf("[privacy:%s] save config failed: %v", ps.sessionID, err)
+			} else if ps.privacy != nil {
+				ps.privacy.ReloadImage()
+			}
+		}
+		ps.sendStatusPong(0)
+
 	case proto.CtrlMatchRes:
 		if ps.displayCtrl != nil {
 			if msg.Restore {
@@ -1425,7 +1507,14 @@ func (ps *PeerSession) Close() {
 			_ = ps.pc.Close()
 		}
 		ps.injector.ReleaseAllKeys()
-		if ps.privacy != nil {
+		if ps.privacy != nil && ps.privacy.Enabled() {
+			if err := ExecutePowerAction("lock"); err != nil {
+				log.Printf("[privacy:%s] lock on disconnect failed: %v", ps.sessionID, err)
+			} else {
+				log.Printf("[privacy:%s] locked workstation on disconnect", ps.sessionID)
+			}
+			ps.privacy.Close()
+		} else if ps.privacy != nil {
 			ps.privacy.Close()
 		}
 		if ps.displayCtrl != nil {

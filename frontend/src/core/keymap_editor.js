@@ -122,7 +122,8 @@ export class VirtualGamepadManager {
         } else if (kind === 'mouse') {
           clean.mouse = Math.max(0, Math.min(2, Math.trunc(Number(it.mouse) || 0)));
         } else if (kind === 'macro') {
-          clean.macro = typeof it.macro === 'string' ? it.macro.slice(0, 64) : 'ControlLeft+KeyC';
+          clean.macro = typeof it.macro === 'string' ? it.macro.slice(0, 128) : 'ControlLeft+KeyC';
+          clean.triggerMode = it.triggerMode === 'tap' ? 'tap' : 'hold';
         }
         items.push(clean);
       }
@@ -263,7 +264,10 @@ export class VirtualGamepadManager {
     };
     if (kind === 'key') item.code = String(spec.code || 'KeyE').slice(0, 64);
     else if (kind === 'mouse') item.mouse = Math.max(0, Math.min(2, Math.trunc(Number(spec.mouse) || 0)));
-    else if (kind === 'macro') item.macro = String(spec.macro || 'ControlLeft+KeyC').slice(0, 64);
+    else if (kind === 'macro') {
+      item.macro = String(spec.macro || 'ControlLeft+KeyC').slice(0, 128);
+      item.triggerMode = spec.triggerMode === 'tap' ? 'tap' : 'hold';
+    }
     prof.items.push(item);
     this.selectedId = item.id;
     this._saveProfiles();
@@ -508,6 +512,14 @@ export class VirtualGamepadManager {
     if (!this.editing) {
       const activeIds = new Set();
       let isDown = false;
+      const sendToken = (tok, down) => {
+        if (tok.startsWith('mouse:')) {
+          const btnIdx = Math.max(0, Math.min(2, Math.trunc(Number(tok.slice(6)) || 0)));
+          this.client.sendMouseBtn(btnIdx, down);
+        } else {
+          this.client.sendKey(tok, down);
+        }
+      };
       const sendPress = (down) => {
         if (item.kind === 'key' && item.code) {
           this.client.sendKey(item.code, down);
@@ -517,16 +529,25 @@ export class VirtualGamepadManager {
           const keys = item.macro.split('+').map((s) => s.trim()).filter(Boolean);
           const ordered = down ? keys : [...keys].reverse();
           for (const k of ordered) {
-            this.client.sendKey(k, down);
+            sendToken(k, down);
           }
         }
+      };
+      const isTapMacro = item.kind === 'macro' && item.triggerMode === 'tap';
+      const triggerTapMacro = () => {
+        const keys = (item.macro || '').split('+').map((s) => s.trim()).filter(Boolean);
+        if (keys.length === 0) return;
+        for (const k of keys) sendToken(k, true);
+        setTimeout(() => {
+          for (const k of [...keys].reverse()) sendToken(k, false);
+        }, 50);
       };
       const releaseBtn = () => {
         activeIds.clear();
         btn.classList.remove('active');
         if (isDown) {
           isDown = false;
-          sendPress(false);
+          if (!isTapMacro) sendPress(false);
         }
         this.activeReleases.delete(releaseBtn);
       };
@@ -539,7 +560,8 @@ export class VirtualGamepadManager {
         if (!isDown) {
           isDown = true;
           this.activeReleases.add(releaseBtn);
-          sendPress(true);
+          if (isTapMacro) triggerTapMacro();
+          else sendPress(true);
         }
       }, { passive: false });
 
@@ -561,7 +583,8 @@ export class VirtualGamepadManager {
         if (!isDown) {
           isDown = true;
           this.activeReleases.add(releaseBtn);
-          sendPress(true);
+          if (isTapMacro) triggerTapMacro();
+          else sendPress(true);
         }
       });
       btn.addEventListener('mouseup', (e) => {

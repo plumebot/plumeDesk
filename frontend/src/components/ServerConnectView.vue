@@ -9,6 +9,7 @@ import {
   setServerToken,
   clearSavedToken,
   getSavedToken,
+  getCachedDevices,
   toast,
 } from '@/stores/app';
 import { pingServer, login, getProfile, type APIError } from '@/core/api';
@@ -57,6 +58,64 @@ async function probeCurrent(allowAutoResume = false) {
     if (srv.url) {
       await trustCertHost(srv.url, Boolean(srv.allowSelfSigned));
     }
+
+    const savedTok = getSavedToken(srv.id);
+    // Fast-path: optimistically enter main shell immediately on app startup with cached devices.
+    if (allowAutoResume && savedTok) {
+      const cached = getCachedDevices(srv.id);
+      if (cached.length > 0 && state.devices.length === 0) {
+        state.devices = cached;
+      }
+      state.token = savedTok;
+      state.tokenScope = 'full';
+      emit('authenticated', 'full');
+
+      void Promise.allSettled([pingServer(srv.url), getProfile(srv.url, savedTok)]).then(([pingRes, profRes]) => {
+        if (activeServer.value?.id !== srv.id) return;
+        if (pingRes.status === 'fulfilled') {
+          const { info, rttMs } = pingRes.value;
+          srv.lastRttMs = rttMs;
+          persistServers();
+          state.serverName = info.server_name;
+          state.serverVersion = info.version || '';
+          state.accountName = info.account_name;
+          state.turnPublicIP = info.turn_public_ip;
+          state.turnPort = info.turn_port;
+          state.tlsMode = info.tls_mode;
+          if (info.must_change_password) {
+            clearSavedToken(srv.id);
+            state.token = '';
+            state.view = 'login';
+            toast('检测到默认密码状态，请重新登录');
+            return;
+          }
+        }
+        if (profRes.status === 'fulfilled') {
+          const prof = profRes.value;
+          if (prof.scope === 'full') {
+            state.serverVersion = prof.version || state.serverVersion;
+            state.totpEnabled = prof.totp_enabled;
+            state.mustChangePassword = prof.must_change_password;
+            state.recoveryRemaining = prof.recovery_remaining;
+            state.hostToken = prof.host_token || '';
+          } else {
+            clearSavedToken(srv.id);
+            state.token = '';
+            state.view = 'login';
+          }
+        } else {
+          const err = profRes.reason as APIError | undefined;
+          if (err?.status === 401 || err?.status === 403) {
+            clearSavedToken(srv.id);
+            state.token = '';
+            state.view = 'login';
+            toast('登录状态已过期，请重新登录');
+          }
+        }
+      });
+      return;
+    }
+
     const { info, rttMs } = await pingServer(srv.url);
     if (seq !== probeSeq || activeServer.value?.id !== srv.id) return;
     srv.lastRttMs = rttMs;
@@ -71,28 +130,6 @@ async function probeCurrent(allowAutoResume = false) {
     state.tlsMode = info.tls_mode;
     totpRequired.value = info.totp_required;
     mustChangeDetected.value = info.must_change_password;
-
-    // Auto-resume saved session token only on initial app startup (not after explicit switch-server).
-    const savedTok = getSavedToken(srv.id);
-    if (allowAutoResume && savedTok && !info.must_change_password) {
-      try {
-        const prof = await getProfile(srv.url, savedTok);
-        if (seq !== probeSeq || activeServer.value?.id !== srv.id) return;
-        if (prof.scope === 'full') {
-          state.token = savedTok;
-          state.tokenScope = 'full';
-          state.serverVersion = prof.version || state.serverVersion;
-          state.totpEnabled = prof.totp_enabled;
-          state.mustChangePassword = prof.must_change_password;
-          state.recoveryRemaining = prof.recovery_remaining;
-          state.hostToken = prof.host_token || '';
-          emit('authenticated', 'full');
-          return;
-        }
-      } catch {
-        if (seq === probeSeq) clearSavedToken(srv.id);
-      }
-    }
   } catch (e) {
     if (seq !== probeSeq || activeServer.value?.id !== srv.id) return;
     serverOnline.value = false;

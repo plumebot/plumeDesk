@@ -172,7 +172,14 @@ type CtrlMsg struct {
 	GamepadIndex     *int   `json:"gamepad_index,omitempty"`
 	Action           string `json:"action,omitempty"`          // "lock" | "sleep" | "restart" | "shutdown"
 	PrivacyEnabled   *bool  `json:"privacy_enabled,omitempty"` // hide physical screen while streaming
-	VirtualDisplay   *bool  `json:"virtual_display,omitempty"` // true if host detects a virtual display adapter
+	PrivacyMode      string `json:"privacy_mode,omitempty"`    // "black" | "brand" | "image"
+	PrivacyFit       string `json:"privacy_fit,omitempty"`     // "cover" | "contain" | "center"
+	PrivacyHasImage  *bool  `json:"privacy_has_image,omitempty"`
+	PrivacyImageB64  string `json:"privacy_image_b64,omitempty"` // chunked base64 PNG/JPEG/GIF
+	PrivacySeq       int    `json:"privacy_seq,omitempty"`       // 0-based chunk index
+	PrivacyTotal     int    `json:"privacy_total,omitempty"`     // total chunks
+	PrivacyClear     bool   `json:"privacy_clear,omitempty"`     // clear saved image & revert to black
+	VirtualDisplay   *bool  `json:"virtual_display,omitempty"`   // true if host detects a virtual display adapter
 	Restore          bool   `json:"restore,omitempty"`         // restore original monitor resolution
 	Auto             bool   `json:"auto,omitempty"`            // true when clipboard_data is auto-pushed
 	Text             string `json:"text,omitempty"`            // clipboard text or typed text
@@ -199,6 +206,7 @@ const (
 	CtrlGamepadDisconnect = "gamepad_disconnect"
 	CtrlPower             = "power"
 	CtrlPrivacy           = "privacy"
+	CtrlPrivacyImage      = "privacy_image"
 	CtrlMatchRes          = "match_res"
 	CtrlRequestIDR        = "request_idr"
 	CtrlPing              = "ping"

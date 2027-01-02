@@ -29,6 +29,7 @@ const (
 	swHide           = 0
 	swShowNA         = 8
 	wmQuit           = 0x0012
+	wmPaint          = 0x000F
 	wmTimer          = 0x0113
 	wmCancelMode     = 0x001F
 	wmDisplayChange  = 0x007E
@@ -78,6 +79,13 @@ const (
 var (
 	modGDI32                       = windows.NewLazySystemDLL("gdi32.dll")
 	procGetStockObject             = modGDI32.NewProc("GetStockObject")
+	procSetStretchBltMode          = modGDI32.NewProc("SetStretchBltMode")
+	procStretchDIBits              = modGDI32.NewProc("StretchDIBits")
+	procBeginPaint                 = user32.NewProc("BeginPaint")
+	procEndPaint                   = user32.NewProc("EndPaint")
+	procInvalidateRect             = user32.NewProc("InvalidateRect")
+	procFillRect                   = user32.NewProc("FillRect")
+	procGetClientRect              = user32.NewProc("GetClientRect")
 	procCreateWindowInBand         = user32.NewProc("CreateWindowInBand")
 	procSetLayeredWindowAttributes = user32.NewProc("SetLayeredWindowAttributes")
 	procSetWindowDisplayAffinity   = user32.NewProc("SetWindowDisplayAffinity")
@@ -205,13 +213,48 @@ type DisplayMode struct {
 	Refresh int
 }
 
+type winPaintStruct struct {
+	HDC         uintptr
+	FErase      int32
+	RCPaint     winRect
+	FRestore    int32
+	FIncUpdate  int32
+	RGBReserved [32]byte
+}
+
+type bitmapInfoHeader struct {
+	BiSize          uint32
+	BiWidth         int32
+	BiHeight        int32
+	BiPlanes        uint16
+	BiBitCount      uint16
+	BiCompression   uint32
+	BiSizeImage     uint32
+	BiXPelsPerMeter int32
+	BiYPelsPerMeter int32
+	BiClrUsed       uint32
+	BiClrImportant  uint32
+}
+
+type bitmapInfo struct {
+	BmiHeader bitmapInfoHeader
+	BmiColors [1]uint32
+}
+
+const (
+	dibRGBColors    = 0
+	srcCopy         = 0x00CC0020
+	halftoneStretch = 4
+)
+
 type privacyWindowEntry struct {
 	hwnd uintptr
 	rect winRect
 }
 
-// PrivacyScreen creates per-monitor click-through black topmost windows excluded from screen capture
+// PrivacyScreen creates per-monitor click-through topmost windows excluded from screen capture
 // and suppresses taskbar thumbnail previews / explorer popups above them.
+// Supports pure black (default), brand badge, or a persisted custom image.
 // Requires Windows 10 2004+ (WDA_EXCLUDEFROMCAPTURE).
 type PrivacyScreen struct {
 	mu             sync.Mutex
@@ -223,6 +266,105 @@ type PrivacyScreen struct {
 	ctrlHwnd       uintptr
 	windows        []privacyWindowEntry
 	done           chan struct{}
+
+	imgMu   sync.RWMutex
+	imgCfg  PrivacyConfig
+	imgBGRA []byte
+	imgW    int
+	imgH    int
+}
+
+// ReloadImage reloads the privacy screen appearance config and image from disk and repaints overlays.
+func (p *PrivacyScreen) ReloadImage() {
+	if p == nil {
+		return
+	}
+	cfg := LoadPrivacyConfig()
+	var bgra []byte
+	var w, h int
+	switch cfg.Mode {
+	case PrivacyModeImage:
+		if b, iw, ih, err := loadPrivacyBitmap(cfg); err == nil && len(b) > 0 {
+			bgra, w, h = b, iw, ih
+		} else {
+			if err != nil {
+				log.Printf("[privacy] load custom image failed, fallback to black: %v", err)
+			}
+			cfg.Mode = PrivacyModeBlack
+		}
+	case PrivacyModeBrand:
+		bgra, w, h = buildBrandOverlayBGRA()
+	}
+	p.imgMu.Lock()
+	p.imgCfg = cfg
+	p.imgBGRA = bgra
+	p.imgW = w
+	p.imgH = h
+	p.imgMu.Unlock()
+
+	p.mu.Lock()
+	entries := append([]privacyWindowEntry(nil), p.windows...)
+	p.mu.Unlock()
+	for _, e := range entries {
+		if e.hwnd != 0 {
+			_, _, _ = procInvalidateRect.Call(e.hwnd, 0, 1)
+		}
+	}
+}
+
+func (p *PrivacyScreen) paintWindow(hwnd uintptr) {
+	var ps winPaintStruct
+	hdc, _, _ := procBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
+	if hdc == 0 {
+		return
+	}
+	defer procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
+
+	var rc winRect
+	_, _, _ = procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
+	winW := int(rc.Right - rc.Left)
+	winH := int(rc.Bottom - rc.Top)
+	if winW <= 0 || winH <= 0 {
+		return
+	}
+	brush, _, _ := procGetStockObject.Call(blackBrush)
+	_, _, _ = procFillRect.Call(hdc, uintptr(unsafe.Pointer(&rc)), brush)
+
+	p.imgMu.RLock()
+	cfg := p.imgCfg
+	buf := p.imgBGRA
+	srcW := p.imgW
+	srcH := p.imgH
+	p.imgMu.RUnlock()
+
+	if len(buf) == 0 || srcW <= 0 || srcH <= 0 || cfg.Mode == PrivacyModeBlack {
+		return
+	}
+	fit := cfg.Fit
+	if cfg.Mode == PrivacyModeBrand {
+		fit = PrivacyFitCenter
+	}
+	dx, dy, dw, dh := computeDrawRect(winW, winH, srcW, srcH, fit)
+	bmi := bitmapInfo{
+		BmiHeader: bitmapInfoHeader{
+			BiSize:        uint32(unsafe.Sizeof(bitmapInfoHeader{})),
+			BiWidth:       int32(srcW),
+			BiHeight:      -int32(srcH), // top-down DIB
+			BiPlanes:      1,
+			BiBitCount:    32,
+			BiCompression: 0, // BI_RGB
+		},
+	}
+	_, _, _ = procSetStretchBltMode.Call(hdc, halftoneStretch)
+	_, _, _ = procStretchDIBits.Call(
+		hdc,
+		uintptr(dx), uintptr(dy), uintptr(dw), uintptr(dh),
+		0, 0, uintptr(srcW), uintptr(srcH),
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(unsafe.Pointer(&bmi)),
+		dibRGBColors,
+		srcCopy,
+	)
 }
 
 type privacyCursorHider struct {
@@ -365,12 +507,15 @@ func (p *PrivacyScreen) SetEnabled(enable bool) error {
 	p.mu.Lock()
 	if p.enabled || p.starting {
 		p.mu.Unlock()
+		p.ReloadImage()
 		return nil
 	}
 	p.closed = false
 	p.closing.Store(false)
 	p.starting = true
 	p.mu.Unlock()
+
+	p.ReloadImage()
 
 	errCh := make(chan error, 1)
 	doneCh := make(chan struct{})
@@ -939,6 +1084,12 @@ func (p *PrivacyScreen) runWindow(errCh chan<- error, doneCh chan<- struct{}) {
 func privacyWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	ps := activePrivacy.Load()
 	switch msg {
+	case wmPaint:
+		if ps != nil {
+			ps.paintWindow(hwnd)
+			return 0
+		}
+		return 0
 	case wmWindowPosChg:
 		if ps != nil && !ps.closing.Load() && lParam != 0 {
 			wp := (*windowPos)(unsafe.Pointer(lParam))

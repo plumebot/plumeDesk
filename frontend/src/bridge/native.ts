@@ -11,6 +11,12 @@ export interface LocalHostStatus {
   error?: string;
 }
 
+export interface LocalPrivacyConfig {
+  mode: 'black' | 'brand' | 'image';
+  fit: 'cover' | 'contain' | 'center';
+  hasImage: boolean;
+}
+
 export interface UpdateProgressEvent {
   stage: 'downloading' | 'verifying' | 'applying' | 'need_permission' | 'ready_to_install' | 'done' | 'error';
   percent: number;
@@ -32,6 +38,10 @@ interface WailsAppBinding {
   IsWindowForeground?: () => Promise<boolean>;
   SetAutoStart?: (enabled: boolean) => Promise<boolean>;
   GetAutoStart?: () => Promise<boolean>;
+  GetLocalPrivacyConfig?: () => Promise<LocalPrivacyConfig>;
+  SetLocalPrivacyConfig?: (mode: string, fit: string) => Promise<LocalPrivacyConfig>;
+  SaveLocalPrivacyImage?: (base64Data: string, fit: string) => Promise<LocalPrivacyConfig>;
+  ClearLocalPrivacyImage?: () => Promise<LocalPrivacyConfig>;
   SyncTrayContext?: (serverUrl: string, hostToken: string, deviceName: string, insecure: boolean) => Promise<void>;
   FetchUpdateManifest?: (urls: string[]) => Promise<{ body: string; usedUrl: string }>;
   DownloadAndApplyUpdate?: (url: string, sha256: string) => Promise<void>;
@@ -51,6 +61,8 @@ interface AndroidBridge {
   fetchUpdateManifest?: (urlsJson: string) => string;
   fetchUpdateManifestAsync?: (reqId: string, urlsJson: string) => void;
   hasDownloadedAPK?: (sha256: string) => boolean;
+  clearDownloadedAPK?: () => void;
+  setUpdateTargetVersion?: (version: string) => void;
   installDownloadedAPK?: (sha256: string) => void;
   downloadAndInstallAPK?: (url: string, sha256: string) => void;
   downloadAndInstallAPKCandidates?: (urlsJson: string, sha256: string) => void;
@@ -336,6 +348,52 @@ export function hasDownloadedUpdateAPK(sha256: string): boolean {
     } catch {}
   }
   return false;
+}
+
+export function clearDownloadedUpdateAPK(): void {
+  if (detectPlatform() === 'android' && window.PlumeAndroid?.clearDownloadedAPK) {
+    try {
+      window.PlumeAndroid.clearDownloadedAPK();
+    } catch {}
+  }
+}
+
+export function setUpdateTargetVersion(version: string): void {
+  if (detectPlatform() === 'android' && window.PlumeAndroid?.setUpdateTargetVersion) {
+    try {
+      window.PlumeAndroid.setUpdateTargetVersion(version || '');
+    } catch {}
+  }
+}
+
+export async function getLocalPrivacyConfig(): Promise<LocalPrivacyConfig | null> {
+  if (window.go?.main?.App?.GetLocalPrivacyConfig) {
+    try {
+      return await window.go.main.App.GetLocalPrivacyConfig();
+    } catch {}
+  }
+  return null;
+}
+
+export async function setLocalPrivacyConfig(mode: string, fit: string): Promise<LocalPrivacyConfig | null> {
+  if (window.go?.main?.App?.SetLocalPrivacyConfig) {
+    return window.go.main.App.SetLocalPrivacyConfig(mode, fit);
+  }
+  return null;
+}
+
+export async function saveLocalPrivacyImage(base64Data: string, fit: string): Promise<LocalPrivacyConfig | null> {
+  if (window.go?.main?.App?.SaveLocalPrivacyImage) {
+    return window.go.main.App.SaveLocalPrivacyImage(base64Data, fit);
+  }
+  return null;
+}
+
+export async function clearLocalPrivacyImage(): Promise<LocalPrivacyConfig | null> {
+  if (window.go?.main?.App?.ClearLocalPrivacyImage) {
+    return window.go.main.App.ClearLocalPrivacyImage();
+  }
+  return null;
 }
 
 export function installDownloadedUpdateAPK(sha256: string): boolean {
