@@ -27,6 +27,7 @@ interface WailsAppBinding {
   GetVersion?: () => Promise<string>;
   WindowMinimize?: () => Promise<void>;
   WindowToggleMaximize?: () => Promise<void>;
+  WindowSetSizeMode?: (mode: 'large' | 'small') => Promise<void>;
   WindowHideToTray?: () => Promise<void>;
   WindowQuit?: () => Promise<void>;
   GetHostStatus?: () => Promise<LocalHostStatus>;
@@ -128,6 +129,12 @@ export function toggleMaximizeWindow(): void {
     void window.go.main.App.WindowToggleMaximize();
   } else {
     window.runtime?.WindowToggleMaximise?.();
+  }
+}
+
+export function setWindowSizeMode(mode: 'large' | 'small'): void {
+  if (window.go?.main?.App?.WindowSetSizeMode) {
+    void window.go.main.App.WindowSetSizeMode(mode);
   }
 }
 

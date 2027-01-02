@@ -1,7 +1,32 @@
 <script setup lang="ts">
-import { Monitor, FolderOpen, Shield, Settings, Sun, Moon, Minus, Square, X } from 'lucide-vue-next';
-import { state, activeServer, toggleTheme, toast, type DeviceInfo } from '@/stores/app';
-import { minimizeWindow, toggleMaximizeWindow, hideToTray, quitApp } from '@/bridge/native';
+import { ref, computed, onMounted, onBeforeUnmount } from 'vue';
+import { Monitor, FolderOpen, Shield, Settings, Sun, Moon, Minus, Square, X, Minimize2, Maximize2 } from 'lucide-vue-next';
+import { state, activeServer, toggleTheme, persistPrefs, toast, type DeviceInfo } from '@/stores/app';
+import { minimizeWindow, toggleMaximizeWindow, setWindowSizeMode, hideToTray, quitApp } from '@/bridge/native';
+import { PlumeClient } from '@/core/rtc.js';
+import DeviceGrid from './DeviceGrid.vue';
+import FileTransferView from './FileTransferView.vue';
+import SecuritySettingsView from './SecuritySettingsView.vue';
+import AppSettingsView from './AppSettingsView.vue';
+
+const props = defineProps<{
+  client: InstanceType<typeof PlumeClient>;
+}>();
+
+const fileTransferRef = ref<InstanceType<typeof FileTransferView> | null>(null);
+const windowWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1180);
+const isSmallWindow = computed(() => windowWidth.value <= 700);
+
+function onResize() {
+  windowWidth.value = window.innerWidth;
+}
+
+function toggleWindowSize() {
+  const next = isSmallWindow.value ? 'large' : 'small';
+  state.prefs.windowSizeMode = next;
+  persistPrefs();
+  setWindowSizeMode(next);
+}
 
 function handleCloseClick() {
   if (state.hostStatus?.running) {
@@ -11,9 +36,14 @@ function handleCloseClick() {
     quitApp();
   }
 }
-import DeviceGrid from './DeviceGrid.vue';
-import SecuritySettingsView from './SecuritySettingsView.vue';
-import AppSettingsView from './AppSettingsView.vue';
+
+onMounted(() => {
+  window.addEventListener('resize', onResize);
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', onResize);
+});
 
 const emit = defineEmits<{
   (e: 'connect-device', device: DeviceInfo, force?: boolean): void;
@@ -23,6 +53,15 @@ const emit = defineEmits<{
   (e: 'logout'): void;
   (e: 'password-changed', newToken: string): void;
 }>();
+
+defineExpose({
+  handleFileSessionStopped(reason?: string) {
+    fileTransferRef.value?.handleSessionStopped(reason);
+  },
+  handleFileSessionError(msg: string, raw?: { code?: string }) {
+    fileTransferRef.value?.handleSessionError(msg, raw);
+  },
+});
 </script>
 
 <template>
@@ -38,7 +77,7 @@ const emit = defineEmits<{
         </div>
         <button class="server-pill mono" type="button" @click="emit('switch-server')">
           <span class="st-dot" :class="state.wsState === 'open' ? 'online' : state.wsState === 'reconnecting' ? 'busy' : 'offline'"></span>
-          <span>{{ state.serverName }}</span>
+          <span class="server-pill-name">{{ state.serverName }}</span>
           <span v-if="activeServer?.lastRttMs" class="tag outline hide-mobile">{{ activeServer.lastRttMs }}MS</span>
         </button>
       </div>
@@ -57,6 +96,16 @@ const emit = defineEmits<{
           <Sun v-if="state.theme === 'dark'" :size="15" />
           <Moon v-else :size="15" />
         </button>
+        <button
+          v-if="state.platform === 'pc'"
+          class="size-toggle-btn"
+          type="button"
+          :title="isSmallWindow ? '切换为大窗口' : '切换为小窗口'"
+          @click="toggleWindowSize"
+        >
+          <Maximize2 v-if="isSmallWindow" :size="11" />
+          <Minimize2 v-else :size="11" />
+        </button>
         <div v-if="state.platform === 'pc'" class="win-btns">
           <button class="icon-btn" type="button" title="最小化" @click="minimizeWindow"><Minus :size="14" /></button>
           <button class="icon-btn" type="button" title="最大化" @click="toggleMaximizeWindow"><Square :size="12" /></button>
@@ -72,7 +121,11 @@ const emit = defineEmits<{
           <Monitor :size="18" /><span>设备</span>
         </button>
         <button class="nav-item" :class="{ active: state.mainPane === 'files' }" @click="state.mainPane = 'files'">
-          <FolderOpen :size="18" /><span>传输</span>
+          <span class="nav-ico-wrap">
+            <FolderOpen :size="18" />
+            <span v-if="state.fileSessionActive" class="nav-dot" :class="{ pulse: state.fileTransferBusy }"></span>
+          </span>
+          <span>传输</span>
         </button>
         <button class="nav-item" :class="{ active: state.mainPane === 'security' }" @click="state.mainPane = 'security'">
           <Shield :size="18" /><span>安全</span>
@@ -93,20 +146,17 @@ const emit = defineEmits<{
           @wol="(d) => emit('wol-device', d)"
           @refresh="emit('refresh-devices')"
         />
-        <div v-else-if="state.mainPane === 'files'">
-          <div class="sec-head"><span class="num">03</span><span>// TRANSFER</span><span class="rule"></span><span class="diamond"></span></div>
-          <div class="card mech-box">
-            <h3>独立文件传输通道 <span class="tag outline mono">16KB CHUNK · SHA-256</span></h3>
-            <p class="desc">请在「设备」页连接任意在线 Windows 主机后，在远控界面打开「文件」面板或直接拖拽文件到画面上传。</p>
-            <button class="btn primary sm" @click="state.mainPane = 'devices'">前往设备列表</button>
-          </div>
-        </div>
+        <FileTransferView
+          ref="fileTransferRef"
+          v-show="state.mainPane === 'files'"
+          :client="props.client"
+        />
         <SecuritySettingsView
-          v-else-if="state.mainPane === 'security'"
+          v-if="state.mainPane === 'security'"
           @logged-out="emit('logout')"
           @password-changed="(t) => emit('password-changed', t)"
         />
-        <AppSettingsView v-else @switch-server="emit('switch-server')" />
+        <AppSettingsView v-else-if="state.mainPane === 'settings'" @switch-server="emit('switch-server')" />
       </main>
     </div>
 
@@ -116,7 +166,11 @@ const emit = defineEmits<{
         <Monitor :size="16" /><span>设备</span>
       </button>
       <button class="m-tab" :class="{ active: state.mainPane === 'files' }" @click="state.mainPane = 'files'">
-        <FolderOpen :size="16" /><span>传输</span>
+        <span class="nav-ico-wrap">
+          <FolderOpen :size="16" />
+          <span v-if="state.fileSessionActive" class="nav-dot" :class="{ pulse: state.fileTransferBusy }"></span>
+        </span>
+        <span>传输</span>
       </button>
       <button class="m-tab" :class="{ active: state.mainPane === 'security' }" @click="state.mainPane = 'security'">
         <Shield :size="16" /><span>安全</span>
@@ -134,20 +188,40 @@ const emit = defineEmits<{
   height: 44px; background: var(--bg-1); border-bottom: 1px solid var(--line);
   display: flex; align-items: center; justify-content: space-between; padding: 0 12px; flex-shrink: 0;
 }
-.tb-left, .tb-right { display: flex; align-items: center; gap: 8px; }
-.brand { display: flex; align-items: center; gap: 7px; font-weight: 700; font-size: 12.5px; letter-spacing: 0.16em; }
+.tb-left, .tb-right { display: flex; align-items: center; gap: 6px; }
+.tb-left { min-width: 0; flex: 1; }
+.tb-right { flex-shrink: 0; }
+.brand { display: flex; align-items: center; gap: 7px; font-weight: 700; font-size: 12.5px; letter-spacing: 0.16em; flex-shrink: 0; }
 .logo-svg { width: 19px; height: 19px; }
 .server-pill {
   display: inline-flex; align-items: center; gap: 7px; padding: 4px 10px;
   border: 1px solid var(--line); border-radius: 2px; background: var(--bg-2); font-size: 11px; color: var(--ink-2);
+  max-width: 100%; min-width: 0; overflow: hidden;
 }
+.server-pill-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .server-pill:hover { border-color: var(--line-strong); color: var(--ink-1); }
 .update-btn {
   display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px;
   border: 1px solid var(--ink-1); border-radius: 2px; font-size: 10.5px; font-weight: 700;
 }
 .sq-dot { width: 5px; height: 5px; background: var(--ink-1); transform: rotate(45deg); }
-.win-btns { display: flex; gap: 2px; margin-left: 4px; }
+.win-btns { display: flex; gap: 2px; margin-left: 2px; }
+.size-toggle-btn {
+  width: 22px; height: 22px; border-radius: 2px;
+  border: 1px solid var(--line); background: var(--bg-2); color: var(--ink-2);
+  display: grid; place-items: center; flex-shrink: 0; transition: 0.14s;
+}
+.size-toggle-btn:hover { background: var(--bg-hover); border-color: var(--line-strong); color: var(--ink-1); }
+.nav-ico-wrap { position: relative; display: inline-flex; }
+.nav-dot {
+  position: absolute; top: -1px; right: -3px; width: 6px; height: 6px;
+  border-radius: 50%; background: var(--ink-1); border: 1px solid var(--bg-1);
+}
+.nav-dot.pulse { animation: nav-pulse 1.1s ease-in-out infinite; }
+@keyframes nav-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.8); }
+}
 
 .shell-body { flex: 1; display: flex; min-height: 0; }
 .sidebar {

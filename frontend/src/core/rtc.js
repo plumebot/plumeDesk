@@ -46,6 +46,7 @@ export class PlumeClient {
     this.sessionID = '';
     this.currentDeviceID = '';
     this.requestedCodec = 'h264';
+    this.sessionPurpose = '';
     this.iceServers = [];
     this.statsTimer = null;
     this.pingTimer = null;
@@ -300,7 +301,11 @@ export class PlumeClient {
     this.sessionID = '';
     this.currentDeviceID = deviceID;
     this.requestedCodec = opts.codec === 'h265' ? 'h265' : 'h264';
+    this.sessionPurpose = opts.purpose === 'file' ? 'file' : '';
     const payload = { type: 'session_start', target_id: deviceID, codec: this.requestedCodec };
+    if (this.sessionPurpose) {
+      payload.purpose = this.sessionPurpose;
+    }
     if (opts.force) {
       payload.force = true;
     }
@@ -355,6 +360,7 @@ export class PlumeClient {
       this.pc = null;
     }
     this.sessionID = '';
+    this.sessionPurpose = '';
     this._pendingIce = [];
     this.hostInfo = {};
     this.lastBytes = 0;
@@ -375,11 +381,13 @@ export class PlumeClient {
     const savedRequested = true;
     const savedDevID = this.currentDeviceID;
     const savedCodec = this.requestedCodec;
+    const savedPurpose = this.sessionPurpose;
     this.stopSession(false);
     this._sessionEpoch = epoch;
     this._sessionRequested = savedRequested;
     this.currentDeviceID = savedDevID;
     this.requestedCodec = savedCodec;
+    this.sessionPurpose = savedPurpose;
     this.sessionID = msg.session_id || '';
     if (Array.isArray(msg.ice_servers) && msg.ice_servers.length > 0) {
       this.iceServers = msg.ice_servers;
@@ -445,7 +453,13 @@ export class PlumeClient {
         this.ctrlDC = ch;
         ch.onopen = () => {
           if (this.ctrlDC !== ch) return;
-          this.sendCtrl({ type: 'request_idr' });
+          if (this.sessionPurpose === 'file') {
+            // Fallback when connected to a legacy host that ignores purpose='file'.
+            this.sendAudioEnabled(false);
+            this.sendCtrl({ type: 'mode', mode: 'office', fps: 1, bitrate_kbps: 150, auto_bitrate: false });
+          } else {
+            this.sendCtrl({ type: 'request_idr' });
+          }
           this.h.onCtrlOpen?.();
           this._startPing();
         };

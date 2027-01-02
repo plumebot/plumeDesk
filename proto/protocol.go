@@ -43,6 +43,12 @@ const (
 	CodecH265 = "h265"
 )
 
+// Session purpose identifiers negotiated via MsgSessionStart.
+// Empty purpose means full remote desktop control session.
+const (
+	SessionPurposeFile = "file"
+)
+
 // Binary input DataChannel opcodes (little-endian).
 const (
 	InputMouseMoveAbs byte = 0x01 // [type:1][x:uint16][y:uint16] normalized 0..65535
@@ -117,6 +123,7 @@ type SignalMsg struct {
 	Encoder       string          `json:"encoder,omitempty"`
 	HEVCSupported bool            `json:"hevc_supported,omitempty"`
 	Codec         string          `json:"codec,omitempty"`
+	Purpose       string          `json:"purpose,omitempty"`
 	SessionID     string          `json:"session_id,omitempty"`
 	TargetID      string          `json:"target_id,omitempty"`
 	Force         bool            `json:"force,omitempty"`

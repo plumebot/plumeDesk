@@ -1540,6 +1540,214 @@ func (ps *PeerSession) Close() {
 	})
 }
 
+// FileOnlyPeerSession owns a lightweight WebRTC connection carrying only the "file" DataChannel.
+type FileOnlyPeerSession struct {
+	sessionID string
+	fileMgr   *FileManager
+	sendSig   func(proto.SignalMsg) error
+	pc        *webrtc.PeerConnection
+	fileDC    *webrtc.DataChannel
+
+	disconnectMu    sync.Mutex
+	disconnectTimer *time.Timer
+	stopOnce        sync.Once
+	closed          atomic.Bool
+}
+
+// SessionID returns the signaling session identifier for this FileOnlyPeerSession.
+func (ps *FileOnlyPeerSession) SessionID() string {
+	return ps.sessionID
+}
+
+// NewFileOnlyPeerSession creates a file-transfer-only WebRTC session without video/audio capture or input control.
+func NewFileOnlyPeerSession(
+	sessionID string,
+	iceServers []proto.ICEServer,
+	fileOpts FileManagerOptions,
+	sendSig func(proto.SignalMsg) error,
+	onClose func(sessionID string),
+) (*FileOnlyPeerSession, error) {
+	se := webrtc.SettingEngine{}
+	if tn, terr := newTunedUDPNet(udpSocketBufferBytes); terr == nil {
+		se.SetNet(tn)
+	}
+	api := webrtc.NewAPI(webrtc.WithSettingEngine(se))
+
+	var webrtcICE []webrtc.ICEServer
+	for _, s := range iceServers {
+		webrtcICE = append(webrtcICE, webrtc.ICEServer{
+			URLs:       s.URLs,
+			Username:   s.Username,
+			Credential: s.Credential,
+		})
+	}
+
+	pc, err := api.NewPeerConnection(webrtc.Configuration{
+		ICEServers:   webrtcICE,
+		BundlePolicy: webrtc.BundlePolicyMaxBundle,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("new file peer connection: %w", err)
+	}
+
+	ps := &FileOnlyPeerSession{
+		sessionID: sessionID,
+		sendSig:   sendSig,
+		pc:        pc,
+	}
+	initOK := false
+	defer func() {
+		if !initOK {
+			ps.Close()
+		}
+	}()
+
+	orderedTrue := true
+	fileDC, err := pc.CreateDataChannel("file", &webrtc.DataChannelInit{
+		Ordered: &orderedTrue,
+	})
+	if err != nil {
+		return nil, err
+	}
+	ps.fileDC = fileDC
+	tr := &dcFileTransport{dc: fileDC, lowCh: make(chan struct{})}
+	fileDC.SetBufferedAmountLowThreshold(256 * 1024)
+	fileDC.OnBufferedAmountLow(func() {
+		tr.signalLow()
+	})
+	ps.fileMgr = NewFileManagerWithOptions(tr, fileOpts)
+	fileDC.OnMessage(func(msg webrtc.DataChannelMessage) {
+		if msg.IsString {
+			ps.fileMgr.HandleText(msg.Data)
+		} else {
+			ps.fileMgr.HandleBinary(msg.Data)
+		}
+	})
+
+	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
+		if c == nil {
+			return
+		}
+		raw, err := json.Marshal(c.ToJSON())
+		if err != nil {
+			return
+		}
+		_ = ps.sendSig(proto.SignalMsg{
+			Type:      proto.MsgICE,
+			SessionID: sessionID,
+			Candidate: raw,
+		})
+	})
+
+	var notifyCloseOnce sync.Once
+	notifyClose := func() {
+		if onClose == nil {
+			return
+		}
+		notifyCloseOnce.Do(func() {
+			onClose(sessionID)
+		})
+	}
+
+	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		log.Printf("[file-rtc:%s] state=%s", sessionID, state.String())
+		switch state {
+		case webrtc.PeerConnectionStateConnected:
+			ps.cancelDisconnectTimer()
+		case webrtc.PeerConnectionStateDisconnected:
+			ps.startDisconnectTimer(disconnectGracePeriod, func() {
+				ps.Close()
+				notifyClose()
+			})
+		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
+			ps.cancelDisconnectTimer()
+			ps.Close()
+			notifyClose()
+		}
+	})
+
+	offer, err := pc.CreateOffer(nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := pc.SetLocalDescription(offer); err != nil {
+		return nil, err
+	}
+	if err := sendSig(proto.SignalMsg{
+		Type:      proto.MsgOffer,
+		SessionID: sessionID,
+		SDP:       offer.SDP,
+	}); err != nil {
+		return nil, err
+	}
+
+	initOK = true
+	return ps, nil
+}
+
+func (ps *FileOnlyPeerSession) SetAnswer(sdp string) error {
+	return ps.pc.SetRemoteDescription(webrtc.SessionDescription{
+		Type: webrtc.SDPTypeAnswer,
+		SDP:  sdp,
+	})
+}
+
+func (ps *FileOnlyPeerSession) AddICE(raw json.RawMessage) error {
+	var init webrtc.ICECandidateInit
+	if err := json.Unmarshal(raw, &init); err != nil {
+		return err
+	}
+	return ps.pc.AddICECandidate(init)
+}
+
+func (ps *FileOnlyPeerSession) startDisconnectTimer(grace time.Duration, onTimeout func()) {
+	ps.disconnectMu.Lock()
+	defer ps.disconnectMu.Unlock()
+	if ps.closed.Load() {
+		return
+	}
+	if ps.disconnectTimer != nil {
+		ps.disconnectTimer.Stop()
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(grace, func() {
+		ps.disconnectMu.Lock()
+		active := ps.disconnectTimer == timer && !ps.closed.Load()
+		if active {
+			ps.disconnectTimer = nil
+		}
+		ps.disconnectMu.Unlock()
+		if active && onTimeout != nil {
+			onTimeout()
+		}
+	})
+	ps.disconnectTimer = timer
+}
+
+func (ps *FileOnlyPeerSession) cancelDisconnectTimer() {
+	ps.disconnectMu.Lock()
+	defer ps.disconnectMu.Unlock()
+	if ps.disconnectTimer != nil {
+		ps.disconnectTimer.Stop()
+		ps.disconnectTimer = nil
+	}
+}
+
+// Close tears down the file-only WebRTC session.
+func (ps *FileOnlyPeerSession) Close() {
+	ps.stopOnce.Do(func() {
+		ps.closed.Store(true)
+		ps.cancelDisconnectTimer()
+		if ps.pc != nil {
+			_ = ps.pc.Close()
+		}
+		if ps.fileMgr != nil {
+			ps.fileMgr.Close()
+		}
+		log.Printf("[file-rtc:%s] closed", ps.sessionID)
+	})
+}
+
 type dcFileTransport struct {
 	dc    *webrtc.DataChannel
 	mu    sync.Mutex

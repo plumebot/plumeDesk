@@ -85,6 +85,7 @@ func TestSignalAndCtrlJSON(t *testing.T) {
 		Encoder:       "NVENC H.264",
 		HEVCSupported: true,
 		Codec:         CodecH265,
+		Purpose:       SessionPurposeFile,
 		OK:            &okFlag,
 		Devices: []DeviceInfo{
 			{DeviceID: "dev-1", DeviceName: "MyPC", Online: true, MACAddress: "AA:BB:CC:DD:EE:FF", Note: "Home"},
@@ -98,7 +99,7 @@ func TestSignalAndCtrlJSON(t *testing.T) {
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatalf("unmarshal signal: %v", err)
 	}
-	if got.DeviceID != "dev-1" || got.Width != 1920 || got.Encoder != "NVENC H.264" || !got.HEVCSupported || got.Codec != CodecH265 {
+	if got.DeviceID != "dev-1" || got.Width != 1920 || got.Encoder != "NVENC H.264" || !got.HEVCSupported || got.Codec != CodecH265 || got.Purpose != SessionPurposeFile {
 		t.Fatalf("signal mismatch: %+v", got)
 	}
 	if got.TOTP != "123456" || got.MACAddress != "AA:BB:CC:DD:EE:FF" || got.OK == nil || !*got.OK {

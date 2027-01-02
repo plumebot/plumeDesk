@@ -278,6 +278,21 @@ func (a *App) WindowToggleMaximize() {
 	}
 }
 
+func (a *App) WindowSetSizeMode(mode string) {
+	if a.ctx == nil {
+		return
+	}
+	if runtime.WindowIsMaximised(a.ctx) {
+		runtime.WindowUnmaximise(a.ctx)
+	}
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "small":
+		runtime.WindowSetSize(a.ctx, 420, 680)
+	default:
+		runtime.WindowSetSize(a.ctx, 1180, 740)
+	}
+}
+
 func (a *App) WindowHideToTray() {
 	a.hideWindow()
 }

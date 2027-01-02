@@ -492,8 +492,15 @@ func runSignalingLoop(
 		return err
 	}
 
+	type activeSession interface {
+		SessionID() string
+		SetAnswer(sdp string) error
+		AddICE(raw json.RawMessage) error
+		Close()
+	}
+
 	var sessMu sync.Mutex
-	var active *host.PeerSession
+	var active activeSession
 	var pendingCloseSID string
 	closeActive := func(sid string) bool {
 		sessMu.Lock()
@@ -561,31 +568,44 @@ func runSignalingLoop(
 			if len(iceServers) == 0 {
 				iceServers = authResp.ICEServers
 			}
-			sessCfg := initCfg
-			if msg.Codec == proto.CodecH265 && hevcSupported {
-				sessCfg.Codec = host.CodecH265
-			} else if msg.Codec == proto.CodecH264 {
-				sessCfg.Codec = host.CodecH264
+			var ps activeSession
+			var err error
+			onSessClose := func(sid string) {
+				if closeActive(sid) {
+					_ = sendSig(proto.SignalMsg{
+						Type:      proto.MsgSessionStop,
+						SessionID: sid,
+						Message:   "WebRTC 连接已断开",
+					})
+				}
 			}
-			ps, err := host.NewPeerSession(
-				msg.SessionID,
-				iceServers,
-				capturer,
-				injector,
-				sessCfg,
-				hevcSupported,
-				fileOpts,
-				sendSig,
-				func(sid string) {
-					if closeActive(sid) {
-						_ = sendSig(proto.SignalMsg{
-							Type:      proto.MsgSessionStop,
-							SessionID: sid,
-							Message:   "WebRTC 连接已断开",
-						})
-					}
-				},
-			)
+			if msg.Purpose == proto.SessionPurposeFile {
+				ps, err = host.NewFileOnlyPeerSession(
+					msg.SessionID,
+					iceServers,
+					fileOpts,
+					sendSig,
+					onSessClose,
+				)
+			} else {
+				sessCfg := initCfg
+				if msg.Codec == proto.CodecH265 && hevcSupported {
+					sessCfg.Codec = host.CodecH265
+				} else if msg.Codec == proto.CodecH264 {
+					sessCfg.Codec = host.CodecH264
+				}
+				ps, err = host.NewPeerSession(
+					msg.SessionID,
+					iceServers,
+					capturer,
+					injector,
+					sessCfg,
+					hevcSupported,
+					fileOpts,
+					sendSig,
+					onSessClose,
+				)
+			}
 			if err != nil {
 				log.Printf("[host] start session failed: %v", err)
 				_ = sendSig(proto.SignalMsg{Type: proto.MsgSessionStop, SessionID: msg.SessionID, Message: err.Error()})
@@ -605,7 +625,7 @@ func runSignalingLoop(
 			}
 			active = ps
 			sessMu.Unlock()
-			log.Printf("[host] session %s started", msg.SessionID)
+			log.Printf("[host] session %s started (purpose=%q)", msg.SessionID, msg.Purpose)
 
 		case proto.MsgAnswer:
 			sessMu.Lock()

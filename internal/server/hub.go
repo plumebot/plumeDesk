@@ -723,7 +723,7 @@ func (h *Hub) handleMessage(p *peer, msg proto.SignalMsg) {
 		if p.role != proto.RoleClient {
 			return
 		}
-		h.startSession(p, msg.TargetID, msg.Codec, msg.Force)
+		h.startSession(p, msg.TargetID, msg.Codec, msg.Purpose, msg.Force)
 
 	case proto.MsgSessionStop:
 		h.stopSession(msg.SessionID, p, "对端已断开")
@@ -760,7 +760,10 @@ func (h *Hub) handleWOL(client *peer, msg proto.SignalMsg) {
 	_ = client.send(proto.SignalMsg{Type: proto.MsgWOLResult, DeviceID: msg.DeviceID, MACAddress: mac, OK: &okFlag, Message: fmt.Sprintf("已发送 WOL 唤醒包至 %s", mac)})
 }
 
-func (h *Hub) startSession(client *peer, hostID, codec string, force bool) {
+func (h *Hub) startSession(client *peer, hostID, codec, purpose string, force bool) {
+	if purpose != proto.SessionPurposeFile {
+		purpose = ""
+	}
 	h.mu.Lock()
 	host, ok := h.hosts[hostID]
 	if !ok {
@@ -849,16 +852,20 @@ func (h *Hub) startSession(client *peer, hostID, codec string, force bool) {
 	}
 
 	detail := "codec=" + codec
+	if purpose != "" {
+		detail += " purpose=" + purpose
+	}
 	if force {
 		detail += " force=true"
 	}
 	h.cfg.Audit.Log(AuditEvent{Event: "session_start", IP: client.ip, Role: client.role, DeviceID: host.id, SessionID: sid, Detail: detail})
-	log.Printf("[signal] session started: %s client=%s -> host=%s codec=%q force=%v", sid, client.id, host.id, codec, force)
+	log.Printf("[signal] session started: %s client=%s -> host=%s codec=%q purpose=%q force=%v", sid, client.id, host.id, codec, purpose, force)
 	_ = host.send(proto.SignalMsg{
 		Type:       proto.MsgSessionStart,
 		SessionID:  sid,
 		TargetID:   client.id,
 		Codec:      codec,
+		Purpose:    purpose,
 		ICEServers: h.buildICEServers(host.id),
 	})
 	h.broadcastDevices()

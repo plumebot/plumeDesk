@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onBeforeUnmount, defineAsyncComponent, watch } from 'vue';
+import { onMounted, onBeforeUnmount, defineAsyncComponent, watch, ref } from 'vue';
 import {
   state,
   activeServer,
@@ -17,6 +17,7 @@ import {
   onHostStatusEvent,
   onTrayAction,
   resolveEffectiveServerUrl,
+  setWindowSizeMode,
   syncTrayContext,
 } from '@/bridge/native';
 import ServerConnectView from './components/ServerConnectView.vue';
@@ -24,6 +25,8 @@ import MainShell from './components/MainShell.vue';
 
 const OnboardingWizard = defineAsyncComponent(() => import('./components/OnboardingWizard.vue'));
 const RemoteSessionView = defineAsyncComponent(() => import('./components/RemoteSessionView.vue'));
+const mainShellRef = ref<InstanceType<typeof MainShell> | null>(null);
+let restoredWindowMode = false;
 
 const client = new PlumeClient({
   onWSState(st: 'closed' | 'open' | 'reconnecting' | 'error') {
@@ -53,9 +56,15 @@ const client = new PlumeClient({
       toast(reason || '会话已断开');
       state.view = 'main';
       state.activeDevice = null;
+    } else if (state.view === 'main') {
+      mainShellRef.value?.handleFileSessionStopped(reason);
     }
   },
   onError(msg: string, raw?: { code?: string }) {
+    if (state.view === 'main') {
+      mainShellRef.value?.handleFileSessionError(msg, raw);
+      return;
+    }
     const isBusy = raw?.code === 'host_busy' || String(msg || '').includes('设备正在被其他客户端控制');
     if (isBusy && state.activeDevice) {
       if (confirm('该设备正在被其他客户端控制，是否强制接管当前会话？')) {
@@ -104,12 +113,21 @@ function syncCurrentTrayContext() {
   );
 }
 
+function applyInitialWindowMode() {
+  if (restoredWindowMode || state.platform !== 'pc') return;
+  restoredWindowMode = true;
+  if (state.prefs.windowSizeMode === 'small') {
+    setWindowSizeMode('small');
+  }
+}
+
 function onAuthenticated(scope: 'onboarding' | 'full') {
   if (scope === 'onboarding') {
     state.view = 'onboarding';
     return;
   }
   state.view = 'main';
+  applyInitialWindowMode();
   connectSignaling();
   void refreshHostStatus();
   syncCurrentTrayContext();
@@ -117,6 +135,7 @@ function onAuthenticated(scope: 'onboarding' | 'full') {
 
 function onOnboardingDone() {
   state.view = 'main';
+  applyInitialWindowMode();
   connectSignaling();
   void refreshHostStatus();
   syncCurrentTrayContext();
@@ -302,7 +321,9 @@ onBeforeUnmount(() => {
     @exit="onExitRemote"
   />
   <MainShell
+    ref="mainShellRef"
     v-else
+    :client="client"
     @connect-device="onConnectDevice"
     @wol-device="onWOLDevice"
     @refresh-devices="onRefreshDevices"

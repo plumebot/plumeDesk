@@ -95,6 +95,7 @@ export interface Prefs {
   autoClip: boolean;
   physicalGamepad: boolean;
   globalHotkeys: boolean;
+  windowSizeMode: 'large' | 'small';
   dockPinnedIds: DockActionId[];
   phoneKbShortcuts: KbShortcutItem[];
   pcKbShortcuts: KbShortcutItem[];
@@ -145,6 +146,7 @@ const DEFAULT_PREFS: Prefs = {
   autoClip: true,
   physicalGamepad: true,
   globalHotkeys: false,
+  windowSizeMode: 'large',
   dockPinnedIds: [...DEFAULT_DOCK_PINNED],
   phoneKbShortcuts: DEFAULT_PHONE_KB_SHORTCUTS.map((x) => ({ ...x })),
   pcKbShortcuts: DEFAULT_PC_KB_SHORTCUTS.map((x) => ({ ...x })),
@@ -222,6 +224,8 @@ export const state = reactive({
   devices: [] as DeviceInfo[],
   activeDevice: null as DeviceInfo | null,
   forceTakeover: false,
+  fileSessionActive: false,
+  fileTransferBusy: false,
 
   hostStatus: null as LocalHostStatus | null,
 
