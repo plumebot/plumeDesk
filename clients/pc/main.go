@@ -12,7 +12,7 @@ import (
 )
 
 // Version is injected at build time via -ldflags "-X main.Version=...".
-var Version = "0.1.8"
+var Version = "0.1.9"
 
 func main() {
 	app := NewApp()
@@ -31,6 +31,12 @@ func main() {
 		OnStartup:     app.startup,
 		OnBeforeClose: app.beforeClose,
 		OnShutdown:    app.shutdown,
+		SingleInstanceLock: &options.SingleInstanceLock{
+			UniqueId: "plumedesk-pc-single-instance",
+			OnSecondInstanceLaunch: func(options.SecondInstanceData) {
+				app.showWindow()
+			},
+		},
 		Bind: []interface{}{
 			app,
 		},

@@ -5,8 +5,8 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val appVersionName = (project.findProperty("versionName") as String?) ?: "0.1.8"
-val appVersionCode = ((project.findProperty("versionCode") as String?)?.toIntOrNull()) ?: 9
+val appVersionName = (project.findProperty("versionName") as String?) ?: "0.1.9"
+val appVersionCode = ((project.findProperty("versionCode") as String?)?.toIntOrNull()) ?: 10
 
 val keystoreProps = Properties().apply {
     val f = rootProject.file("keystore.properties")
