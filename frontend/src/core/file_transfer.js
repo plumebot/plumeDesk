@@ -1,6 +1,8 @@
 // Bidirectional chunked file transfer over WebRTC "file" DataChannel.
 
 const CHUNK_SIZE = 16000;
+const UPLOAD_READ_BLOCK_SIZE = 1024 * 1024; // 1 MiB read block per disk slice
+const ANDROID_NATIVE_BATCH_SIZE = 256 * 1024; // 256 KiB batched JNI write buffer
 const HIGH_WATER_MARK = 1024 * 1024; // 1 MB backpressure limit
 const MAX_BROWSER_DOWNLOAD_BYTES = 1024 * 1024 * 1024; // 1 GiB memory cap
 const MAX_HASH_BYTES = 256 * 1024 * 1024; // 256 MiB SHA-256 verification cap
@@ -8,32 +10,149 @@ const MAX_HASH_BYTES = 256 * 1024 * 1024; // 256 MiB SHA-256 verification cap
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-async function computeSHA256Hex(source) {
-  if (!globalThis.crypto?.subtle) return '';
-  let buf;
-  if (source instanceof Blob) {
-    if (source.size > MAX_HASH_BYTES) return '';
-    buf = await source.arrayBuffer();
-  } else if (Array.isArray(source)) {
-    const blob = new Blob(source);
-    if (blob.size > MAX_HASH_BYTES) return '';
-    buf = await blob.arrayBuffer();
-  } else {
-    return '';
-  }
-  const digest = await globalThis.crypto.subtle.digest('SHA-256', buf);
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
-}
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
 
-function encodeChunk(id, payloadBytes) {
-  const idBytes = encoder.encode(id);
-  const out = new Uint8Array(1 + idBytes.length + payloadBytes.length);
-  out[0] = idBytes.length;
-  out.set(idBytes, 1);
-  out.set(payloadBytes, 1 + idBytes.length);
-  return out.buffer;
+// Lightweight streaming FIPS 180-4 SHA-256 with O(1) memory overhead.
+class Sha256 {
+  constructor() {
+    this.h = new Uint32Array([
+      0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ]);
+    this.w = new Uint32Array(64);
+    this.block = new Uint8Array(64);
+    this.blockLen = 0;
+    this.bytesLo = 0;
+    this.bytesHi = 0;
+    this.finished = false;
+    this.cachedHex = '';
+  }
+
+  _compress(data, offset) {
+    const w = this.w;
+    for (let i = 0; i < 16; i++) {
+      const p = offset + (i << 2);
+      w[i] = ((data[p] << 24) | (data[p + 1] << 16) | (data[p + 2] << 8) | data[p + 3]) >>> 0;
+    }
+    for (let i = 16; i < 64; i++) {
+      const v15 = w[i - 15];
+      const v2 = w[i - 2];
+      const s0 = (((v15 >>> 7) | (v15 << 25)) ^ ((v15 >>> 18) | (v15 << 14)) ^ (v15 >>> 3)) >>> 0;
+      const s1 = (((v2 >>> 17) | (v2 << 15)) ^ ((v2 >>> 19) | (v2 << 13)) ^ (v2 >>> 10)) >>> 0;
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = this.h[0];
+    let b = this.h[1];
+    let c = this.h[2];
+    let d = this.h[3];
+    let e = this.h[4];
+    let f = this.h[5];
+    let g = this.h[6];
+    let h = this.h[7];
+
+    for (let i = 0; i < 64; i++) {
+      const S1 = (((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7))) >>> 0;
+      const ch = ((e & f) ^ ((~e) & g)) >>> 0;
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = (((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10))) >>> 0;
+      const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    this.h[0] = (this.h[0] + a) >>> 0;
+    this.h[1] = (this.h[1] + b) >>> 0;
+    this.h[2] = (this.h[2] + c) >>> 0;
+    this.h[3] = (this.h[3] + d) >>> 0;
+    this.h[4] = (this.h[4] + e) >>> 0;
+    this.h[5] = (this.h[5] + f) >>> 0;
+    this.h[6] = (this.h[6] + g) >>> 0;
+    this.h[7] = (this.h[7] + h) >>> 0;
+  }
+
+  update(u8) {
+    if (this.finished || !u8 || u8.length === 0) return;
+    const len = u8.length;
+    const newLo = (this.bytesLo + len) >>> 0;
+    if (newLo < this.bytesLo) {
+      this.bytesHi = (this.bytesHi + 1) >>> 0;
+    }
+    this.bytesLo = newLo;
+
+    let offset = 0;
+    if (this.blockLen > 0) {
+      const need = 64 - this.blockLen;
+      if (len < need) {
+        this.block.set(u8, this.blockLen);
+        this.blockLen += len;
+        return;
+      }
+      this.block.set(u8.subarray(0, need), this.blockLen);
+      this._compress(this.block, 0);
+      this.blockLen = 0;
+      offset = need;
+    }
+
+    while (offset + 64 <= len) {
+      this._compress(u8, offset);
+      offset += 64;
+    }
+
+    if (offset < len) {
+      this.block.set(u8.subarray(offset), 0);
+      this.blockLen = len - offset;
+    }
+  }
+
+  hex() {
+    if (this.finished) return this.cachedHex;
+    this.finished = true;
+
+    const bitHi = ((this.bytesHi << 3) | (this.bytesLo >>> 29)) >>> 0;
+    const bitLo = (this.bytesLo << 3) >>> 0;
+
+    this.block[this.blockLen++] = 0x80;
+    if (this.blockLen > 56) {
+      this.block.fill(0, this.blockLen, 64);
+      this._compress(this.block, 0);
+      this.blockLen = 0;
+    }
+    this.block.fill(0, this.blockLen, 56);
+    this.block[56] = (bitHi >>> 24) & 0xff;
+    this.block[57] = (bitHi >>> 16) & 0xff;
+    this.block[58] = (bitHi >>> 8) & 0xff;
+    this.block[59] = bitHi & 0xff;
+    this.block[60] = (bitLo >>> 24) & 0xff;
+    this.block[61] = (bitLo >>> 16) & 0xff;
+    this.block[62] = (bitLo >>> 8) & 0xff;
+    this.block[63] = bitLo & 0xff;
+    this._compress(this.block, 0);
+
+    let out = '';
+    for (let i = 0; i < 8; i++) {
+      out += this.h[i].toString(16).padStart(8, '0');
+    }
+    this.cachedHex = out;
+    return out;
+  }
 }
 
 function decodeChunk(arrayBuf) {
@@ -112,6 +231,8 @@ export class FileTransferClient {
       up.ackResolve?.(false);
     }
     for (const dl of this.downloads.values()) {
+      dl.nativeBuf = null;
+      dl.nativeBufLen = 0;
       if (dl.nativeSave) {
         try { globalThis.window?.PlumeAndroid?.cancelFileSave?.(dl.id); } catch {}
       }
@@ -203,8 +324,12 @@ export class FileTransferClient {
           size,
           received: 0,
           nativeSave,
+          nativeBuf: nativeSave ? new Uint8Array(ANDROID_NATIVE_BATCH_SIZE) : null,
+          nativeBufLen: 0,
           chunks: [],
+          hasher: nativeSave || size > MAX_HASH_BYTES ? null : new Sha256(),
           startTs: performance.now(),
+          lastUiTs: 0,
         };
         this.downloads.set(msg.id, dl);
         this._upsertTask({
@@ -245,6 +370,8 @@ export class FileTransferClient {
         }
         const dl = this.downloads.get(msg.id);
         if (dl) {
+          dl.nativeBuf = null;
+          dl.nativeBufLen = 0;
           if (dl.nativeSave) {
             try { globalThis.window?.PlumeAndroid?.cancelFileSave?.(dl.id); } catch {}
           }
@@ -261,9 +388,33 @@ export class FileTransferClient {
     }
   }
 
+  _flushNativeDownloadBuf(dl) {
+    if (!dl?.nativeSave || !dl.nativeBuf || dl.nativeBufLen <= 0) return true;
+    const chunk = dl.nativeBuf.subarray(0, dl.nativeBufLen);
+    dl.nativeBufLen = 0;
+    return Boolean(globalThis.window?.PlumeAndroid?.writeFileChunk?.(dl.id, uint8ToBase64(chunk)));
+  }
+
   async _finalizeDownload(dl, msg) {
     const expectedSize = typeof msg.size === 'number' ? msg.size : dl.size;
     if (dl.nativeSave) {
+      if (!this._flushNativeDownloadBuf(dl)) {
+        dl.nativeBuf = null;
+        try { globalThis.window?.PlumeAndroid?.cancelFileSave?.(dl.id); } catch {}
+        this._upsertTask({
+          id: dl.id,
+          dir: 'down',
+          name: dl.name,
+          done: dl.received,
+          total: expectedSize || dl.received,
+          speedMBs: 0,
+          status: 'error',
+          error: '写入手机存储失败',
+        });
+        this.h.onToast?.(`写入手机存储失败：${dl.name}`);
+        return;
+      }
+      dl.nativeBuf = null;
       let res = { ok: false, error: '原生保存失败', path: '' };
       try {
         const raw = globalThis.window?.PlumeAndroid?.finishFileSave?.(
@@ -317,27 +468,10 @@ export class FileTransferClient {
       return;
     }
 
-    const blob = new Blob(dl.chunks);
-    dl.chunks = [];
-
-    if (msg.sha256 && globalThis.crypto?.subtle && dl.received <= MAX_HASH_BYTES) {
-      try {
-        const actual = await computeSHA256Hex(blob);
-        if (actual && actual !== String(msg.sha256).toLowerCase()) {
-          this._upsertTask({
-            id: dl.id,
-            dir: 'down',
-            name: dl.name,
-            done: dl.received,
-            total: expectedSize || dl.received,
-            speedMBs: 0,
-            status: 'error',
-            error: '下载文件 SHA-256 校验失败',
-          });
-          this.h.onToast?.(`下载文件 SHA-256 校验失败：${dl.name}`);
-          return;
-        }
-      } catch {
+    if (msg.sha256 && dl.hasher && dl.received <= MAX_HASH_BYTES) {
+      const actual = dl.hasher.hex();
+      if (actual !== String(msg.sha256).toLowerCase()) {
+        dl.chunks = [];
         this._upsertTask({
           id: dl.id,
           dir: 'down',
@@ -346,12 +480,15 @@ export class FileTransferClient {
           total: expectedSize || dl.received,
           speedMBs: 0,
           status: 'error',
-          error: 'SHA-256 校验异常',
+          error: '下载文件 SHA-256 校验失败',
         });
-        this.h.onToast?.(`下载文件校验异常：${dl.name}`);
+        this.h.onToast?.(`下载文件 SHA-256 校验失败：${dl.name}`);
         return;
       }
     }
+
+    const blob = new Blob(dl.chunks);
+    dl.chunks = [];
 
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -385,13 +522,49 @@ export class FileTransferClient {
         this.h.onToast?.(`下载已中止：文件超出声明大小 (${dl.name})`);
         return;
       }
-      const ok = Boolean(
-        globalThis.window?.PlumeAndroid?.writeFileChunk?.(decoded.id, uint8ToBase64(decoded.payload)),
-      );
-      if (!ok) {
-        this.cancel(decoded.id);
-        this.h.onToast?.(`写入手机存储失败：${dl.name}`);
-        return;
+      const payload = decoded.payload;
+      if (dl.nativeBuf) {
+        if (payload.byteLength >= dl.nativeBuf.byteLength) {
+          if (!this._flushNativeDownloadBuf(dl)) {
+            this.cancel(decoded.id);
+            this.h.onToast?.(`写入手机存储失败：${dl.name}`);
+            return;
+          }
+          const ok = Boolean(
+            globalThis.window?.PlumeAndroid?.writeFileChunk?.(decoded.id, uint8ToBase64(payload)),
+          );
+          if (!ok) {
+            this.cancel(decoded.id);
+            this.h.onToast?.(`写入手机存储失败：${dl.name}`);
+            return;
+          }
+        } else {
+          if (dl.nativeBufLen + payload.byteLength > dl.nativeBuf.byteLength) {
+            if (!this._flushNativeDownloadBuf(dl)) {
+              this.cancel(decoded.id);
+              this.h.onToast?.(`写入手机存储失败：${dl.name}`);
+              return;
+            }
+          }
+          dl.nativeBuf.set(payload, dl.nativeBufLen);
+          dl.nativeBufLen += payload.byteLength;
+          if (dl.nativeBufLen >= dl.nativeBuf.byteLength) {
+            if (!this._flushNativeDownloadBuf(dl)) {
+              this.cancel(decoded.id);
+              this.h.onToast?.(`写入手机存储失败：${dl.name}`);
+              return;
+            }
+          }
+        }
+      } else {
+        const ok = Boolean(
+          globalThis.window?.PlumeAndroid?.writeFileChunk?.(decoded.id, uint8ToBase64(payload)),
+        );
+        if (!ok) {
+          this.cancel(decoded.id);
+          this.h.onToast?.(`写入手机存储失败：${dl.name}`);
+          return;
+        }
       }
     } else {
       if (nextBytes > MAX_BROWSER_DOWNLOAD_BYTES || (dl.size > 0 && nextBytes > dl.size)) {
@@ -399,19 +572,30 @@ export class FileTransferClient {
         this.h.onToast?.(`下载已中止：文件超出安全大小限制 (${dl.name})`);
         return;
       }
+      if (dl.hasher) {
+        if (nextBytes <= MAX_HASH_BYTES) {
+          dl.hasher.update(decoded.payload);
+        } else {
+          dl.hasher = null;
+        }
+      }
       dl.chunks.push(decoded.payload.slice());
     }
     dl.received = nextBytes;
-    const dt = Math.max(0.05, (performance.now() - dl.startTs) / 1000);
-    this._upsertTask({
-      id: dl.id,
-      dir: 'down',
-      name: dl.name,
-      done: dl.received,
-      total: dl.size,
-      speedMBs: (dl.received / 1048576) / dt,
-      status: 'active',
-    });
+    const now = performance.now();
+    if (now - dl.lastUiTs >= 80 || (dl.size > 0 && dl.received >= dl.size)) {
+      dl.lastUiTs = now;
+      const dt = Math.max(0.05, (now - dl.startTs) / 1000);
+      this._upsertTask({
+        id: dl.id,
+        dir: 'down',
+        name: dl.name,
+        done: dl.received,
+        total: dl.size,
+        speedMBs: (dl.received / 1048576) / dt,
+        status: 'active',
+      });
+    }
   }
 
   async uploadFiles(fileList, targetDir = '') {
@@ -458,6 +642,12 @@ export class FileTransferClient {
     }
 
     const startTs = performance.now();
+    const idBytes = encoder.encode(id);
+    const headerLen = 1 + idBytes.length;
+    const frameBuf = new Uint8Array(headerLen + CHUNK_SIZE);
+    frameBuf[0] = idBytes.length;
+    frameBuf.set(idBytes, 1);
+    const hasher = file.size <= MAX_HASH_BYTES ? new Sha256() : null;
     let offset = 0;
     let lastUiTs = 0;
 
@@ -467,60 +657,73 @@ export class FileTransferClient {
         this.uploads.delete(id);
         return;
       }
-      while (this.dc && this.dc.bufferedAmount > HIGH_WATER_MARK) {
-        await this._waitLowBuffer();
+      const blockEnd = Math.min(offset + UPLOAD_READ_BLOCK_SIZE, file.size);
+      const blockBuf = await file.slice(offset, blockEnd).arrayBuffer();
+      if (up.cancelled || !this.isOpen()) {
+        this._sendJSON({ type: 'cancel', id });
+        this.uploads.delete(id);
+        return;
+      }
+      const blockBytes = new Uint8Array(blockBuf);
+      if (hasher) {
+        hasher.update(blockBytes);
+      }
+
+      let blockPos = 0;
+      while (blockPos < blockBytes.byteLength) {
         if (up.cancelled || !this.isOpen()) {
+          this._sendJSON({ type: 'cancel', id });
           this.uploads.delete(id);
           return;
         }
-      }
-      const end = Math.min(offset + CHUNK_SIZE, file.size);
-      const slice = await file.slice(offset, end).arrayBuffer();
-      if (up.cancelled || !this.isOpen()) {
-        this.uploads.delete(id);
-        return;
-      }
-      const frame = encodeChunk(id, new Uint8Array(slice));
-      try {
-        this.dc.send(frame);
-      } catch (e) {
-        this._upsertTask({
-          id,
-          dir: 'up',
-          name: file.name,
-          done: offset,
-          total: file.size,
-          speedMBs: 0,
-          status: 'error',
-          error: e instanceof Error ? e.message : '发送中断',
-        });
-        this.uploads.delete(id);
-        return;
-      }
-      offset = end;
+        while (this.dc && this.dc.bufferedAmount > HIGH_WATER_MARK) {
+          await this._waitLowBuffer();
+          if (up.cancelled || !this.isOpen()) {
+            this.uploads.delete(id);
+            return;
+          }
+        }
+        const chunkEnd = Math.min(blockPos + CHUNK_SIZE, blockBytes.byteLength);
+        const chunk = blockBytes.subarray(blockPos, chunkEnd);
+        frameBuf.set(chunk, headerLen);
+        try {
+          this.dc.send(frameBuf.subarray(0, headerLen + chunk.byteLength));
+        } catch (e) {
+          this._upsertTask({
+            id,
+            dir: 'up',
+            name: file.name,
+            done: offset + blockPos,
+            total: file.size,
+            speedMBs: 0,
+            status: 'error',
+            error: e instanceof Error ? e.message : '发送中断',
+          });
+          this.uploads.delete(id);
+          return;
+        }
+        blockPos = chunkEnd;
+        const sentBytes = offset + blockPos;
 
-      const now = performance.now();
-      if (now - lastUiTs > 80 || offset === file.size) {
-        lastUiTs = now;
-        const dt = Math.max(0.05, (now - startTs) / 1000);
-        this._upsertTask({
-          id,
-          dir: 'up',
-          name: file.name,
-          done: offset,
-          total: file.size,
-          speedMBs: (offset / 1048576) / dt,
-          status: 'active',
-        });
+        const now = performance.now();
+        if (now - lastUiTs > 80 || sentBytes === file.size) {
+          lastUiTs = now;
+          const dt = Math.max(0.05, (now - startTs) / 1000);
+          this._upsertTask({
+            id,
+            dir: 'up',
+            name: file.name,
+            done: sentBytes,
+            total: file.size,
+            speedMBs: (sentBytes / 1048576) / dt,
+            status: 'active',
+          });
+        }
       }
+      offset = blockEnd;
     }
 
-    let sha256 = '';
-    if (globalThis.crypto?.subtle && file.size <= MAX_HASH_BYTES) {
-      try {
-        sha256 = await computeSHA256Hex(file);
-      } catch {}
-    }
+    const sha256 = hasher ? hasher.hex() : '';
     if (up.cancelled || !this.isOpen()) {
       this._sendJSON({ type: 'cancel', id });
       this.uploads.delete(id);
@@ -551,8 +754,12 @@ export class FileTransferClient {
       up.ackResolve?.(false);
     }
     const dl = this.downloads.get(id);
-    if (dl?.nativeSave) {
-      try { globalThis.window?.PlumeAndroid?.cancelFileSave?.(id); } catch {}
+    if (dl) {
+      dl.nativeBuf = null;
+      dl.nativeBufLen = 0;
+      if (dl.nativeSave) {
+        try { globalThis.window?.PlumeAndroid?.cancelFileSave?.(id); } catch {}
+      }
     }
     this.downloads.delete(id);
     this._sendJSON({ type: 'cancel', id });

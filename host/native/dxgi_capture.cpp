@@ -1,7 +1,11 @@
 #include "dxgi_capture.h"
+#include <d3d10.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 static std::string WideToUTF8(const WCHAR* ws) {
     if (!ws || !*ws) return "";
@@ -226,6 +230,12 @@ void ScreenCapturer::Shutdown() {
     use_vp_ = false;
     temp_gdi_fallback_ = false;
     dxgi_retry_ticks_ = 0;
+    last_gpu_tex_ = nullptr;
+    has_gpu_frame_ = false;
+    zero_copy_mode_ = false;
+    scale_x_lut_.clear();
+    scale_lut_sw_ = 0;
+    scale_lut_dw_ = 0;
 }
 
 bool ScreenCapturer::InitDXGI(int target_width, int target_height) {
@@ -294,6 +304,12 @@ bool ScreenCapturer::InitDXGI(int target_width, int target_height) {
         std::fprintf(stderr, "[dxgi] D3D11CreateDevice on %s (adapter=%d) failed: 0x%08lx\n",
                      adapter_name.c_str(), adapter_index_, static_cast<unsigned long>(hr));
         return false;
+    }
+
+    ID3D10Multithread* mt = nullptr;
+    if (SUCCEEDED(device_->QueryInterface(__uuidof(ID3D10Multithread), reinterpret_cast<void**>(&mt))) && mt) {
+        mt->SetMultithreadProtected(TRUE);
+        mt->Release();
     }
 
     std::fprintf(stderr, "[dxgi] selected adapter=%d (%s) output=%d\n",
@@ -485,7 +501,7 @@ bool ScreenCapturer::InitVideoProcessor() {
     hr = video_device_->CreateVideoProcessorInputView(vp_in_tex_, vp_enum_, &ivd, &vp_in_view_);
     if (FAILED(hr) || !vp_in_view_) return false;
 
-    // Output texture (NV12, default usage)
+    // Output texture ring (NV12, default usage) for zero-copy sharing with hardware MFT.
     D3D11_TEXTURE2D_DESC out_td{};
     out_td.Width = static_cast<UINT>(out_width_);
     out_td.Height = static_cast<UINT>(out_height_);
@@ -494,15 +510,34 @@ bool ScreenCapturer::InitVideoProcessor() {
     out_td.Format = DXGI_FORMAT_NV12;
     out_td.SampleDesc.Count = 1;
     out_td.Usage = D3D11_USAGE_DEFAULT;
-    out_td.BindFlags = D3D11_BIND_RENDER_TARGET;
-    hr = device_->CreateTexture2D(&out_td, nullptr, &vp_out_tex_);
-    if (FAILED(hr) || !vp_out_tex_) return false;
+    out_td.MiscFlags = 0;
 
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
     ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
     ovd.Texture2D.MipSlice = 0;
-    hr = video_device_->CreateVideoProcessorOutputView(vp_out_tex_, vp_enum_, &ovd, &vp_out_view_);
-    if (FAILED(hr) || !vp_out_view_) return false;
+
+    for (int i = 0; i < kVPOutRingSize; ++i) {
+        out_td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        hr = device_->CreateTexture2D(&out_td, nullptr, &vp_out_tex_[i]);
+        if (FAILED(hr) || !vp_out_tex_[i]) {
+            out_td.BindFlags = D3D11_BIND_RENDER_TARGET;
+            hr = device_->CreateTexture2D(&out_td, nullptr, &vp_out_tex_[i]);
+        }
+        if (FAILED(hr) || !vp_out_tex_[i]) {
+            std::fprintf(stderr, "[dxgi-vp] CreateTexture2D(vp_out[%d]) failed: 0x%08lx\n",
+                         i, static_cast<unsigned long>(hr));
+            return false;
+        }
+        hr = video_device_->CreateVideoProcessorOutputView(vp_out_tex_[i], vp_enum_, &ovd, &vp_out_view_[i]);
+        if (FAILED(hr) || !vp_out_view_[i]) {
+            std::fprintf(stderr, "[dxgi-vp] CreateVideoProcessorOutputView[%d] failed: 0x%08lx\n",
+                         i, static_cast<unsigned long>(hr));
+            return false;
+        }
+    }
+    vp_ring_idx_ = 0;
+    last_gpu_tex_ = nullptr;
+    has_gpu_frame_ = false;
 
     // Staging texture (NV12, CPU read)
     D3D11_TEXTURE2D_DESC st_td{};
@@ -544,8 +579,13 @@ bool ScreenCapturer::InitVideoProcessor() {
 
 void ScreenCapturer::ReleaseVideoProcessor() {
     if (nv12_staging_) { nv12_staging_->Release(); nv12_staging_ = nullptr; }
-    if (vp_out_view_) { vp_out_view_->Release(); vp_out_view_ = nullptr; }
-    if (vp_out_tex_) { vp_out_tex_->Release(); vp_out_tex_ = nullptr; }
+    for (int i = 0; i < kVPOutRingSize; ++i) {
+        if (vp_out_view_[i]) { vp_out_view_[i]->Release(); vp_out_view_[i] = nullptr; }
+        if (vp_out_tex_[i]) { vp_out_tex_[i]->Release(); vp_out_tex_[i] = nullptr; }
+    }
+    vp_ring_idx_ = 0;
+    last_gpu_tex_ = nullptr;
+    has_gpu_frame_ = false;
     if (vp_in_view_) { vp_in_view_->Release(); vp_in_view_ = nullptr; }
     if (vp_in_tex_) { vp_in_tex_->Release(); vp_in_tex_ = nullptr; }
     if (vp_) { vp_->Release(); vp_ = nullptr; }
@@ -553,6 +593,43 @@ void ScreenCapturer::ReleaseVideoProcessor() {
     if (video_context_) { video_context_->Release(); video_context_ = nullptr; }
     if (video_device_) { video_device_->Release(); video_device_ = nullptr; }
     use_vp_ = false;
+}
+
+bool ScreenCapturer::ReadbackLastGPUTextureToNV12() {
+    if (!device_ || !context_ || !nv12_staging_ || !last_gpu_tex_ || out_width_ <= 0 || out_height_ <= 0) {
+        return false;
+    }
+    const size_t need = static_cast<size_t>(out_width_) * out_height_ * 3 / 2;
+    if (nv12_.size() != need) {
+        nv12_.resize(need);
+    }
+    context_->CopyResource(nv12_staging_, last_gpu_tex_);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    HRESULT hr = context_->Map(nv12_staging_, 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(hr) || !mapped.pData) {
+        return false;
+    }
+    bool ok = false;
+    if (mapped.RowPitch >= static_cast<UINT>(out_width_)) {
+        const uint8_t* src_y = static_cast<const uint8_t*>(mapped.pData);
+        const uint8_t* src_uv = src_y + static_cast<size_t>(mapped.RowPitch) * out_height_;
+        uint8_t* dst_y = nv12_.data();
+        uint8_t* dst_uv = dst_y + static_cast<size_t>(out_width_) * out_height_;
+        for (int row = 0; row < out_height_; ++row) {
+            std::memcpy(dst_y + static_cast<size_t>(row) * out_width_,
+                        src_y + static_cast<size_t>(row) * mapped.RowPitch,
+                        static_cast<size_t>(out_width_));
+        }
+        int uv_rows = out_height_ / 2;
+        for (int row = 0; row < uv_rows; ++row) {
+            std::memcpy(dst_uv + static_cast<size_t>(row) * out_width_,
+                        src_uv + static_cast<size_t>(row) * mapped.RowPitch,
+                        static_cast<size_t>(out_width_));
+        }
+        ok = true;
+    }
+    context_->Unmap(nv12_staging_, 0);
+    return ok;
 }
 
 void ScreenCapturer::ReleaseDXGI() {
@@ -674,7 +751,13 @@ bool ScreenCapturer::SyncInputDesktop() {
 }
 
 int ScreenCapturer::Capture(int timeout_ms, bool force_initial) {
-    bool desk_changed = SyncInputDesktop();
+    auto now = std::chrono::steady_clock::now();
+    bool desk_changed = false;
+    if (!has_desk_sync_ || (now - last_desk_sync_) >= std::chrono::milliseconds(500)) {
+        last_desk_sync_ = now;
+        has_desk_sync_ = true;
+        desk_changed = SyncInputDesktop();
+    }
     if (desk_changed) {
         std::fprintf(stderr, "[capture] input desktop changed, resetting capturer\n");
         ReleaseGDI();
@@ -774,7 +857,11 @@ int ScreenCapturer::CaptureDXGI(int timeout_ms, bool /*force_initial*/) {
     }
 
     bool ok = false;
+    bool frame_released = false;
     if (use_vp_) {
+        D3D11_TEXTURE2D_DESC tex_desc{};
+        tex->GetDesc(&tex_desc);
+
         D3D11_BOX box{};
         box.left = 0;
         box.top = 0;
@@ -784,52 +871,54 @@ int ScreenCapturer::CaptureDXGI(int timeout_ms, bool /*force_initial*/) {
         box.back = 1;
         context_->CopySubresourceRegion(vp_in_tex_, 0, 0, 0, 0, tex, 0, &box);
 
+        // Release DWM desktop frame lock immediately after GPU copy.
+        tex->Release();
+        tex = nullptr;
+        dupl_->ReleaseFrame();
+        frame_released = true;
+
+        const int slot = vp_ring_idx_;
+        vp_ring_idx_ = (vp_ring_idx_ + 1) % kVPOutRingSize;
+
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
         stream.pInputSurface = vp_in_view_;
 
-        hr = video_context_->VideoProcessorBlt(vp_, vp_out_view_, 0, 1, &stream);
+        hr = video_context_->VideoProcessorBlt(vp_, vp_out_view_[slot], 0, 1, &stream);
         if (SUCCEEDED(hr)) {
-            context_->CopyResource(nv12_staging_, vp_out_tex_);
-            D3D11_MAPPED_SUBRESOURCE mapped{};
-            hr = context_->Map(nv12_staging_, 0, D3D11_MAP_READ, 0, &mapped);
-            if (SUCCEEDED(hr) && mapped.pData) {
-                if (mapped.RowPitch >= static_cast<UINT>(out_width_)) {
-                    const uint8_t* src_y = static_cast<const uint8_t*>(mapped.pData);
-                    const uint8_t* src_uv = src_y + static_cast<size_t>(mapped.RowPitch) * out_height_;
-                    uint8_t* dst_y = nv12_.data();
-                    uint8_t* dst_uv = dst_y + static_cast<size_t>(out_width_) * out_height_;
-                    for (int row = 0; row < out_height_; ++row) {
-                        std::memcpy(dst_y + static_cast<size_t>(row) * out_width_,
-                                    src_y + static_cast<size_t>(row) * mapped.RowPitch,
-                                    static_cast<size_t>(out_width_));
-                    }
-                    int uv_rows = out_height_ / 2;
-                    for (int row = 0; row < uv_rows; ++row) {
-                        std::memcpy(dst_uv + static_cast<size_t>(row) * out_width_,
-                                    src_uv + static_cast<size_t>(row) * mapped.RowPitch,
-                                    static_cast<size_t>(out_width_));
-                    }
+            last_gpu_tex_ = vp_out_tex_[slot];
+            has_gpu_frame_ = true;
+            if (zero_copy_mode_) {
+                // Non-blocking submit so the hardware MFT observes the VP output texture immediately.
+                context_->Flush();
+                has_frame_ = true;
+                ok = true;
+            } else {
+                ok = ReadbackLastGPUTextureToNV12();
+                if (ok) {
                     has_frame_ = true;
-                    ok = true;
                 }
-                context_->Unmap(nv12_staging_, 0);
             }
         } else {
             // Runtime VideoProcessor failure: drop VP and fall back to BGRA staging next time.
             ReleaseVideoProcessor();
-            D3D11_TEXTURE2D_DESC td{};
-            tex->GetDesc(&td);
-            td.Usage = D3D11_USAGE_STAGING;
-            td.BindFlags = 0;
-            td.MiscFlags = 0;
-            td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-            device_->CreateTexture2D(&td, nullptr, &staging_);
+            tex_desc.Usage = D3D11_USAGE_STAGING;
+            tex_desc.BindFlags = 0;
+            tex_desc.MiscFlags = 0;
+            tex_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            device_->CreateTexture2D(&tex_desc, nullptr, &staging_);
+            return 0;
         }
     }
 
-    if (!ok && !use_vp_ && staging_) {
+    if (!ok && !use_vp_ && staging_ && tex) {
         context_->CopyResource(staging_, tex);
+        // Release DWM desktop frame lock immediately after GPU copy.
+        tex->Release();
+        tex = nullptr;
+        dupl_->ReleaseFrame();
+        frame_released = true;
+
         D3D11_MAPPED_SUBRESOURCE mapped{};
         hr = context_->Map(staging_, 0, D3D11_MAP_READ, 0, &mapped);
         if (SUCCEEDED(hr) && mapped.pData) {
@@ -839,6 +928,8 @@ int ScreenCapturer::CaptureDXGI(int timeout_ms, bool /*force_initial*/) {
                 } else {
                     ConvertBGRAtoNV12Scaled(static_cast<const uint8_t*>(mapped.pData), static_cast<int>(mapped.RowPitch));
                 }
+                has_gpu_frame_ = false;
+                last_gpu_tex_ = nullptr;
                 has_frame_ = true;
                 ok = true;
             }
@@ -846,8 +937,8 @@ int ScreenCapturer::CaptureDXGI(int timeout_ms, bool /*force_initial*/) {
         }
     }
 
-    tex->Release();
-    dupl_->ReleaseFrame();
+    if (tex) tex->Release();
+    if (!frame_released) dupl_->ReleaseFrame();
     return ok ? 1 : -1;
 }
 
@@ -855,16 +946,18 @@ int ScreenCapturer::CaptureGDI() {
     if (!screen_dc_ || !mem_dc_ || !dib_bits_) {
         if (!InitGDI(req_width_, req_height_)) return -1;
     }
-    if (!BitBlt(mem_dc_, 0, 0, src_width_, src_height_, screen_dc_, monitor_left_, monitor_top_, SRCCOPY)) {
-        return -1;
+    if (BitBlt(mem_dc_, 0, 0, src_width_, src_height_, screen_dc_, monitor_left_, monitor_top_, SRCCOPY)) {
+        if (src_width_ == out_width_ && src_height_ == out_height_) {
+            ConvertBGRAtoNV12(static_cast<const uint8_t*>(dib_bits_), src_width_ * 4);
+        } else {
+            ConvertBGRAtoNV12Scaled(static_cast<const uint8_t*>(dib_bits_), src_width_ * 4);
+        }
+        has_gpu_frame_ = false;
+        last_gpu_tex_ = nullptr;
+        has_frame_ = true;
+        return 1;
     }
-    if (src_width_ == out_width_ && src_height_ == out_height_) {
-        ConvertBGRAtoNV12(static_cast<const uint8_t*>(dib_bits_), src_width_ * 4);
-    } else {
-        ConvertBGRAtoNV12Scaled(static_cast<const uint8_t*>(dib_bits_), src_width_ * 4);
-    }
-    has_frame_ = true;
-    return 1;
+    return -1;
 }
 
 int ScreenCapturer::CaptureGDIOnce() {
@@ -896,14 +989,34 @@ int ScreenCapturer::CaptureGDIOnce() {
     HGDIOBJ old = SelectObject(mdc, bmp);
     int ret = 0;
     if (BitBlt(mdc, 0, 0, src_width_, src_height_, sdc, monitor_left_, monitor_top_, SRCCOPY)) {
-        nv12_.resize(static_cast<size_t>(out_width_) * out_height_ * 3 / 2);
-        if (src_width_ == out_width_ && src_height_ == out_height_) {
-            ConvertBGRAtoNV12(static_cast<const uint8_t*>(bits), src_width_ * 4);
-        } else {
-            ConvertBGRAtoNV12Scaled(static_cast<const uint8_t*>(bits), src_width_ * 4);
+        if (use_vp_ && zero_copy_mode_ && context_ && video_context_ && vp_ && vp_in_tex_ &&
+            vp_out_tex_[0] && dupl_format_ == DXGI_FORMAT_B8G8R8A8_UNORM) {
+            const int slot = vp_ring_idx_;
+            vp_ring_idx_ = (vp_ring_idx_ + 1) % kVPOutRingSize;
+            context_->UpdateSubresource(vp_in_tex_, 0, nullptr, bits, static_cast<UINT>(src_width_ * 4), 0);
+            D3D11_VIDEO_PROCESSOR_STREAM stream{};
+            stream.Enable = TRUE;
+            stream.pInputSurface = vp_in_view_;
+            if (SUCCEEDED(video_context_->VideoProcessorBlt(vp_, vp_out_view_[slot], 0, 1, &stream))) {
+                context_->Flush();
+                last_gpu_tex_ = vp_out_tex_[slot];
+                has_gpu_frame_ = true;
+                has_frame_ = true;
+                ret = 1;
+            }
         }
-        has_frame_ = true;
-        ret = 1;
+        if (ret == 0) {
+            nv12_.resize(static_cast<size_t>(out_width_) * out_height_ * 3 / 2);
+            if (src_width_ == out_width_ && src_height_ == out_height_) {
+                ConvertBGRAtoNV12(static_cast<const uint8_t*>(bits), src_width_ * 4);
+            } else {
+                ConvertBGRAtoNV12Scaled(static_cast<const uint8_t*>(bits), src_width_ * 4);
+            }
+            has_gpu_frame_ = false;
+            last_gpu_tex_ = nullptr;
+            has_frame_ = true;
+            ret = 1;
+        }
     }
     SelectObject(mdc, old);
     DeleteObject(bmp);
@@ -917,6 +1030,67 @@ static inline uint8_t clamp_u8(int v) {
     if (v > 255) return 255;
     return static_cast<uint8_t>(v);
 }
+
+#if defined(__SSE2__) || defined(_M_X64)
+// Converts an 8x2 block of BGRA pixels into 8x2 Y + 4 UV pairs (NV12, BT.601 studio-range).
+static inline void Convert8PixelsBGRAtoNV12_SSE2(
+    const __m128i p0_lo, const __m128i p0_hi,
+    const __m128i p1_lo, const __m128i p1_hi,
+    uint8_t* y0_out, uint8_t* y1_out, uint8_t* uv_out) {
+    const __m128i mask_ff = _mm_set1_epi32(0xFF);
+    const __m128i c_y_r = _mm_set1_epi16(66);
+    const __m128i c_y_g = _mm_set1_epi16(129);
+    const __m128i c_y_b = _mm_set1_epi16(25);
+    const __m128i c_128 = _mm_set1_epi16(128);
+    const __m128i c_16 = _mm_set1_epi16(16);
+
+    const __m128i b0 = _mm_packs_epi32(_mm_and_si128(p0_lo, mask_ff), _mm_and_si128(p0_hi, mask_ff));
+    const __m128i g0 = _mm_packs_epi32(_mm_and_si128(_mm_srli_epi32(p0_lo, 8), mask_ff),
+                                       _mm_and_si128(_mm_srli_epi32(p0_hi, 8), mask_ff));
+    const __m128i r0 = _mm_packs_epi32(_mm_and_si128(_mm_srli_epi32(p0_lo, 16), mask_ff),
+                                       _mm_and_si128(_mm_srli_epi32(p0_hi, 16), mask_ff));
+
+    const __m128i b1 = _mm_packs_epi32(_mm_and_si128(p1_lo, mask_ff), _mm_and_si128(p1_hi, mask_ff));
+    const __m128i g1 = _mm_packs_epi32(_mm_and_si128(_mm_srli_epi32(p1_lo, 8), mask_ff),
+                                       _mm_and_si128(_mm_srli_epi32(p1_hi, 8), mask_ff));
+    const __m128i r1 = _mm_packs_epi32(_mm_and_si128(_mm_srli_epi32(p1_lo, 16), mask_ff),
+                                       _mm_and_si128(_mm_srli_epi32(p1_hi, 16), mask_ff));
+
+    // Max Y sum = (66+129+25)*255 + 128 = 56228 (< 65536), so unsigned shift _mm_srli_epi16 is required.
+    const __m128i y0_sum = _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(r0, c_y_r), _mm_mullo_epi16(g0, c_y_g)),
+                                         _mm_add_epi16(_mm_mullo_epi16(b0, c_y_b), c_128));
+    const __m128i y1_sum = _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(r1, c_y_r), _mm_mullo_epi16(g1, c_y_g)),
+                                         _mm_add_epi16(_mm_mullo_epi16(b1, c_y_b), c_128));
+    const __m128i y0_u16 = _mm_add_epi16(_mm_srli_epi16(y0_sum, 8), c_16);
+    const __m128i y1_u16 = _mm_add_epi16(_mm_srli_epi16(y1_sum, 8), c_16);
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(y0_out), _mm_packus_epi16(y0_u16, y0_u16));
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(y1_out), _mm_packus_epi16(y1_u16, y1_u16));
+
+    // 2x2 average of R, G, B into 4 lower 16-bit lanes.
+    const __m128i mask_ffff = _mm_set1_epi32(0xFFFF);
+    const __m128i r_pair = _mm_add_epi16(r0, r1);
+    const __m128i g_pair = _mm_add_epi16(g0, g1);
+    const __m128i b_pair = _mm_add_epi16(b0, b1);
+    const __m128i r_avg32 = _mm_srli_epi32(_mm_add_epi32(_mm_and_si128(r_pair, mask_ffff), _mm_srli_epi32(r_pair, 16)), 2);
+    const __m128i g_avg32 = _mm_srli_epi32(_mm_add_epi32(_mm_and_si128(g_pair, mask_ffff), _mm_srli_epi32(g_pair, 16)), 2);
+    const __m128i b_avg32 = _mm_srli_epi32(_mm_add_epi32(_mm_and_si128(b_pair, mask_ffff), _mm_srli_epi32(b_pair, 16)), 2);
+    const __m128i r_avg = _mm_packs_epi32(r_avg32, _mm_setzero_si128());
+    const __m128i g_avg = _mm_packs_epi32(g_avg32, _mm_setzero_si128());
+    const __m128i b_avg = _mm_packs_epi32(b_avg32, _mm_setzero_si128());
+
+    // Signed U/V sums lie in [-28432, 28688], fitting signed int16 cleanly.
+    const __m128i u_sum = _mm_add_epi16(
+        _mm_add_epi16(_mm_mullo_epi16(r_avg, _mm_set1_epi16(-38)), _mm_mullo_epi16(g_avg, _mm_set1_epi16(-74))),
+        _mm_add_epi16(_mm_mullo_epi16(b_avg, _mm_set1_epi16(112)), c_128));
+    const __m128i v_sum = _mm_add_epi16(
+        _mm_add_epi16(_mm_mullo_epi16(r_avg, _mm_set1_epi16(112)), _mm_mullo_epi16(g_avg, _mm_set1_epi16(-94))),
+        _mm_add_epi16(_mm_mullo_epi16(b_avg, _mm_set1_epi16(-18)), c_128));
+    const __m128i u16 = _mm_add_epi16(_mm_srai_epi16(u_sum, 8), c_128);
+    const __m128i v16 = _mm_add_epi16(_mm_srai_epi16(v_sum, 8), c_128);
+    const __m128i uv16 = _mm_unpacklo_epi16(u16, v16);
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(uv_out), _mm_packus_epi16(uv16, uv16));
+}
+#endif
 
 // Fast integer BT.601 studio-range BGRA -> NV12 conversion (1:1 size).
 void ScreenCapturer::ConvertBGRAtoNV12(const uint8_t* bgra, int stride) {
@@ -932,7 +1106,17 @@ void ScreenCapturer::ConvertBGRAtoNV12(const uint8_t* bgra, int stride) {
         uint8_t* y1 = y0 + w;
         uint8_t* uv = uv_plane + static_cast<size_t>(j / 2) * w;
 
-        for (int i = 0; i < w; i += 2) {
+        int i = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+        for (; i + 8 <= w; i += 8) {
+            const __m128i p0_lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row0 + i * 4));
+            const __m128i p0_hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row0 + i * 4 + 16));
+            const __m128i p1_lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row1 + i * 4));
+            const __m128i p1_hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row1 + i * 4 + 16));
+            Convert8PixelsBGRAtoNV12_SSE2(p0_lo, p0_hi, p1_lo, p1_hi, y0 + i, y1 + i, uv + i);
+        }
+#endif
+        for (; i < w; i += 2) {
             const uint8_t* p00 = row0 + i * 4;
             const uint8_t* p01 = p00 + 4;
             const uint8_t* p10 = row1 + i * 4;
@@ -958,12 +1142,25 @@ void ScreenCapturer::ConvertBGRAtoNV12(const uint8_t* bgra, int stride) {
     }
 }
 
-// Nearest-neighbor scaled integer BT.601 studio-range BGRA -> NV12 fallback.
+// Nearest-neighbor scaled integer BT.601 studio-range BGRA -> NV12 fallback (LUT + SSE2).
 void ScreenCapturer::ConvertBGRAtoNV12Scaled(const uint8_t* bgra, int stride) {
     const int sw = src_width_;
     const int sh = src_height_;
     const int dw = out_width_;
     const int dh = out_height_;
+
+    if (scale_lut_sw_ != sw || scale_lut_dw_ != dw || static_cast<int>(scale_x_lut_.size()) != dw) {
+        scale_x_lut_.resize(static_cast<size_t>(dw));
+        for (int i = 0; i < dw; ++i) {
+            int sx = static_cast<int>((static_cast<int64_t>(i) * sw) / dw);
+            if (sx >= sw) sx = sw - 1;
+            scale_x_lut_[static_cast<size_t>(i)] = sx * 4;
+        }
+        scale_lut_sw_ = sw;
+        scale_lut_dw_ = dw;
+    }
+
+    const int* x_lut = scale_x_lut_.data();
     uint8_t* y_plane = nv12_.data();
     uint8_t* uv_plane = y_plane + static_cast<size_t>(dw) * dh;
 
@@ -978,16 +1175,37 @@ void ScreenCapturer::ConvertBGRAtoNV12Scaled(const uint8_t* bgra, int stride) {
         uint8_t* y1 = y0 + dw;
         uint8_t* uv = uv_plane + static_cast<size_t>(j / 2) * dw;
 
-        for (int i = 0; i < dw; i += 2) {
-            int sx0 = static_cast<int>((static_cast<int64_t>(i) * sw) / dw);
-            int sx1 = static_cast<int>((static_cast<int64_t>(i + 1) * sw) / dw);
-            if (sx0 >= sw) sx0 = sw - 1;
-            if (sx1 >= sw) sx1 = sw - 1;
+        int i = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+        for (; i + 8 <= dw; i += 8) {
+            auto load_px = [](const uint8_t* row, int off) -> int32_t {
+                uint32_t px;
+                std::memcpy(&px, row + off, sizeof(px));
+                return static_cast<int32_t>(px);
+            };
+            const __m128i p0_lo = _mm_set_epi32(
+                load_px(row0, x_lut[i + 3]), load_px(row0, x_lut[i + 2]),
+                load_px(row0, x_lut[i + 1]), load_px(row0, x_lut[i + 0]));
+            const __m128i p0_hi = _mm_set_epi32(
+                load_px(row0, x_lut[i + 7]), load_px(row0, x_lut[i + 6]),
+                load_px(row0, x_lut[i + 5]), load_px(row0, x_lut[i + 4]));
+            const __m128i p1_lo = _mm_set_epi32(
+                load_px(row1, x_lut[i + 3]), load_px(row1, x_lut[i + 2]),
+                load_px(row1, x_lut[i + 1]), load_px(row1, x_lut[i + 0]));
+            const __m128i p1_hi = _mm_set_epi32(
+                load_px(row1, x_lut[i + 7]), load_px(row1, x_lut[i + 6]),
+                load_px(row1, x_lut[i + 5]), load_px(row1, x_lut[i + 4]));
+            Convert8PixelsBGRAtoNV12_SSE2(p0_lo, p0_hi, p1_lo, p1_hi, y0 + i, y1 + i, uv + i);
+        }
+#endif
+        for (; i < dw; i += 2) {
+            const int off0 = x_lut[i];
+            const int off1 = x_lut[i + 1];
 
-            const uint8_t* p00 = row0 + sx0 * 4;
-            const uint8_t* p01 = row0 + sx1 * 4;
-            const uint8_t* p10 = row1 + sx0 * 4;
-            const uint8_t* p11 = row1 + sx1 * 4;
+            const uint8_t* p00 = row0 + off0;
+            const uint8_t* p01 = row0 + off1;
+            const uint8_t* p10 = row1 + off0;
+            const uint8_t* p11 = row1 + off1;
 
             int b00 = p00[0], g00 = p00[1], r00 = p00[2];
             int b01 = p01[0], g01 = p01[1], r01 = p01[2];

@@ -1,6 +1,7 @@
 package host
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -19,11 +20,13 @@ import (
 )
 
 const (
-	fileHighWaterMark     uint64 = 1024 * 1024 // 1 MB backpressure limit
-	defaultMaxUploadBytes int64  = 4 << 30     // 4 GiB
-	defaultMaxConcurrent  int    = 8
-	maxTransferIDLen      int    = 64
-	maxFilenameBytes      int    = 200
+	fileHighWaterMark      uint64 = 1024 * 1024 // 1 MB backpressure limit
+	uploadWriteBufferSize  int    = 256 * 1024  // 256 KB buffered upload writer
+	downloadReadBufferSize int    = 256 * 1024  // 256 KB buffered download reader
+	defaultMaxUploadBytes  int64  = 4 << 30     // 4 GiB
+	defaultMaxConcurrent   int    = 8
+	maxTransferIDLen       int    = 64
+	maxFilenameBytes       int    = 200
 )
 
 // FileManagerOptions configures security boundaries and limits for FileManager.
@@ -44,14 +47,26 @@ type FileTransport interface {
 }
 
 type uploadState struct {
+	mu       sync.Mutex
 	id       string
 	dir      string
 	name     string
 	tempPath string
 	file     *os.File
+	bw       *bufio.Writer
 	hasher   hash.Hash
 	received int64
 	expected int64
+	closed   bool
+}
+
+func (up *uploadState) abortLocked() {
+	if up.closed {
+		return
+	}
+	up.closed = true
+	_ = up.file.Close()
+	_ = os.Remove(up.tempPath)
 }
 
 type downloadState struct {
@@ -326,32 +341,41 @@ func (m *FileManager) HandleBinary(data []byte) {
 	}
 	m.mu.Lock()
 	up, ok := m.uploads[id]
+	m.mu.Unlock()
 	if !ok {
-		m.mu.Unlock()
+		return
+	}
+
+	var errMsg string
+	up.mu.Lock()
+	if up.closed {
+		up.mu.Unlock()
 		return
 	}
 	nextSize := up.received + int64(len(payload))
 	if (up.expected >= 0 && nextSize > up.expected) || nextSize > m.maxUploadBytes {
-		delete(m.uploads, id)
-		_ = up.file.Close()
-		_ = os.Remove(up.tempPath)
-		m.mu.Unlock()
-		m.sendJSON(proto.FileMsg{Type: proto.FileResult, ID: id, OK: false, Error: "上传数据超出声明大小或系统限制"})
-		return
-	}
-	n, werr := up.file.Write(payload)
-	if werr == nil {
-		up.received += int64(n)
-		_, _ = up.hasher.Write(payload)
+		up.abortLocked()
+		errMsg = "上传数据超出声明大小或系统限制"
 	} else {
-		delete(m.uploads, id)
-		_ = up.file.Close()
-		_ = os.Remove(up.tempPath)
-		m.mu.Unlock()
-		m.sendJSON(proto.FileMsg{Type: proto.FileResult, ID: id, OK: false, Error: werr.Error()})
-		return
+		n, werr := up.bw.Write(payload)
+		if werr == nil {
+			up.received += int64(n)
+			_, _ = up.hasher.Write(payload)
+		} else {
+			up.abortLocked()
+			errMsg = werr.Error()
+		}
 	}
-	m.mu.Unlock()
+	up.mu.Unlock()
+
+	if errMsg != "" {
+		m.mu.Lock()
+		if cur, exists := m.uploads[id]; exists && cur == up {
+			delete(m.uploads, id)
+		}
+		m.mu.Unlock()
+		m.sendJSON(proto.FileMsg{Type: proto.FileResult, ID: id, OK: false, Error: errMsg})
+	}
 }
 
 func (m *FileManager) handleList(msg proto.FileMsg) {
@@ -544,22 +568,43 @@ func (m *FileManager) handleUploadMeta(msg proto.FileMsg) {
 		m.mu.Unlock()
 		return
 	}
-	if prev, ok := m.uploads[msg.ID]; ok {
+	prev := m.uploads[msg.ID]
+	if prev != nil {
 		delete(m.uploads, msg.ID)
-		_ = prev.file.Close()
-		_ = os.Remove(prev.tempPath)
 	}
 	if len(m.uploads) >= m.maxConcurrent {
 		m.mu.Unlock()
+		if prev != nil {
+			prev.mu.Lock()
+			prev.abortLocked()
+			prev.mu.Unlock()
+		}
 		m.sendJSON(proto.FileMsg{Type: proto.FileResult, ID: msg.ID, OK: false, Error: "并发上传任务已达上限"})
 		return
 	}
 	m.mu.Unlock()
 
+	if prev != nil {
+		prev.mu.Lock()
+		prev.abortLocked()
+		prev.mu.Unlock()
+	}
+
 	f, err := os.OpenFile(tempPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		m.sendJSON(proto.FileMsg{Type: proto.FileResult, ID: msg.ID, OK: false, Error: err.Error()})
 		return
+	}
+
+	newUp := &uploadState{
+		id:       msg.ID,
+		dir:      dir,
+		name:     name,
+		tempPath: tempPath,
+		file:     f,
+		bw:       bufio.NewWriterSize(f, uploadWriteBufferSize),
+		hasher:   sha256.New(),
+		expected: msg.Size,
 	}
 
 	m.mu.Lock()
@@ -569,13 +614,10 @@ func (m *FileManager) handleUploadMeta(msg proto.FileMsg) {
 		_ = os.Remove(tempPath)
 		return
 	}
-	if prev, ok := m.uploads[msg.ID]; ok {
-		if prev.tempPath != tempPath {
-			_ = prev.file.Close()
-			_ = os.Remove(prev.tempPath)
-		} else {
-			_ = prev.file.Close()
-		}
+	var racePrev *uploadState
+	if p, ok := m.uploads[msg.ID]; ok {
+		racePrev = p
+		delete(m.uploads, msg.ID)
 	} else if len(m.uploads) >= m.maxConcurrent {
 		m.mu.Unlock()
 		_ = f.Close()
@@ -583,16 +625,20 @@ func (m *FileManager) handleUploadMeta(msg proto.FileMsg) {
 		m.sendJSON(proto.FileMsg{Type: proto.FileResult, ID: msg.ID, OK: false, Error: "并发上传任务已达上限"})
 		return
 	}
-	m.uploads[msg.ID] = &uploadState{
-		id:       msg.ID,
-		dir:      dir,
-		name:     name,
-		tempPath: tempPath,
-		file:     f,
-		hasher:   sha256.New(),
-		expected: msg.Size,
-	}
+	m.uploads[msg.ID] = newUp
 	m.mu.Unlock()
+
+	if racePrev != nil {
+		racePrev.mu.Lock()
+		if !racePrev.closed {
+			racePrev.closed = true
+			_ = racePrev.file.Close()
+			if racePrev.tempPath != tempPath {
+				_ = os.Remove(racePrev.tempPath)
+			}
+		}
+		racePrev.mu.Unlock()
+	}
 
 	m.sendJSON(proto.FileMsg{Type: proto.FileUploadAck, ID: msg.ID, OK: true})
 }
@@ -613,18 +659,45 @@ func (m *FileManager) handleUploadDone(msg proto.FileMsg) {
 		return
 	}
 
-	if err := up.file.Close(); err != nil {
-		_ = os.Remove(up.tempPath)
+	up.mu.Lock()
+	if up.closed {
+		up.mu.Unlock()
+		m.sendJSON(proto.FileMsg{Type: proto.FileResult, ID: msg.ID, OK: false, Error: "upload session already closed"})
+		return
+	}
+	up.closed = true
+	flushErr := up.bw.Flush()
+	closeErr := up.file.Close()
+	received := up.received
+	expected := up.expected
+	tempPath := up.tempPath
+	dir := up.dir
+	name := up.name
+	sum := hex.EncodeToString(up.hasher.Sum(nil))
+	up.mu.Unlock()
+
+	if flushErr != nil {
+		_ = os.Remove(tempPath)
 		m.sendJSON(proto.FileMsg{
 			Type:  proto.FileResult,
 			ID:    msg.ID,
 			OK:    false,
-			Error: "关闭上传临时文件失败: " + err.Error(),
+			Error: "刷新上传缓冲失败: " + flushErr.Error(),
 		})
 		return
 	}
-	if up.expected >= 0 && up.received != up.expected {
-		_ = os.Remove(up.tempPath)
+	if closeErr != nil {
+		_ = os.Remove(tempPath)
+		m.sendJSON(proto.FileMsg{
+			Type:  proto.FileResult,
+			ID:    msg.ID,
+			OK:    false,
+			Error: "关闭上传临时文件失败: " + closeErr.Error(),
+		})
+		return
+	}
+	if expected >= 0 && received != expected {
+		_ = os.Remove(tempPath)
 		m.sendJSON(proto.FileMsg{
 			Type:  proto.FileResult,
 			ID:    msg.ID,
@@ -633,9 +706,8 @@ func (m *FileManager) handleUploadDone(msg proto.FileMsg) {
 		})
 		return
 	}
-	sum := hex.EncodeToString(up.hasher.Sum(nil))
 	if msg.SHA256 != "" && !strings.EqualFold(msg.SHA256, sum) {
-		_ = os.Remove(up.tempPath)
+		_ = os.Remove(tempPath)
 		m.sendJSON(proto.FileMsg{
 			Type:  proto.FileResult,
 			ID:    msg.ID,
@@ -645,19 +717,19 @@ func (m *FileManager) handleUploadDone(msg proto.FileMsg) {
 		return
 	}
 
-	dest := uniqueDestPath(up.dir, up.name)
-	if err := os.Rename(up.tempPath, dest); err != nil {
-		_ = os.Remove(up.tempPath)
+	dest := uniqueDestPath(dir, name)
+	if err := os.Rename(tempPath, dest); err != nil {
+		_ = os.Remove(tempPath)
 		m.sendJSON(proto.FileMsg{Type: proto.FileResult, ID: msg.ID, OK: false, Error: err.Error()})
 		return
 	}
-	log.Printf("[file] uploaded %s (%d bytes, sha256=%s)", dest, up.received, sum[:12])
+	log.Printf("[file] uploaded %s (%d bytes, sha256=%s)", dest, received, sum[:12])
 	m.sendJSON(proto.FileMsg{
 		Type:      proto.FileResult,
 		ID:        msg.ID,
 		OK:        true,
 		SavedPath: dest,
-		Size:      up.received,
+		Size:      received,
 		SHA256:    sum,
 	})
 }
@@ -750,7 +822,12 @@ func (m *FileManager) streamDownload(dl *downloadState, f *os.File, name string,
 	}()
 
 	hasher := sha256.New()
-	buf := make([]byte, proto.FileChunkPayloadSize)
+	br := bufio.NewReaderSize(f, downloadReadBufferSize)
+	headerLen := 1 + len(dl.id)
+	frameBuf := make([]byte, headerLen+proto.FileChunkPayloadSize)
+	frameBuf[0] = byte(len(dl.id))
+	copy(frameBuf[1:], dl.id)
+	payloadBuf := frameBuf[headerLen:]
 	var sent int64
 
 	for {
@@ -768,15 +845,10 @@ func (m *FileManager) streamDownload(dl *downloadState, f *os.File, name string,
 			}
 		}
 
-		n, rerr := f.Read(buf)
+		n, rerr := br.Read(payloadBuf)
 		if n > 0 {
-			_, _ = hasher.Write(buf[:n])
-			frame, ferr := proto.EncodeFileChunk(dl.id, buf[:n])
-			if ferr != nil {
-				m.sendJSON(proto.FileMsg{Type: proto.FileResult, ID: dl.id, OK: false, Error: ferr.Error()})
-				return
-			}
-			if serr := m.tr.SendBinary(frame); serr != nil {
+			_, _ = hasher.Write(payloadBuf[:n])
+			if serr := m.tr.SendBinary(frameBuf[:headerLen+n]); serr != nil {
 				return
 			}
 			sent += int64(n)
@@ -807,16 +879,24 @@ func (m *FileManager) handleCancel(id string) {
 		return
 	}
 	m.mu.Lock()
-	if up, ok := m.uploads[id]; ok {
+	up := m.uploads[id]
+	if up != nil {
 		delete(m.uploads, id)
-		_ = up.file.Close()
-		_ = os.Remove(up.tempPath)
 	}
-	if dl, ok := m.downloads[id]; ok {
+	dl := m.downloads[id]
+	if dl != nil {
 		delete(m.downloads, id)
-		close(dl.cancel)
 	}
 	m.mu.Unlock()
+
+	if up != nil {
+		up.mu.Lock()
+		up.abortLocked()
+		up.mu.Unlock()
+	}
+	if dl != nil {
+		close(dl.cancel)
+	}
 }
 
 // Close aborts all active transfers and cleans up temporary .part files.
@@ -830,8 +910,9 @@ func (m *FileManager) Close() {
 	m.mu.Unlock()
 
 	for _, up := range ups {
-		_ = up.file.Close()
-		_ = os.Remove(up.tempPath)
+		up.mu.Lock()
+		up.abortLocked()
+		up.mu.Unlock()
 	}
 	for _, dl := range dls {
 		close(dl.cancel)

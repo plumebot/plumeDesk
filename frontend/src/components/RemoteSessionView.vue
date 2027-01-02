@@ -317,9 +317,15 @@ const vpZoom = ref(1);
 const vpPanX = ref(0);
 const vpPanY = ref(0);
 
-const videoTransformStyle = computed(() => ({
-  transform: `translate3d(${vpPanX.value}px, ${vpPanY.value}px, 0) scale(${vpZoom.value})`,
-}));
+const videoTransformStyle = computed(() => {
+  if (vpZoom.value === 1 && vpPanX.value === 0 && vpPanY.value === 0) {
+    return undefined;
+  }
+  return {
+    transform: `translate3d(${vpPanX.value}px, ${vpPanY.value}px, 0) scale(${vpZoom.value})`,
+    willChange: 'transform',
+  };
+});
 
 interface ClickRipple {
   id: number;
@@ -936,10 +942,11 @@ onMounted(async () => {
     unlockBusy.value = false;
     toast(res.message || (res.ok ? '操作成功' : '解锁失败'));
   };
-  props.client.h.onCursor = (shape: string, normX?: number, normY?: number) => {
-    if (videoEl.value) videoEl.value.style.cursor = shape;
+  props.client.h.onCursor = (shape?: string, normX?: number, normY?: number) => {
+    const hasShape = typeof shape === 'string' && shape.length > 0;
+    if (hasShape && videoEl.value) videoEl.value.style.cursor = shape;
     touchCtrl?.applyRemoteCursor(shape, normX, normY);
-    if (!isTouch && cursorEl.value) {
+    if (hasShape && !isTouch && cursorEl.value) {
       if (pointerLocked.value && shape !== 'none') {
         cursorEl.value.classList.remove('hidden');
       } else {
@@ -1543,7 +1550,7 @@ onBeforeUnmount(() => {
 <style scoped>
 .remote-root { position: relative; width: 100%; height: 100%; background: #000; overflow: hidden; user-select: none; }
 .touch-stage { position: absolute; inset: 0; overflow: hidden; touch-action: none; }
-.video-transform { width: 100%; height: 100%; transform-origin: center center; will-change: transform; }
+.video-transform { width: 100%; height: 100%; transform-origin: center center; }
 .remote-video { width: 100%; height: 100%; object-fit: contain; display: block; pointer-events: auto; }
 .drop-overlay, .connecting-overlay {
   position: absolute; inset: 0; background: rgba(9, 9, 11, 0.86); color: #f4f4f5;
@@ -1569,7 +1576,7 @@ onBeforeUnmount(() => {
 
 .perf-hud {
   position: fixed; top: 8px; right: 8px; z-index: 28;
-  background: rgba(9, 9, 11, 0.8); backdrop-filter: blur(6px);
+  background: rgba(9, 9, 11, 0.90);
   color: #f4f4f5; border: 1px solid rgba(255, 255, 255, 0.24);
   border-radius: 3px; padding: 3px 4px 3px 8px;
   display: inline-flex; align-items: center; gap: 6px; font-size: 10px;
@@ -1592,7 +1599,7 @@ onBeforeUnmount(() => {
 .lock-bar {
   position: fixed; top: 38px; left: 50%; transform: translateX(-50%); z-index: 33;
   display: inline-flex; align-items: center; gap: 6px;
-  background: rgba(9, 9, 11, 0.9); backdrop-filter: blur(8px);
+  background: rgba(9, 9, 11, 0.94);
   border: 1px solid rgba(255, 255, 255, 0.3); border-radius: 3px;
   padding: 5px 10px; color: #f4f4f5; font-size: 11px; white-space: nowrap;
   max-width: 94vw; overflow-x: auto;
@@ -1616,8 +1623,7 @@ onBeforeUnmount(() => {
   flex-direction: column;
   align-items: stretch;
   gap: 2px;
-  background: rgba(12, 12, 15, 0.82);
-  backdrop-filter: blur(8px);
+  background: rgba(12, 12, 15, 0.92);
   border: 1px solid rgba(255, 255, 255, 0.26);
   border-radius: 4px;
   padding: 3px;
@@ -1658,8 +1664,7 @@ onBeforeUnmount(() => {
   left: 58px;
   transform: translateY(-50%);
   z-index: 34;
-  background: rgba(14, 14, 18, 0.96);
-  backdrop-filter: blur(8px);
+  background: rgba(14, 14, 18, 0.97);
   border: 1px solid rgba(255, 255, 255, 0.28);
   border-radius: 4px;
   padding: 8px;

@@ -49,6 +49,7 @@ const (
 	InputMouseMoveRel byte = 0x02 // [type:1][dx:int16][dy:int16]
 	InputMouseWheel   byte = 0x03 // [type:1][dx:int16][dy:int16]
 	InputGamepad      byte = 0x04 // [type:1][index:1][buttons:u16][lt:u8][rt:u8][lx:i16][ly:i16][rx:i16][ry:i16]
+	InputCursorPos    byte = 0x05 // [type:1][x:uint16][y:uint16] host -> client normalized cursor pos 0..65535
 )
 
 // InputPacketSize is the fixed byte length of binary mouse input frames.
@@ -261,6 +262,15 @@ func EncodeMouseWheel(dx, dy int16) [InputPacketSize]byte {
 	return b
 }
 
+// EncodeCursorPos encodes a normalized host cursor position packet sent over the unreliable input channel.
+func EncodeCursorPos(x, y uint16) [InputPacketSize]byte {
+	var b [InputPacketSize]byte
+	b[0] = InputCursorPos
+	binary.LittleEndian.PutUint16(b[1:3], x)
+	binary.LittleEndian.PutUint16(b[3:5], y)
+	return b
+}
+
 // EncodeGamepadState encodes a 14-byte Xbox 360 gamepad state frame.
 func EncodeGamepadState(st GamepadState) [GamepadPacketSize]byte {
 	var b [GamepadPacketSize]byte
@@ -298,7 +308,7 @@ func DecodeInputPacket(data []byte) (InputPacket, error) {
 	}
 	p := InputPacket{Type: data[0]}
 	switch p.Type {
-	case InputMouseMoveAbs:
+	case InputMouseMoveAbs, InputCursorPos:
 		p.AbsX = binary.LittleEndian.Uint16(data[1:3])
 		p.AbsY = binary.LittleEndian.Uint16(data[3:5])
 		return p, nil

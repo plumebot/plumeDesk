@@ -79,10 +79,43 @@ export class PCInputController {
     this.lastTouchTs = 0;
     this._pendingMove = null;
     this._moveTimer = null;
+    this._cachedBox = null;
+    this._cachedBoxVW = 0;
+    this._cachedBoxVH = 0;
+    this._resizeObserver = null;
     this.pressedKeys = new Set();
     this.pressedButtons = new Set();
     this._abort = new AbortController();
     this._bind();
+  }
+
+  _invalidateBoxCache() {
+    this._cachedBox = null;
+  }
+
+  _getNormCoordsCached(clientX, clientY) {
+    const v = this.video;
+    if (!v) return null;
+    const vw = v.videoWidth || 0;
+    const vh = v.videoHeight || 0;
+    let box;
+    if (vw === 0 || vh === 0) {
+      box = getVideoDrawBox(v, this._fallbackSize());
+    } else {
+      if (!this._cachedBox || this._cachedBoxVW !== vw || this._cachedBoxVH !== vh) {
+        this._cachedBox = getVideoDrawBox(v, this._fallbackSize());
+        this._cachedBoxVW = vw;
+        this._cachedBoxVH = vh;
+      }
+      box = this._cachedBox;
+    }
+    if (!box || box.width === 0 || box.height === 0) return null;
+    const x = (clientX - box.left) / box.width;
+    const y = (clientY - box.top) / box.height;
+    return {
+      x: Math.max(0, Math.min(1, x)),
+      y: Math.max(0, Math.min(1, y)),
+    };
   }
 
   _fallbackSize() {
@@ -160,6 +193,17 @@ export class PCInputController {
     const v = this.video;
     const sig = { signal: this._abort.signal };
 
+    const invalidateBox = () => this._invalidateBoxCache();
+    window.addEventListener('resize', invalidateBox, sig);
+    window.addEventListener('scroll', invalidateBox, { passive: true, capture: true, signal: this._abort.signal });
+    document.addEventListener('fullscreenchange', invalidateBox, sig);
+    v.addEventListener('loadedmetadata', invalidateBox, sig);
+    v.addEventListener('resize', invalidateBox, sig);
+    if (typeof ResizeObserver !== 'undefined') {
+      this._resizeObserver = new ResizeObserver(invalidateBox);
+      this._resizeObserver.observe(v);
+    }
+
     if (!this.disableMouse) {
       window.addEventListener('touchstart', () => {
         this.lastTouchTs = performance.now();
@@ -171,7 +215,8 @@ export class PCInputController {
 
       v.addEventListener('mouseenter', (e) => {
         if (!this._canSendInput() || this._isSyntheticMouse() || this.pointerLocked) return;
-        const pt = getVideoNormCoords(v, e.clientX, e.clientY, this._fallbackSize());
+        this._invalidateBoxCache();
+        const pt = this._getNormCoordsCached(e.clientX, e.clientY);
         if (pt) {
           this._clearPendingMove();
           this.lastMoveTs = performance.now();
@@ -186,7 +231,7 @@ export class PCInputController {
           this.client.sendMouseRel(e.movementX, e.movementY);
           return;
         }
-        const pt = getVideoNormCoords(v, e.clientX, e.clientY, this._fallbackSize());
+        const pt = this._getNormCoordsCached(e.clientX, e.clientY);
         if (!pt) return;
         const now = performance.now();
         if (now - this.lastMoveTs < 8) {
@@ -207,7 +252,7 @@ export class PCInputController {
           this.client.sendMouseBtn(e.button, true);
           return;
         }
-        const pt = getVideoNormCoords(v, e.clientX, e.clientY, this._fallbackSize());
+        const pt = this._getNormCoordsCached(e.clientX, e.clientY);
         this.client.sendMouseBtn(e.button, true, pt?.x, pt?.y);
       }, sig);
 
@@ -220,7 +265,7 @@ export class PCInputController {
           this.client.sendMouseBtn(e.button, false);
           return;
         }
-        const pt = getVideoNormCoords(v, e.clientX, e.clientY, this._fallbackSize());
+        const pt = this._getNormCoordsCached(e.clientX, e.clientY);
         this.client.sendMouseBtn(e.button, false, pt?.x, pt?.y);
       }, sig);
 
@@ -298,6 +343,11 @@ export class PCInputController {
 
   destroy() {
     this.releaseAll();
+    if (this._resizeObserver) {
+      this._resizeObserver.disconnect();
+      this._resizeObserver = null;
+    }
+    this._cachedBox = null;
     this._abort.abort();
   }
 

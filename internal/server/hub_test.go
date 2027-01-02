@@ -755,3 +755,102 @@ func TestDeviceListRefreshAndMACHostDeduplication(t *testing.T) {
 		t.Fatalf("unexpected refreshed devices: %+v", refreshed.Devices)
 	}
 }
+
+func TestBroadcastDevicesPreparedAndNonBlocking(t *testing.T) {
+	hub := NewHub(Config{Password: "secret123"})
+	ts := httptest.NewServer(http.HandlerFunc(hub.ServeWS))
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	dialClient := func() *websocket.Conn {
+		c, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+		if err != nil {
+			t.Fatalf("dial client: %v", err)
+		}
+		_ = c.WriteJSON(proto.SignalMsg{Type: proto.MsgAuth, Token: "secret123", Role: proto.RoleClient})
+		var okMsg proto.SignalMsg
+		if err := c.ReadJSON(&okMsg); err != nil || okMsg.Type != proto.MsgAuthOK {
+			t.Fatalf("client auth failed: err=%v msg=%+v", err, okMsg)
+		}
+		// Drain initial device_list.
+		var initList proto.SignalMsg
+		if err := c.ReadJSON(&initList); err != nil || initList.Type != proto.MsgDeviceList {
+			t.Fatalf("expected initial device_list, got err=%v msg=%+v", err, initList)
+		}
+		return c
+	}
+
+	c1 := dialClient()
+	defer c1.Close()
+
+	// Grab c1's server-side peer before connecting c2 so we know which socket is blocked.
+	hub.mu.RLock()
+	var blocked *peer
+	for _, p := range hub.clients {
+		blocked = p
+		break
+	}
+	hub.mu.RUnlock()
+	if blocked == nil {
+		t.Fatalf("expected connected client peer for c1")
+	}
+
+	c2 := dialClient()
+	defer c2.Close()
+
+	// Simulate a slow/blocked peer holding writeMu while broadcastDevices runs.
+	blocked.writeMu.Lock()
+	released := false
+	defer func() {
+		if !released {
+			blocked.writeMu.Unlock()
+		}
+	}()
+
+	// Register a host; broadcastDevices must return immediately and deliver to c2.
+	hostConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial host: %v", err)
+	}
+	defer hostConn.Close()
+	_ = hostConn.WriteJSON(proto.SignalMsg{Type: proto.MsgAuth, Token: "secret123", Role: proto.RoleHost})
+	var hAuth proto.SignalMsg
+	if err := hostConn.ReadJSON(&hAuth); err != nil || hAuth.Type != proto.MsgAuthOK {
+		t.Fatalf("host auth failed: err=%v msg=%+v", err, hAuth)
+	}
+	_ = hostConn.WriteJSON(proto.SignalMsg{
+		Type:       proto.MsgHostRegister,
+		DeviceName: "FastPC",
+		Width:      1920,
+		Height:     1080,
+	})
+
+	_ = c2.SetReadDeadline(time.Now().Add(time.Second))
+	var got proto.SignalMsg
+	if err := c2.ReadJSON(&got); err != nil {
+		t.Fatalf("unblocked client should receive broadcast despite slow peer: %v", err)
+	}
+	if got.Type != proto.MsgDeviceList || len(got.Devices) != 1 || got.Devices[0].DeviceName != "FastPC" {
+		t.Fatalf("unexpected broadcast payload: %+v", got)
+	}
+
+	// Verify sendPreparedSeq drops stale sequence numbers without writing to the socket.
+	blocked.writeMu.Unlock()
+	released = true
+	stalePM, err := websocket.NewPreparedMessage(websocket.TextMessage, []byte(`{"type":"device_list","devices":[]}`))
+	if err != nil {
+		t.Fatalf("NewPreparedMessage: %v", err)
+	}
+	blocked.writeMu.Lock()
+	blocked.lastBroadcastSeq = 100
+	blocked.writeMu.Unlock()
+	if err := blocked.sendPreparedSeq(50, stalePM, time.Second); err != nil {
+		t.Fatalf("expected stale sendPreparedSeq to return nil, got %v", err)
+	}
+	blocked.writeMu.Lock()
+	if blocked.lastBroadcastSeq != 100 {
+		blocked.writeMu.Unlock()
+		t.Fatalf("expected lastBroadcastSeq to stay 100, got %d", blocked.lastBroadcastSeq)
+	}
+	blocked.writeMu.Unlock()
+}

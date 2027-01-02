@@ -2,6 +2,7 @@
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <stdint.h>
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -41,6 +42,17 @@ public:
     int NV12Size() const { return static_cast<int>(nv12_.size()); }
     bool UsingGDI() const { return use_gdi_ || temp_gdi_fallback_; }
     bool UsingVideoProcessor() const { return use_vp_ && !temp_gdi_fallback_; }
+
+    ID3D11Device* D3D11Device() const { return device_; }
+    bool CanZeroCopy() const {
+        return !use_gdi_ && !temp_gdi_fallback_ && use_vp_ &&
+               device_ != nullptr && vp_out_tex_[0] != nullptr;
+    }
+    void SetZeroCopyMode(bool enabled) { zero_copy_mode_ = enabled; }
+    bool ZeroCopyMode() const { return zero_copy_mode_; }
+    bool HasGPUFrame() const { return has_gpu_frame_ && last_gpu_tex_ != nullptr; }
+    ID3D11Texture2D* LastGPUTexture() const { return last_gpu_tex_; }
+    bool ReadbackLastGPUTextureToNV12();
 
     // Captures a frame into the internal NV12 buffer.
     // Returns:
@@ -88,6 +100,8 @@ private:
     bool use_vp_ = false;
     bool temp_gdi_fallback_ = false;
     int dxgi_retry_ticks_ = 0;
+    std::chrono::steady_clock::time_point last_desk_sync_{};
+    bool has_desk_sync_ = false;
     std::wstring current_desktop_name_;
 
     // D3D11 / DXGI
@@ -97,14 +111,19 @@ private:
     ID3D11Texture2D* staging_ = nullptr;
 
     // D3D11 Video Processor (GPU scaling + BGRA -> NV12)
+    static constexpr int kVPOutRingSize = 3;
     ID3D11VideoDevice* video_device_ = nullptr;
     ID3D11VideoContext* video_context_ = nullptr;
     ID3D11VideoProcessorEnumerator* vp_enum_ = nullptr;
     ID3D11VideoProcessor* vp_ = nullptr;
     ID3D11Texture2D* vp_in_tex_ = nullptr;
     ID3D11VideoProcessorInputView* vp_in_view_ = nullptr;
-    ID3D11Texture2D* vp_out_tex_ = nullptr;
-    ID3D11VideoProcessorOutputView* vp_out_view_ = nullptr;
+    ID3D11Texture2D* vp_out_tex_[kVPOutRingSize] = {};
+    ID3D11VideoProcessorOutputView* vp_out_view_[kVPOutRingSize] = {};
+    int vp_ring_idx_ = 0;
+    ID3D11Texture2D* last_gpu_tex_ = nullptr;
+    bool has_gpu_frame_ = false;
+    bool zero_copy_mode_ = false;
     ID3D11Texture2D* nv12_staging_ = nullptr;
 
     // GDI fallback
@@ -115,4 +134,7 @@ private:
     void* dib_bits_ = nullptr;
 
     std::vector<uint8_t> nv12_;
+    std::vector<int> scale_x_lut_;
+    int scale_lut_sw_ = 0;
+    int scale_lut_dw_ = 0;
 };

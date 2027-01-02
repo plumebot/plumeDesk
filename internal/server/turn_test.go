@@ -106,6 +106,19 @@ func TestScopedRelaySSRFAndLoopbackRelayToRelay(t *testing.T) {
 		t.Fatalf("expected src addr rewritten to %s:%d, got %v", relayIP, udpA.Port, srcAddr)
 	}
 
+	// Second packet reuses the exact same cached read-only *net.UDPAddr pointer.
+	if n, err := connA.WriteTo(payload, &net.UDPAddr{IP: relayIP, Port: udpB.Port}); err != nil || n != len(payload) {
+		t.Fatalf("second relay-to-relay WriteTo failed: n=%d err=%v", n, err)
+	}
+	_ = connB.SetReadDeadline(time.Now().Add(time.Second))
+	_, srcAddr2, err := connB.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("connB second ReadFrom failed: %v", err)
+	}
+	if srcAddr2 != srcAddr {
+		t.Fatalf("expected cached relay address pointer reuse, got %p vs %p", srcAddr2, srcAddr)
+	}
+
 	// Closing connB removes its port from the active registry; subsequent writes must be blocked.
 	if err := connB.Close(); err != nil {
 		t.Fatalf("connB Close failed: %v", err)

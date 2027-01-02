@@ -84,7 +84,9 @@ export class PhysicalGamepadController {
           name: ev.gamepad.id,
         });
       }
-      this._ensureLoop();
+      if (this.enabled) {
+        this._ensureLoop();
+      }
     };
 
     this._onDisconnect = (ev) => {
@@ -100,20 +102,29 @@ export class PhysicalGamepadController {
         event: 'disconnected',
         name: ev.gamepad?.id || '',
       });
+      if (this.connectedNames.length === 0) {
+        this._stopLoop();
+      }
     };
 
     window.addEventListener('gamepadconnected', this._onConnect);
     window.addEventListener('gamepaddisconnected', this._onDisconnect);
     this._refreshConnected();
-    this._ensureLoop();
+    if (this.enabled && this.connectedNames.length > 0) {
+      this._ensureLoop();
+    }
   }
 
   setEnabled(enabled) {
     this.enabled = Boolean(enabled);
     if (!this.enabled) {
       this.resetAll();
+      this._stopLoop();
     } else {
-      this._ensureLoop();
+      this._refreshConnected();
+      if (this.connectedNames.length > 0) {
+        this._ensureLoop();
+      }
     }
   }
 
@@ -128,13 +139,25 @@ export class PhysicalGamepadController {
     this.connectedNames = names;
   }
 
+  _stopLoop() {
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+  }
+
   _ensureLoop() {
     if (this.rafId !== null) return;
     const tick = (now) => {
-      this.rafId = requestAnimationFrame(tick);
-      if (now - this.lastPollTime < POLL_INTERVAL_MS) return;
-      this.lastPollTime = now;
-      this._pollOnce();
+      this.rafId = null;
+      if (!this.enabled) return;
+      if (now - this.lastPollTime >= POLL_INTERVAL_MS) {
+        this.lastPollTime = now;
+        this._pollOnce();
+      }
+      if (this.enabled && (this.connectedNames.length > 0 || this.lastState.size > 0)) {
+        this.rafId = requestAnimationFrame(tick);
+      }
     };
     this.rafId = requestAnimationFrame(tick);
   }
@@ -197,6 +220,10 @@ export class PhysicalGamepadController {
         this._disconnectSlot(activeSlot);
       }
     }
+    if (seenSlots.size === 0 && this.lastState.size === 0) {
+      this.connectedNames = [];
+      this._stopLoop();
+    }
   }
 
   _disconnectSlot(slot) {
@@ -214,10 +241,7 @@ export class PhysicalGamepadController {
 
   destroy() {
     this.resetAll();
-    if (this.rafId !== null) {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
-    }
+    this._stopLoop();
     window.removeEventListener('gamepadconnected', this._onConnect);
     window.removeEventListener('gamepaddisconnected', this._onDisconnect);
   }

@@ -124,7 +124,10 @@ bool AudioCapturer::Init(int bitrate_bps) {
     opus_encoder_ctl(encoder_, OPUS_SET_COMPLEXITY(5));
     opus_encoder_ctl(encoder_, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
 
-    fifo_.reserve(kMaxFifoFloats + kFrameFloats);
+    ring_.assign(kMaxFifoFloats + kFrameFloats, 0.0f);
+    ring_head_ = 0;
+    ring_count_ = 0;
+    frame_buf_.assign(kFrameFloats, 0.0f);
     return true;
 #endif
 }
@@ -141,7 +144,10 @@ void AudioCapturer::Shutdown() {
         enumerator_->Release();
         enumerator_ = nullptr;
     }
-    fifo_.clear();
+    ring_.clear();
+    ring_head_ = 0;
+    ring_count_ = 0;
+    frame_buf_.clear();
     device_name_.clear();
     silence_tail_ = 0;
 }
@@ -159,6 +165,11 @@ void AudioCapturer::CloseDevice() {
         client_->Release();
         client_ = nullptr;
     }
+    if (sample_event_) {
+        CloseHandle(static_cast<HANDLE>(sample_event_));
+        sample_event_ = nullptr;
+    }
+    use_event_ = false;
     if (mix_fmt_) {
         CoTaskMemFree(mix_fmt_);
         mix_fmt_ = nullptr;
@@ -225,18 +236,58 @@ bool AudioCapturer::OpenDefaultDevice() {
     desired.cbSize = 0;
 
     REFERENCE_TIME buffer_duration = 400000; // 40ms in 100ns units
-    DWORD flags = AUDCLNT_STREAMFLAGS_LOOPBACK |
-                  AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
-                  AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    DWORD auto_flags = AUDCLNT_STREAMFLAGS_LOOPBACK |
+                       AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                       AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    sample_event_ = ev;
+    use_event_ = false;
 
-    hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buffer_duration, 0, &desired, nullptr);
-    if (SUCCEEDED(hr)) {
-        src_rate_ = kTargetRate;
-        src_channels_ = kTargetChannels;
-        src_bits_ = 32;
-        src_is_float_ = true;
-    } else {
-        // Fallback: open with native device mix format and convert in software.
+    auto reactivate_client = [&]() -> bool {
+        if (client_) {
+            client_->Release();
+            client_ = nullptr;
+        }
+        HRESULT rhr = device_->Activate(kIID_IAudioClient, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client_));
+        return SUCCEEDED(rhr) && client_;
+    };
+
+    // 1. Try 48kHz stereo float with event callback.
+    hr = E_FAIL;
+    if (ev) {
+        hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                                 auto_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                 buffer_duration, 0, &desired, nullptr);
+        if (SUCCEEDED(hr)) {
+            if (SUCCEEDED(client_->SetEventHandle(ev))) {
+                use_event_ = true;
+                src_rate_ = kTargetRate;
+                src_channels_ = kTargetChannels;
+                src_bits_ = 32;
+                src_is_float_ = true;
+            } else {
+                if (!reactivate_client()) return false;
+                hr = E_FAIL;
+            }
+        } else {
+            if (!reactivate_client()) return false;
+            hr = E_FAIL;
+        }
+    }
+
+    // 2. Fallback: 48kHz stereo float without event callback.
+    if (FAILED(hr)) {
+        hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, auto_flags, buffer_duration, 0, &desired, nullptr);
+        if (SUCCEEDED(hr)) {
+            src_rate_ = kTargetRate;
+            src_channels_ = kTargetChannels;
+            src_bits_ = 32;
+            src_is_float_ = true;
+        }
+    }
+
+    if (FAILED(hr)) {
+        // 3/4. Fallback: open with native device mix format (try event callback first).
         hr = client_->GetMixFormat(&mix_fmt_);
         if (FAILED(hr) || !mix_fmt_) {
             std::fprintf(stderr, "[audio] GetMixFormat failed: 0x%08lx\n", static_cast<unsigned long>(hr));
@@ -248,12 +299,31 @@ bool AudioCapturer::OpenDefaultDevice() {
                          static_cast<unsigned>(mix_fmt_->nSamplesPerSec));
             return false;
         }
-        hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-                                 buffer_duration, 0, mix_fmt_, nullptr);
+        hr = E_FAIL;
+        if (ev) {
+            hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                                     AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                     buffer_duration, 0, mix_fmt_, nullptr);
+            if (SUCCEEDED(hr)) {
+                if (SUCCEEDED(client_->SetEventHandle(ev))) {
+                    use_event_ = true;
+                } else {
+                    if (!reactivate_client()) return false;
+                    hr = E_FAIL;
+                }
+            } else {
+                if (!reactivate_client()) return false;
+                hr = E_FAIL;
+            }
+        }
         if (FAILED(hr)) {
-            std::fprintf(stderr, "[audio] IAudioClient::Initialize(fallback) failed: 0x%08lx\n",
-                         static_cast<unsigned long>(hr));
-            return false;
+            hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+                                     buffer_duration, 0, mix_fmt_, nullptr);
+            if (FAILED(hr)) {
+                std::fprintf(stderr, "[audio] IAudioClient::Initialize(fallback) failed: 0x%08lx\n",
+                             static_cast<unsigned long>(hr));
+                return false;
+            }
         }
     }
 
@@ -274,6 +344,43 @@ bool AudioCapturer::OpenDefaultDevice() {
     return true;
 }
 
+void AudioCapturer::RingPush(float l, float r) {
+    const size_t cap = ring_.size();
+    if (cap < 2) return;
+    if (ring_count_ + 2 > cap) {
+        RingDropFront(ring_count_ + 2 - cap);
+    }
+    size_t tail = ring_head_ + ring_count_;
+    if (tail >= cap) tail -= cap;
+    ring_[tail] = l;
+    size_t tail1 = tail + 1;
+    if (tail1 >= cap) tail1 = 0;
+    ring_[tail1] = r;
+    ring_count_ += 2;
+}
+
+void AudioCapturer::RingDropFront(size_t count) {
+    const size_t cap = ring_.size();
+    if (cap == 0) return;
+    if (count >= ring_count_) {
+        ring_head_ = 0;
+        ring_count_ = 0;
+        return;
+    }
+    ring_head_ = (ring_head_ + count) % cap;
+    ring_count_ -= count;
+}
+
+void AudioCapturer::RingCopyOut(float* dst, size_t count) const {
+    const size_t cap = ring_.size();
+    if (cap == 0 || count == 0) return;
+    size_t first = std::min(count, cap - ring_head_);
+    std::memcpy(dst, ring_.data() + ring_head_, first * sizeof(float));
+    if (first < count) {
+        std::memcpy(dst + first, ring_.data(), (count - first) * sizeof(float));
+    }
+}
+
 void AudioCapturer::PushStereoFloat(float l, float r) {
     if (l > 1.0f) l = 1.0f;
     else if (l < -1.0f) l = -1.0f;
@@ -281,8 +388,7 @@ void AudioCapturer::PushStereoFloat(float l, float r) {
     else if (r < -1.0f) r = -1.0f;
 
     if (src_rate_ == kTargetRate) {
-        fifo_.push_back(l);
-        fifo_.push_back(r);
+        RingPush(l, r);
         return;
     }
 
@@ -296,8 +402,7 @@ void AudioCapturer::PushStereoFloat(float l, float r) {
     const double step = static_cast<double>(src_rate_) / static_cast<double>(kTargetRate);
     while (resample_pos_ < 1.0) {
         float t = static_cast<float>(resample_pos_);
-        fifo_.push_back(prev_l_ + (l - prev_l_) * t);
-        fifo_.push_back(prev_r_ + (r - prev_r_) * t);
+        RingPush(prev_l_ + (l - prev_l_) * t, prev_r_ + (r - prev_r_) * t);
         resample_pos_ += step;
     }
     resample_pos_ -= 1.0;
@@ -334,10 +439,10 @@ void AudioCapturer::AppendConvertedFrame(const uint8_t* data, uint32_t frames, b
     }
 
     // Drop oldest frames if FIFO grows beyond 100ms to prevent latency drift.
-    if (fifo_.size() > kMaxFifoFloats) {
-        size_t excess = fifo_.size() - kMaxFifoFloats;
+    if (ring_count_ > kMaxFifoFloats) {
+        size_t excess = ring_count_ - kMaxFifoFloats;
         excess = (excess / kTargetChannels) * kTargetChannels;
-        fifo_.erase(fifo_.begin(), fifo_.begin() + static_cast<std::ptrdiff_t>(excess));
+        RingDropFront(excess);
     }
 }
 
@@ -389,25 +494,34 @@ int AudioCapturer::NextPacket(uint8_t* out_buf, int max_len, int* out_duration_m
     }
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
-    while (fifo_.size() < kFrameFloats) {
+    while (ring_count_ < kFrameFloats) {
         DrainDeviceSamples();
-        if (fifo_.size() >= kFrameFloats) break;
-        if (std::chrono::steady_clock::now() >= deadline) {
+        if (ring_count_ >= kFrameFloats) break;
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
             return 0;
         }
-        Sleep(1);
+        if (use_event_ && sample_event_) {
+            DWORD wait_ms = static_cast<DWORD>(std::max<int64_t>(
+                1, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
+            WaitForSingleObject(static_cast<HANDLE>(sample_event_), wait_ms);
+        } else {
+            Sleep(1);
+        }
     }
+
+    RingCopyOut(frame_buf_.data(), kFrameFloats);
+    RingDropFront(kFrameFloats);
 
     // Check if frame is essentially silent so we send 0 kbps during idle.
     float peak = 0.0f;
     for (size_t i = 0; i < kFrameFloats; ++i) {
-        float a = std::fabs(fifo_[i]);
+        float a = std::fabs(frame_buf_[i]);
         if (a > peak) peak = a;
     }
     bool is_silent = (peak < 1e-5f);
 
     if (is_silent && silence_tail_ <= 0) {
-        fifo_.erase(fifo_.begin(), fifo_.begin() + static_cast<std::ptrdiff_t>(kFrameFloats));
         return 0;
     }
 
@@ -417,8 +531,7 @@ int AudioCapturer::NextPacket(uint8_t* out_buf, int max_len, int* out_duration_m
         silence_tail_ = 5; // send 5 zero frames after active audio to drain smoothly
     }
 
-    opus_int32 n = opus_encode_float(encoder_, fifo_.data(), kFrameSamples, out_buf, max_len);
-    fifo_.erase(fifo_.begin(), fifo_.begin() + static_cast<std::ptrdiff_t>(kFrameFloats));
+    opus_int32 n = opus_encode_float(encoder_, frame_buf_.data(), kFrameSamples, out_buf, max_len);
     if (n == OPUS_BUFFER_TOO_SMALL) {
         return -2;
     }

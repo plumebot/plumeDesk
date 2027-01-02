@@ -45,6 +45,10 @@ export class TouchInputController {
     this._pendingRemoteCursor = null;
     this._remoteSyncTimer = null;
     this._resizeObserver = null;
+    this._cachedDrawBox = null;
+    this._cachedDrawVW = 0;
+    this._cachedDrawVH = 0;
+    this._cachedOverlayRect = null;
 
     // Viewport transform state
     this.zoom = 1;
@@ -105,10 +109,34 @@ export class TouchInputController {
     return this.getFallbackSize ? this.getFallbackSize() : null;
   }
 
+  _invalidateLayoutCache() {
+    this._cachedDrawBox = null;
+    this._cachedOverlayRect = null;
+  }
+
+  _getDrawBoxCached() {
+    const v = this.video;
+    if (!v) return null;
+    const vw = v.videoWidth || 0;
+    const vh = v.videoHeight || 0;
+    if (vw === 0 || vh === 0) {
+      return getVideoDrawBox(v, this._fallbackSize());
+    }
+    if (!this._cachedDrawBox || this._cachedDrawVW !== vw || this._cachedDrawVH !== vh) {
+      this._cachedDrawBox = getVideoDrawBox(v, this._fallbackSize());
+      this._cachedDrawVW = vw;
+      this._cachedDrawVH = vh;
+    }
+    return this._cachedDrawBox;
+  }
+
   _clientToOverlay(pt) {
     if (!pt) return null;
-    const container = this.cursorEl?.parentElement || this.cursorEl?.offsetParent;
-    const parentRect = container?.getBoundingClientRect?.();
+    if (!this._cachedOverlayRect) {
+      const container = this.cursorEl?.parentElement || this.cursorEl?.offsetParent;
+      this._cachedOverlayRect = container?.getBoundingClientRect?.() || null;
+    }
+    const parentRect = this._cachedOverlayRect;
     if (!parentRect) return pt;
     return {
       x: pt.x - parentRect.left,
@@ -168,9 +196,13 @@ export class TouchInputController {
     this.zoom = Number(z.toFixed(3));
     this.panX = Math.round(clamped.panX * 10) / 10;
     this.panY = Math.round(clamped.panY * 10) / 10;
+    this._invalidateLayoutCache();
     this._notifyViewport();
     this.syncCursorPosition();
-    requestAnimationFrame(() => this.syncCursorPosition());
+    requestAnimationFrame(() => {
+      this._invalidateLayoutCache();
+      this.syncCursorPosition();
+    });
   }
 
   panBy(dx, dy) {
@@ -272,7 +304,9 @@ export class TouchInputController {
   }
 
   applyRemoteCursor(shape, normX, normY) {
-    this.setCursorShape(shape);
+    if (typeof shape === 'string' && shape.length > 0) {
+      this.setCursorShape(shape);
+    }
     if (typeof normX !== 'number' || typeof normY !== 'number') return;
     const x = clamp(normX, 0, 1);
     const y = clamp(normY, 0, 1);
@@ -345,7 +379,7 @@ export class TouchInputController {
   }
 
   moveCursorByDelta(dx, dy, sensOverride) {
-    const box = getVideoDrawBox(this.video, this._fallbackSize());
+    const box = this._getDrawBoxCached();
     const w = box?.width || window.innerWidth;
     const h = box?.height || window.innerHeight;
     const sens = sensOverride ?? this.sensitivity;
@@ -356,10 +390,16 @@ export class TouchInputController {
 
   syncCursorPosition() {
     if (!this.cursorEl || !this.video) return;
-    const pt = this._clientToOverlay(videoNormToClient(this.video, this.normX, this.normY, this._fallbackSize()));
+    const box = this._getDrawBoxCached();
+    if (!box) return;
+    const nx = Math.max(0, Math.min(1, this.normX));
+    const ny = Math.max(0, Math.min(1, this.normY));
+    const pt = this._clientToOverlay({
+      x: box.left + nx * box.width,
+      y: box.top + ny * box.height,
+    });
     if (!pt) return;
-    this.cursorEl.style.left = `${pt.x}px`;
-    this.cursorEl.style.top = `${pt.y}px`;
+    this.cursorEl.style.transform = `translate3d(${pt.x}px, ${pt.y}px, 0)`;
   }
 
   _cursorClientFeedback(kind) {
@@ -458,13 +498,17 @@ export class TouchInputController {
     const target = this.touchTarget;
     const sig = { passive: false, signal: this._abort.signal };
 
-    window.addEventListener('resize', () => this.syncCursorPosition(), { signal: this._abort.signal });
-    this.video?.addEventListener('loadedmetadata', () => this.syncCursorPosition(), { signal: this._abort.signal });
-    this.video?.addEventListener('loadeddata', () => this.syncCursorPosition(), { signal: this._abort.signal });
-    this.video?.addEventListener('playing', () => this.syncCursorPosition(), { signal: this._abort.signal });
-    this.video?.addEventListener('resize', () => this.syncCursorPosition(), { signal: this._abort.signal });
+    const onLayoutChange = () => {
+      this._invalidateLayoutCache();
+      this.syncCursorPosition();
+    };
+    window.addEventListener('resize', onLayoutChange, { signal: this._abort.signal });
+    this.video?.addEventListener('loadedmetadata', onLayoutChange, { signal: this._abort.signal });
+    this.video?.addEventListener('loadeddata', onLayoutChange, { signal: this._abort.signal });
+    this.video?.addEventListener('playing', onLayoutChange, { signal: this._abort.signal });
+    this.video?.addEventListener('resize', onLayoutChange, { signal: this._abort.signal });
     if (typeof ResizeObserver !== 'undefined') {
-      this._resizeObserver = new ResizeObserver(() => this.syncCursorPosition());
+      this._resizeObserver = new ResizeObserver(onLayoutChange);
       if (this.touchTarget) this._resizeObserver.observe(this.touchTarget);
       if (this.video) this._resizeObserver.observe(this.video);
     }

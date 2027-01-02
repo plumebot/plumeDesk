@@ -5,6 +5,7 @@ package host
 import (
 	"math"
 	"testing"
+	"time"
 )
 
 func absInt(v int) int {
@@ -188,5 +189,58 @@ func TestResolveASCIIKeystroke(t *testing.T) {
 					tc.r, uint16(tc.vkScan), tc.capsOn, vk, shift, ok, tc.wantVK, tc.wantShift, tc.wantOK)
 			}
 		})
+	}
+}
+
+func TestInputInjectorVirtualScreenCache(t *testing.T) {
+	now := time.Unix(1000, 0)
+	calls := 0
+	vw, vh, sysMons := 1920, 1080, 1
+
+	inj := NewInputInjector()
+	inj.nowFn = func() time.Time { return now }
+	inj.virtualScreenFn = func() (int, int, int, int, int) {
+		calls++
+		return 0, 0, vw, vh, sysMons
+	}
+
+	// First call populates cache.
+	inj.SetMonitorRect(0, 0, 1920, 1080, 1)
+	if calls != 1 {
+		t.Fatalf("expected 1 virtual screen query after SetMonitorRect, got %d", calls)
+	}
+
+	// Repeated queries inside TTL must reuse cached values.
+	for i := 0; i < 10; i++ {
+		now = now.Add(100 * time.Millisecond)
+		if _, _, inside := inj.ScreenToMonitorNorm(500, 500); !inside {
+			t.Fatalf("expected point inside monitor")
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("expected cache hit within TTL, got %d calls", calls)
+	}
+
+	// SetMonitorRect forces immediate refresh.
+	vw, vh, sysMons = 3840, 1080, 2
+	inj.SetMonitorRect(1920, 0, 1920, 1080, 2)
+	if calls != 2 {
+		t.Fatalf("expected immediate refresh on SetMonitorRect, got %d calls", calls)
+	}
+	if _, _, inside := inj.ScreenToMonitorNorm(2000, 500); !inside {
+		t.Fatalf("expected point inside second monitor after refresh")
+	}
+	if calls != 2 {
+		t.Fatalf("expected no extra query right after SetMonitorRect, got %d calls", calls)
+	}
+
+	// Advancing past TTL triggers refresh automatically.
+	now = now.Add(virtualScreenCacheTTL)
+	vw = 4480
+	if _, _, inside := inj.ScreenToMonitorNorm(2000, 500); !inside {
+		t.Fatalf("expected point inside monitor after TTL refresh")
+	}
+	if calls != 3 {
+		t.Fatalf("expected refresh after TTL expiry, got %d calls", calls)
 	}
 }

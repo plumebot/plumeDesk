@@ -36,6 +36,9 @@ private:
     void DrainDeviceSamples();
     void AppendConvertedFrame(const uint8_t* data, uint32_t frames, bool silent);
     void PushStereoFloat(float l, float r);
+    void RingPush(float l, float r);
+    void RingDropFront(size_t count);
+    void RingCopyOut(float* dst, size_t count) const;
 
     int bitrate_bps_ = 96000;
     std::string device_name_;
@@ -45,6 +48,8 @@ private:
     IAudioClient* client_ = nullptr;
     IAudioCaptureClient* capture_ = nullptr;
     tWAVEFORMATEX* mix_fmt_ = nullptr;
+    void* sample_event_ = nullptr; // HANDLE
+    bool use_event_ = false;
 
     uint32_t src_rate_ = 48000;
     uint16_t src_channels_ = 2;
@@ -58,8 +63,11 @@ private:
     float prev_r_ = 0.0f;
     bool has_prev_ = false;
 
-    // Interleaved 48kHz stereo float FIFO
-    std::vector<float> fifo_;
+    // Interleaved 48kHz stereo float ring buffer (zero memmove)
+    std::vector<float> ring_;
+    size_t ring_head_ = 0;
+    size_t ring_count_ = 0;
+    std::vector<float> frame_buf_;
     int silence_tail_ = 0;
 
     OpusEncoder* encoder_ = nullptr;

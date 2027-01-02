@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -77,7 +78,9 @@ func main() {
 	monitor := flag.Int("monitor", 0, "Monitor index to capture (0=primary)")
 	worker := flag.Bool("worker", false, "Internal flag: running as session worker spawned by Windows Service")
 	insecure := flag.Bool("insecure", false, "Skip TLS verification (for self-signed LAN certs)")
-	testCapture := flag.Bool("test-capture", false, "Capture and encode 3 frames locally, print stats, and exit")
+	testCapture := flag.Bool("test-capture", false, "Capture and encode frames locally, print stats, and exit")
+	testFrames := flag.Int("test-frames", 3, "Number of frames to capture in -test-capture mode")
+	framesAlias := flag.Int("frames", 0, "Alias for -test-frames in -test-capture mode")
 	testAudio := flag.Bool("test-audio", false, "Initialize WASAPI loopback + Opus encoder, probe 1s of audio, and exit")
 	testGamepad := flag.Bool("test-gamepad", false, "Probe ViGEmBus virtual Xbox 360 gamepad driver and exit")
 	flag.Parse()
@@ -192,7 +195,11 @@ func main() {
 		for _, m := range capturer.Monitors() {
 			log.Printf("[test-capture] monitor %d: %q %dx%d primary=%v", m.Index, m.Name, m.Width, m.Height, m.IsPrimary)
 		}
-		runCaptureSmokeTest(capturer, info.Codec == host.CodecH265)
+		nf := *testFrames
+		if *framesAlias > 0 {
+			nf = *framesAlias
+		}
+		runCaptureSmokeTest(capturer, info.Encoder, info.Codec == host.CodecH265, nf)
 		return
 	}
 
@@ -290,18 +297,56 @@ func runGamepadSmokeTest() {
 	log.Printf("[test-gamepad] ok: plug -> neutral report -> unplug succeeded")
 }
 
-func runCaptureSmokeTest(capturer *host.Capturer, isHEVC bool) {
+func summarizeMs(samples []float64) (avg, p50, p95, p99 float64) {
+	if len(samples) == 0 {
+		return 0, 0, 0, 0
+	}
+	cp := make([]float64, len(samples))
+	copy(cp, samples)
+	sort.Float64s(cp)
+	var sum float64
+	for _, v := range cp {
+		sum += v
+	}
+	pct := func(p float64) float64 {
+		idx := int(p * float64(len(cp)-1))
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= len(cp) {
+			idx = len(cp) - 1
+		}
+		return cp[idx]
+	}
+	return sum / float64(len(cp)), pct(0.50), pct(0.95), pct(0.99)
+}
+
+func runCaptureSmokeTest(capturer *host.Capturer, encoderLabel string, isHEVC bool, targetFrames int) {
+	if targetFrames < 1 {
+		targetFrames = 3
+	}
 	buf := make([]byte, 2*1024*1024)
 	got := 0
-	deadline := time.Now().Add(8 * time.Second)
+	var totalBytes int64
+	latMs := make([]float64, 0, targetFrames)
+	capMs := make([]float64, 0, targetFrames)
+	encMs := make([]float64, 0, targetFrames)
+	maxWait := time.Duration(targetFrames)*200*time.Millisecond + 8*time.Second
+	if maxWait > 60*time.Second {
+		maxWait = 60 * time.Second
+	}
+	benchStart := time.Now()
+	deadline := benchStart.Add(maxWait)
 	capturer.RequestIDR()
 
 	codecLabel := proto.CodecH264
 	if isHEVC {
 		codecLabel = proto.CodecH265
 	}
-	for got < 3 && time.Now().Before(deadline) {
+	for got < targetFrames && time.Now().Before(deadline) {
+		t0 := time.Now()
 		n, key, err := capturer.NextFrame(buf, 500)
+		dt := time.Since(t0)
 		if err != nil {
 			log.Fatalf("[test-capture] NextFrame error: %v", err)
 		}
@@ -309,12 +354,35 @@ func runCaptureSmokeTest(capturer *host.Capturer, isHEVC bool) {
 			continue
 		}
 		got++
-		hasSC := hasAnnexBStartCode(buf[:n])
-		nalTypes := listNALTypes(buf[:n], isHEVC)
-		fmt.Printf("frame %d (%s): %d bytes, keyframe=%v, annexb=%v, nals=%v\n", got, codecLabel, n, key, hasSC, nalTypes)
+		totalBytes += int64(n)
+		ms := float64(dt.Microseconds()) / 1000.0
+		latMs = append(latMs, ms)
+		if cUs, eUs, ok := capturer.LastTimings(); ok {
+			capMs = append(capMs, float64(cUs)/1000.0)
+			encMs = append(encMs, float64(eUs)/1000.0)
+		}
+		if targetFrames <= 10 {
+			hasSC := hasAnnexBStartCode(buf[:n])
+			nalTypes := listNALTypes(buf[:n], isHEVC)
+			fmt.Printf("frame %d (%s): %d bytes, %.2f ms, keyframe=%v, annexb=%v, nals=%v\n", got, codecLabel, n, ms, key, hasSC, nalTypes)
+		}
 	}
 	if got == 0 {
 		log.Fatalf("[test-capture] failed: 0 frames produced")
+	}
+	if targetFrames > 3 && len(latMs) > 0 {
+		elapsed := time.Since(benchStart).Seconds()
+		avg, p50, p95, p99 := summarizeMs(latMs)
+		avgKB := float64(totalBytes) / float64(got) / 1024.0
+		fps := float64(got) / elapsed
+		fmt.Printf("summary (%s | %s): frames=%d total_avg=%.2fms p50=%.2fms p95=%.2fms p99=%.2fms avg_size=%.1fKB fps=%.1f\n",
+			codecLabel, encoderLabel, got, avg, p50, p95, p99, avgKB, fps)
+		if len(capMs) > 0 && len(encMs) > 0 {
+			cAvg, c50, c95, c99 := summarizeMs(capMs)
+			eAvg, e50, e95, e99 := summarizeMs(encMs)
+			fmt.Printf("breakdown: capture_ms avg=%.2f p50=%.2f p95=%.2f p99=%.2f | encode_ms avg=%.2f p50=%.2f p95=%.2f p99=%.2f\n",
+				cAvg, c50, c95, c99, eAvg, e50, e95, e99)
+		}
 	}
 }
 

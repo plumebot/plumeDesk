@@ -4,6 +4,7 @@ const INPUT_MOUSE_ABS = 0x01;
 const INPUT_MOUSE_REL = 0x02;
 const INPUT_MOUSE_WHEEL = 0x03;
 const INPUT_GAMEPAD = 0x04;
+const INPUT_CURSOR_POS = 0x05;
 
 export function supportsWebRTCH265() {
   try {
@@ -68,6 +69,10 @@ export class PlumeClient {
     this._reconnectDelayMs = 1500;
     this._lastWSActivityTs = 0;
     this._refreshFallbackTimer = null;
+    this._mouseBuf = new ArrayBuffer(5);
+    this._mouseDV = new DataView(this._mouseBuf);
+    this._padBuf = new ArrayBuffer(14);
+    this._padDV = new DataView(this._padBuf);
   }
 
   connectWS(token, totp = '', opts = {}) {
@@ -408,6 +413,14 @@ export class PlumeClient {
     this.remoteStream = new MediaStream();
     pc.ontrack = (ev) => {
       if (this.pc !== pc) return;
+      if (ev.receiver) {
+        if ('playoutDelayHint' in ev.receiver) {
+          try { ev.receiver.playoutDelayHint = 0; } catch {}
+        }
+        if ('jitterBufferTarget' in ev.receiver) {
+          try { ev.receiver.jitterBufferTarget = 0; } catch {}
+        }
+      }
       if (ev.track.kind === 'video' || ev.track.kind === 'audio') {
         const exists = this.remoteStream.getTracks().some((t) => t.id === ev.track.id);
         if (!exists) {
@@ -423,6 +436,11 @@ export class PlumeClient {
       if (ch.label === 'input') {
         this.inputDC = ch;
         ch.binaryType = 'arraybuffer';
+        ch.onmessage = (m) => {
+          if (m.data instanceof ArrayBuffer) {
+            this._handleInputBinary(m.data);
+          }
+        };
       } else if (ch.label === 'ctrl') {
         this.ctrlDC = ch;
         ch.onopen = () => {
@@ -496,6 +514,16 @@ export class PlumeClient {
       session_id: this.sessionID,
       sdp: answer.sdp,
     });
+  }
+
+  _handleInputBinary(buf) {
+    if (buf.byteLength < 5) return;
+    const dv = new DataView(buf);
+    if (dv.getUint8(0) === INPUT_CURSOR_POS) {
+      const nx = Math.max(0, Math.min(1, dv.getUint16(1, true) / 65535));
+      const ny = Math.max(0, Math.min(1, dv.getUint16(3, true) / 65535));
+      this.h.onCursor?.(undefined, nx, ny);
+    }
   }
 
   _handleCtrl(msg) {
@@ -656,12 +684,11 @@ export class PlumeClient {
   }
 
   sendMouseAbs(xNorm, yNorm) {
-    const buf = new ArrayBuffer(5);
-    const dv = new DataView(buf);
+    const dv = this._mouseDV;
     dv.setUint8(0, INPUT_MOUSE_ABS);
     dv.setUint16(1, clampU16(Math.round(xNorm * 65535)), true);
     dv.setUint16(3, clampU16(Math.round(yNorm * 65535)), true);
-    this._sendInputBytes(buf);
+    this._sendInputBytes(this._mouseBuf);
   }
 
   sendMouseAbsReliable(xNorm, yNorm) {
@@ -673,21 +700,19 @@ export class PlumeClient {
   }
 
   sendMouseRel(dx, dy) {
-    const buf = new ArrayBuffer(5);
-    const dv = new DataView(buf);
+    const dv = this._mouseDV;
     dv.setUint8(0, INPUT_MOUSE_REL);
     dv.setInt16(1, clampI16(Math.round(dx)), true);
     dv.setInt16(3, clampI16(Math.round(dy)), true);
-    this._sendInputBytes(buf);
+    this._sendInputBytes(this._mouseBuf);
   }
 
   sendMouseWheel(dx, dy) {
-    const buf = new ArrayBuffer(5);
-    const dv = new DataView(buf);
+    const dv = this._mouseDV;
     dv.setUint8(0, INPUT_MOUSE_WHEEL);
     dv.setInt16(1, clampI16(Math.round(dx)), true);
     dv.setInt16(3, clampI16(Math.round(dy)), true);
-    this._sendInputBytes(buf);
+    this._sendInputBytes(this._mouseBuf);
   }
 
   sendMouseBtn(button, down, xNorm, yNorm) {
@@ -731,8 +756,7 @@ export class PlumeClient {
   }
 
   sendGamepadState(index, buttons, lt, rt, lx, ly, rx, ry) {
-    const buf = new ArrayBuffer(14);
-    const dv = new DataView(buf);
+    const dv = this._padDV;
     dv.setUint8(0, INPUT_GAMEPAD);
     dv.setUint8(1, Math.max(0, Math.min(3, index | 0)));
     dv.setUint16(2, buttons & 0xFFFF, true);
@@ -742,7 +766,7 @@ export class PlumeClient {
     dv.setInt16(8, clampI16(Math.round(ly)), true);
     dv.setInt16(10, clampI16(Math.round(rx)), true);
     dv.setInt16(12, clampI16(Math.round(ry)), true);
-    this._sendInputBytes(buf);
+    this._sendInputBytes(this._padBuf);
   }
 }
 

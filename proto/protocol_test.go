@@ -33,6 +33,15 @@ func TestInputPacketRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected wheel packet: %+v", p)
 	}
 
+	cur := EncodeCursorPos(22222, 44444)
+	p, err = DecodeInputPacket(cur[:])
+	if err != nil {
+		t.Fatalf("decode cursor pos failed: %v", err)
+	}
+	if p.Type != InputCursorPos || p.AbsX != 22222 || p.AbsY != 44444 {
+		t.Fatalf("unexpected cursor pos packet: %+v", p)
+	}
+
 	if _, err := DecodeInputPacket([]byte{0x01, 0x02}); err == nil {
 		t.Fatalf("expected error on short packet")
 	}

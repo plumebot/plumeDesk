@@ -580,8 +580,7 @@ onBeforeUnmount(() => {
   right: 0;
   bottom: 0;
   z-index: 35;
-  background: rgba(12, 12, 15, 0.94);
-  backdrop-filter: blur(8px);
+  background: rgba(12, 12, 15, 0.95);
   border-top: 1px solid rgba(255, 255, 255, 0.3);
   color: #f4f4f5;
   padding: 5px 6px calc(5px + env(safe-area-inset-bottom));

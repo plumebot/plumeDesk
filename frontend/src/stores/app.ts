@@ -134,7 +134,7 @@ const initTheme: ThemeMode =
 
 export const state = reactive({
   platform: detectPlatform(),
-  appVersion: '0.1.7',
+  appVersion: '0.1.8',
   theme: initTheme as ThemeMode,
   view: 'login' as ViewName,
   mainPane: 'devices' as MainPane,

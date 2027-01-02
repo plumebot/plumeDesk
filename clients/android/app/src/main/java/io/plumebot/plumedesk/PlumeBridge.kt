@@ -31,9 +31,14 @@ import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+
+private const val NATIVE_DOWNLOAD_BUFFER_BYTES = 256 * 1024
 
 private data class NativeDownloadSession(
     val id: String,
@@ -41,6 +46,11 @@ private data class NativeDownloadSession(
     val tempFile: File,
     val out: BufferedOutputStream,
     val digest: MessageDigest,
+    val executor: ExecutorService,
+    val inFlight: Semaphore = Semaphore(8),
+    val cancelled: AtomicBoolean = AtomicBoolean(false),
+    val failed: AtomicBoolean = AtomicBoolean(false),
+    val failError: AtomicReference<String?> = AtomicReference(null),
     var written: Long = 0L,
 )
 
@@ -544,12 +554,16 @@ class PlumeBridge(
             val tempFile = File(dir, "$id.part")
             if (tempFile.exists()) tempFile.delete()
             val cleanName = sanitizeFilename(filename)
+            val exec = Executors.newSingleThreadExecutor { runnable ->
+                Thread(runnable, "plume-dl-$id").apply { isDaemon = true }
+            }
             val sess = NativeDownloadSession(
                 id = id,
                 filename = cleanName,
                 tempFile = tempFile,
-                out = BufferedOutputStream(FileOutputStream(tempFile), 64 * 1024),
+                out = BufferedOutputStream(FileOutputStream(tempFile), NATIVE_DOWNLOAD_BUFFER_BYTES),
                 digest = MessageDigest.getInstance("SHA-256"),
+                executor = exec,
             )
             downloads[id] = sess
             true
@@ -561,12 +575,28 @@ class PlumeBridge(
     @JavascriptInterface
     fun writeFileChunk(id: String, base64Chunk: String): Boolean {
         val sess = downloads[id] ?: return false
+        if (sess.cancelled.get() || sess.failed.get()) return false
         return try {
             val bytes = Base64.decode(base64Chunk, Base64.DEFAULT)
-            synchronized(sess) {
-                sess.out.write(bytes)
-                sess.digest.update(bytes)
-                sess.written += bytes.size
+            if (sess.cancelled.get() || sess.failed.get()) return false
+            sess.inFlight.acquire()
+            if (sess.cancelled.get() || sess.failed.get()) {
+                sess.inFlight.release()
+                return false
+            }
+            sess.executor.execute {
+                try {
+                    if (!sess.cancelled.get() && !sess.failed.get()) {
+                        sess.out.write(bytes)
+                        sess.digest.update(bytes)
+                        sess.written += bytes.size
+                    }
+                } catch (e: Exception) {
+                    sess.failError.compareAndSet(null, e.message ?: "写入失败")
+                    sess.failed.set(true)
+                } finally {
+                    sess.inFlight.release()
+                }
             }
             true
         } catch (_: Exception) {
@@ -580,14 +610,31 @@ class PlumeBridge(
         val sess = downloads.remove(id)
             ?: return JSONObject().put("ok", false).put("error", "下载会话不存在").toString()
         return try {
+            sess.executor.shutdown()
+            val drained = sess.executor.awaitTermination(60, TimeUnit.SECONDS)
+            if (!drained) {
+                sess.cancelled.set(true)
+                sess.executor.shutdownNow()
+                try { sess.out.close() } catch (_: Exception) {}
+                try { sess.tempFile.delete() } catch (_: Exception) {}
+                return JSONObject().put("ok", false).put("error", "写入磁盘超时").toString()
+            }
             val written: Long
             val actualSha: String
-            synchronized(sess) {
-                sess.out.flush()
-                sess.out.close()
-                written = sess.written
-                actualSha = sess.digest.digest().joinToString("") { "%02x".format(it) }
+            if (sess.cancelled.get()) {
+                try { sess.out.close() } catch (_: Exception) {}
+                try { sess.tempFile.delete() } catch (_: Exception) {}
+                return JSONObject().put("ok", false).put("error", "已取消").toString()
             }
+            if (sess.failed.get()) {
+                try { sess.out.close() } catch (_: Exception) {}
+                try { sess.tempFile.delete() } catch (_: Exception) {}
+                return JSONObject().put("ok", false).put("error", sess.failError.get() ?: "写入失败").toString()
+            }
+            sess.out.flush()
+            sess.out.close()
+            written = sess.written
+            actualSha = sess.digest.digest().joinToString("") { "%02x".format(it) }
             if (expectedSize > 0 && written != expectedSize) {
                 sess.tempFile.delete()
                 return JSONObject().put("ok", false).put("error", "下载文件大小校验失败").toString()
@@ -611,7 +658,7 @@ class PlumeBridge(
                     ?: throw java.io.IOException("无法创建 MediaStore 下载条目")
                 try {
                     resolver.openOutputStream(uri)?.use { dst ->
-                        FileInputStream(sess.tempFile).use { src -> src.copyTo(dst, 64 * 1024) }
+                        FileInputStream(sess.tempFile).use { src -> src.copyTo(dst, NATIVE_DOWNLOAD_BUFFER_BYTES) }
                     } ?: throw java.io.IOException("无法打开下载输出流")
                     val doneVals = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
                     resolver.update(uri, doneVals, null, null)
@@ -630,12 +677,13 @@ class PlumeBridge(
                     dest = File(targetDir, "${stem}_${System.currentTimeMillis()}$ext")
                 }
                 FileInputStream(sess.tempFile).use { src ->
-                    FileOutputStream(dest).use { dst -> src.copyTo(dst, 64 * 1024) }
+                    FileOutputStream(dest).use { dst -> src.copyTo(dst, NATIVE_DOWNLOAD_BUFFER_BYTES) }
                 }
             }
             sess.tempFile.delete()
             JSONObject().put("ok", true).put("path", savedLabel).put("size", written).toString()
         } catch (e: Exception) {
+            try { sess.out.close() } catch (_: Exception) {}
             try { sess.tempFile.delete() } catch (_: Exception) {}
             JSONObject().put("ok", false).put("error", e.message ?: "保存失败").toString()
         }
@@ -644,10 +692,18 @@ class PlumeBridge(
     @JavascriptInterface
     fun cancelFileSave(id: String) {
         val sess = downloads.remove(id) ?: return
-        synchronized(sess) {
-            try { sess.out.close() } catch (_: Exception) {}
-            try { sess.tempFile.delete() } catch (_: Exception) {}
+        sess.cancelled.set(true)
+        sess.executor.shutdown()
+        try {
+            if (!sess.executor.awaitTermination(2, TimeUnit.SECONDS)) {
+                sess.executor.shutdownNow()
+            }
+        } catch (_: InterruptedException) {
+            sess.executor.shutdownNow()
+            Thread.currentThread().interrupt()
         }
+        try { sess.out.close() } catch (_: Exception) {}
+        try { sess.tempFile.delete() } catch (_: Exception) {}
     }
 
     fun cleanup() {

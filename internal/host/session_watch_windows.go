@@ -320,9 +320,22 @@ func IsSessionLocked() bool {
 	return strings.EqualFold(name, "Winlogon")
 }
 
+var (
+	secureDesktopOnce sync.Once
+	secureDesktopOK   bool
+)
+
 // CanAccessSecureDesktop reports whether this process is privileged enough to interact with Winlogon/UAC.
 // Only LocalSystem guarantees access to the secure desktop, UIAccess overlays, and elevated windows (e.g. Task Manager).
+// The result is cached for the lifetime of the process.
 func CanAccessSecureDesktop() bool {
+	secureDesktopOnce.Do(func() {
+		secureDesktopOK = checkCanAccessSecureDesktop()
+	})
+	return secureDesktopOK
+}
+
+func checkCanAccessSecureDesktop() bool {
 	var tok windows.Token
 	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &tok); err != nil {
 		return false

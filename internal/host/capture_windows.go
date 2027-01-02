@@ -86,8 +86,11 @@ type Capturer struct {
 	procNextFrame    *syscall.LazyProc
 	procRequestIDR   *syscall.LazyProc
 	procUpdateConfig *syscall.LazyProc
-	procGetInfo      *syscall.LazyProc
-	procGetMonitors  *syscall.LazyProc
+	procSetBitrate   *syscall.LazyProc
+	procGetInfo        *syscall.LazyProc
+	procGetInfoSeq     *syscall.LazyProc
+	procGetLastTimings *syscall.LazyProc
+	procGetMonitors    *syscall.LazyProc
 	procDestroy      *syscall.LazyProc
 
 	mu  sync.RWMutex
@@ -136,8 +139,11 @@ func NewCapturer(dllPath string, cfg CaptureConfig) (*Capturer, error) {
 		procNextFrame:    dll.NewProc("CaptureNextFrame"),
 		procRequestIDR:   dll.NewProc("CaptureRequestIDR"),
 		procUpdateConfig: dll.NewProc("CaptureUpdateConfig"),
-		procGetInfo:      dll.NewProc("CaptureGetInfo"),
-		procGetMonitors:  dll.NewProc("CaptureGetMonitors"),
+		procSetBitrate:   dll.NewProc("CaptureSetBitrate"),
+		procGetInfo:        dll.NewProc("CaptureGetInfo"),
+		procGetInfoSeq:     dll.NewProc("CaptureGetInfoSeq"),
+		procGetLastTimings: dll.NewProc("CaptureGetLastTimings"),
+		procGetMonitors:    dll.NewProc("CaptureGetMonitors"),
 		procDestroy:      dll.NewProc("CaptureDestroy"),
 	}
 
@@ -202,6 +208,23 @@ func (c *Capturer) UpdateConfig(cfg CaptureConfig) error {
 	return nil
 }
 
+// SetBitrate performs a lightweight lock-free bitrate update for ABR without resetting GOP or enumerating monitors.
+func (c *Capturer) SetBitrate(kbps int32) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.ctx == 0 {
+		return errors.New("capturer closed")
+	}
+	if err := c.procSetBitrate.Find(); err != nil {
+		return err
+	}
+	r, _, _ := c.procSetBitrate.Call(c.ctx, uintptr(kbps))
+	if int32(r) != 0 {
+		return fmt.Errorf("CaptureSetBitrate failed with code %d", int32(r))
+	}
+	return nil
+}
+
 // Info queries capture resolution, monitor metadata, and encoder label.
 func (c *Capturer) Info() Info {
 	c.mu.RLock()
@@ -227,6 +250,38 @@ func (c *Capturer) Info() Info {
 		Codec:        ci.Codec,
 		Encoder:      string(encBytes),
 	}
+}
+
+// InfoSeq returns the monotonic metadata version from the native DLL, or (0, false) if unsupported.
+func (c *Capturer) InfoSeq() (uint64, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.ctx == 0 {
+		return 0, false
+	}
+	if err := c.procGetInfoSeq.Find(); err != nil {
+		return 0, false
+	}
+	r, _, _ := c.procGetInfoSeq.Call(c.ctx)
+	return uint64(r), true
+}
+
+// LastTimings returns the capture and encode durations (in microseconds) of the most recent frame.
+func (c *Capturer) LastTimings() (captureUs, encodeUs int64, ok bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.ctx == 0 {
+		return 0, 0, false
+	}
+	if err := c.procGetLastTimings.Find(); err != nil {
+		return 0, 0, false
+	}
+	r, _, _ := c.procGetLastTimings.Call(
+		c.ctx,
+		uintptr(unsafe.Pointer(&captureUs)),
+		uintptr(unsafe.Pointer(&encodeUs)),
+	)
+	return captureUs, encodeUs, int32(r) == 0
 }
 
 // ProbeCodec loads dllPath and returns true if the given native codec is supported.

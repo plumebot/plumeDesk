@@ -67,8 +67,17 @@ PLUME_API int32_t CaptureRequestIDR(void* ctx);
 // Dynamically update fps, bitrate, office_mode, monitor_index, or target resolution.
 PLUME_API int32_t CaptureUpdateConfig(void* ctx, const CaptureConfig* cfg);
 
+// Lightweight lock-free bitrate update for ABR (no monitor enumeration, no GOP reset).
+PLUME_API int32_t CaptureSetBitrate(void* ctx, int32_t bitrate_kbps);
+
 // Query actual capture resolution, monitor metadata, and encoder name.
 PLUME_API int32_t CaptureGetInfo(void* ctx, CaptureInfo* out_info);
+
+// Return a monotonically increasing version number incremented whenever cached capture info changes.
+PLUME_API uint64_t CaptureGetInfoSeq(void* ctx);
+
+// Query capture and encode duration (in microseconds) of the most recent successful frame.
+PLUME_API int32_t CaptureGetLastTimings(void* ctx, int64_t* capture_us, int64_t* encode_us);
 
 // Enumerate attached monitors. Returns total monitor count written (up to max_count).
 PLUME_API int32_t CaptureGetMonitors(void* ctx, MonitorInfo* out_list, int32_t max_count);

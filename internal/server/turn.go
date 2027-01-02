@@ -21,7 +21,22 @@ const (
 	DefaultTURNMinPort = 49160
 	// DefaultTURNMaxPort is the default inclusive upper bound for TURN UDP relay allocations.
 	DefaultTURNMaxPort = 49259
+	// turnUDPSocketBufferBytes enlarges TURN UDP kernel socket buffers for high-bitrate bursts.
+	turnUDPSocketBufferBytes = 4 * 1024 * 1024
 )
+
+func tuneUDPPacketConn(pc net.PacketConn, bufBytes int) {
+	if pc == nil || bufBytes <= 0 {
+		return
+	}
+	if s, ok := pc.(interface {
+		SetReadBuffer(int) error
+		SetWriteBuffer(int) error
+	}); ok {
+		_ = s.SetReadBuffer(bufBytes)
+		_ = s.SetWriteBuffer(bufBytes)
+	}
+}
 
 // ErrTURNRelayPeerPortBlocked is returned when a relay allocation tries to send
 // to the relay's own IP on a port that is not an active local TURN allocation.
@@ -35,15 +50,31 @@ func ValidateTURNPortRange(minPort, maxPort int) error {
 	return nil
 }
 
-// relayPortRegistry tracks currently active local TURN UDP relay ports.
-type relayPortRegistry struct {
-	mu    sync.RWMutex
-	ports map[int]struct{}
+type relayPortEntry struct {
+	relayAddr    *net.UDPAddr
+	loopbackAddr *net.UDPAddr
 }
 
-func newRelayPortRegistry() *relayPortRegistry {
+// relayPortRegistry tracks currently active local TURN UDP relay ports
+// with pre-allocated read-only addresses to avoid per-packet heap allocations.
+type relayPortRegistry struct {
+	mu         sync.RWMutex
+	relayIP    net.IP
+	loopbackIP net.IP
+	ports      map[int]relayPortEntry
+}
+
+func newRelayPortRegistry(relayIP net.IP) *relayPortRegistry {
+	ipCopy := make(net.IP, len(relayIP))
+	copy(ipCopy, relayIP)
+	loopbackIP := net.IPv4(127, 0, 0, 1)
+	if ipCopy.To4() == nil {
+		loopbackIP = net.IPv6loopback
+	}
 	return &relayPortRegistry{
-		ports: make(map[int]struct{}),
+		relayIP:    ipCopy,
+		loopbackIP: loopbackIP,
+		ports:      make(map[int]relayPortEntry),
 	}
 }
 
@@ -51,8 +82,18 @@ func (r *relayPortRegistry) Add(port int) {
 	if r == nil || port <= 0 {
 		return
 	}
+	entry := relayPortEntry{
+		relayAddr: &net.UDPAddr{
+			IP:   r.relayIP,
+			Port: port,
+		},
+		loopbackAddr: &net.UDPAddr{
+			IP:   r.loopbackIP,
+			Port: port,
+		},
+	}
 	r.mu.Lock()
-	r.ports[port] = struct{}{}
+	r.ports[port] = entry
 	r.mu.Unlock()
 }
 
@@ -65,13 +106,18 @@ func (r *relayPortRegistry) Remove(port int) {
 	r.mu.Unlock()
 }
 
-func (r *relayPortRegistry) Has(port int) bool {
+func (r *relayPortRegistry) Lookup(port int) (relayPortEntry, bool) {
 	if r == nil || port <= 0 {
-		return false
+		return relayPortEntry{}, false
 	}
 	r.mu.RLock()
-	_, ok := r.ports[port]
+	entry, ok := r.ports[port]
 	r.mu.RUnlock()
+	return entry, ok
+}
+
+func (r *relayPortRegistry) Has(port int) bool {
+	_, ok := r.Lookup(port)
 	return ok
 }
 
@@ -97,17 +143,18 @@ func (c *scopedRelayPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if udpAddr, ok := addr.(*net.UDPAddr); ok && udpAddr != nil {
 		dstIP := normalizeIP(udpAddr.IP)
 		if c.relayIP != nil && dstIP != nil && dstIP.Equal(c.relayIP) {
-			if !c.registry.Has(udpAddr.Port) {
+			entry, active := c.registry.Lookup(udpAddr.Port)
+			if !active {
 				return 0, ErrTURNRelayPeerPortBlocked
 			}
-			loopbackIP := net.IPv4(127, 0, 0, 1)
-			if c.relayIP.To4() == nil {
-				loopbackIP = net.IPv6loopback
-			}
-			addr = &net.UDPAddr{
-				IP:   loopbackIP,
-				Port: udpAddr.Port,
-				Zone: udpAddr.Zone,
+			if udpAddr.Zone == "" {
+				addr = entry.loopbackAddr
+			} else {
+				addr = &net.UDPAddr{
+					IP:   entry.loopbackAddr.IP,
+					Port: udpAddr.Port,
+					Zone: udpAddr.Zone,
+				}
 			}
 		}
 	}
@@ -119,12 +166,9 @@ func (c *scopedRelayPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	if err == nil && c.relayIP != nil {
 		if udpAddr, ok := addr.(*net.UDPAddr); ok && udpAddr != nil {
 			srcIP := normalizeIP(udpAddr.IP)
-			if srcIP != nil && srcIP.IsLoopback() && c.registry.Has(udpAddr.Port) {
-				relayCopy := make(net.IP, len(c.relayIP))
-				copy(relayCopy, c.relayIP)
-				addr = &net.UDPAddr{
-					IP:   relayCopy,
-					Port: udpAddr.Port,
+			if srcIP != nil && srcIP.IsLoopback() {
+				if entry, active := c.registry.Lookup(udpAddr.Port); active {
+					addr = entry.relayAddr
 				}
 			}
 		}
@@ -157,7 +201,7 @@ func newScopedRelayGenerator(relayIP net.IP, minPort, maxPort uint16) *scopedRel
 			MaxPort:      maxPort,
 		},
 		relayIP:  ipCopy,
-		registry: newRelayPortRegistry(),
+		registry: newRelayPortRegistry(ipCopy),
 	}
 }
 
@@ -170,6 +214,7 @@ func (g *scopedRelayGenerator) AllocatePacketConn(network string, requestedPort 
 	if err != nil {
 		return nil, nil, err
 	}
+	tuneUDPPacketConn(conn, turnUDPSocketBufferBytes)
 	port := 0
 	if u, ok := relayAddr.(*net.UDPAddr); ok && u != nil {
 		port = u.Port
@@ -308,6 +353,7 @@ func StartTURN(publicIP string, port, minPort, maxPort int, realm, secret string
 	if err != nil {
 		return nil, fmt.Errorf("listen turn udp: %w", err)
 	}
+	tuneUDPPacketConn(udpConn, turnUDPSocketBufferBytes)
 
 	tcpListener, err := net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", port))
 	if err != nil {

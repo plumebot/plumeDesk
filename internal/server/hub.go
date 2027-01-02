@@ -13,13 +13,17 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"plumedesk/proto"
 )
 
-const maxKnownDevices = 256
+const (
+	maxKnownDevices       = 256
+	broadcastWriteTimeout = 2 * time.Second
+)
 
 type Config struct {
 	ServerName         string
@@ -49,19 +53,20 @@ type Config struct {
 }
 
 type peer struct {
-	id            string
-	role          string
-	ip            string
-	conn          *websocket.Conn
-	writeMu       sync.Mutex
-	deviceName    string
-	macAddress    string
-	width         int
-	height        int
-	encoder       string
-	hevcSupported bool
-	busy          bool
-	sessionID     string
+	id               string
+	role             string
+	ip               string
+	conn             *websocket.Conn
+	writeMu          sync.Mutex
+	lastBroadcastSeq uint64
+	deviceName       string
+	macAddress       string
+	width            int
+	height           int
+	encoder          string
+	hevcSupported    bool
+	busy             bool
+	sessionID        string
 }
 
 func (p *peer) send(msg proto.SignalMsg) error {
@@ -69,6 +74,17 @@ func (p *peer) send(msg proto.SignalMsg) error {
 	defer p.writeMu.Unlock()
 	_ = p.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	return p.conn.WriteJSON(msg)
+}
+
+func (p *peer) sendPreparedSeq(seq uint64, pm *websocket.PreparedMessage, timeout time.Duration) error {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	if seq < p.lastBroadcastSeq {
+		return nil
+	}
+	p.lastBroadcastSeq = seq
+	_ = p.conn.SetWriteDeadline(time.Now().Add(timeout))
+	return p.conn.WritePreparedMessage(pm)
 }
 
 type session struct {
@@ -110,8 +126,9 @@ type Hub struct {
 	updateMu     sync.Mutex
 	updateStatus serverUpdateStatus
 
-	mu       sync.RWMutex
-	hosts    map[string]*peer
+	mu           sync.RWMutex
+	broadcastSeq atomic.Uint64
+	hosts        map[string]*peer
 	clients  map[string]*peer
 	sessions map[string]*session
 	known    map[string]KnownDevice // keyed by MAC (upper) or device_name
@@ -982,6 +999,10 @@ func (h *Hub) exportKnownLocked() []KnownDevice {
 func (h *Hub) snapshotDevices() []proto.DeviceInfo {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
+	return h.snapshotDevicesLocked()
+}
+
+func (h *Hub) snapshotDevicesLocked() []proto.DeviceInfo {
 	list := make([]proto.DeviceInfo, 0, len(h.hosts)+len(h.known))
 	onlineKeys := make(map[string]bool, len(h.hosts))
 	for _, host := range h.hosts {
@@ -1025,20 +1046,35 @@ func (h *Hub) snapshotDevices() []proto.DeviceInfo {
 }
 
 func (h *Hub) broadcastDevices() {
-	devices := h.snapshotDevices()
-	msg := proto.SignalMsg{
-		Type:    proto.MsgDeviceList,
-		Devices: devices,
-	}
 	h.mu.RLock()
+	if len(h.clients) == 0 {
+		h.mu.RUnlock()
+		return
+	}
 	targets := make([]*peer, 0, len(h.clients))
 	for _, c := range h.clients {
 		targets = append(targets, c)
 	}
+	devices := h.snapshotDevicesLocked()
+	seq := h.broadcastSeq.Add(1)
 	h.mu.RUnlock()
 
+	raw, err := json.Marshal(proto.SignalMsg{
+		Type:    proto.MsgDeviceList,
+		Devices: devices,
+	})
+	if err != nil {
+		return
+	}
+	pm, err := websocket.NewPreparedMessage(websocket.TextMessage, raw)
+	if err != nil {
+		return
+	}
+
 	for _, c := range targets {
-		_ = c.send(msg)
+		go func(dst *peer) {
+			_ = dst.sendPreparedSeq(seq, pm, broadcastWriteTimeout)
+		}(c)
 	}
 }
 

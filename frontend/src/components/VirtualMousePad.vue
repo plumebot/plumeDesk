@@ -368,8 +368,7 @@ function onSurfaceCancel() {
   position: fixed;
   z-index: 33;
   width: 168px;
-  background: rgba(12, 12, 15, 0.84);
-  backdrop-filter: blur(8px);
+  background: rgba(12, 12, 15, 0.92);
   border: 1px solid rgba(255, 255, 255, 0.34);
   border-radius: 4px;
   color: #f4f4f5;

@@ -74,6 +74,8 @@ const (
 	smCXVirtualScreen = 78
 	smCYVirtualScreen = 79
 	smCMonitors       = 80
+
+	virtualScreenCacheTTL = 2 * time.Second
 )
 
 // SetProcessDPIAware enables per-monitor DPI awareness (v2) so coordinates match physical pixels
@@ -164,14 +166,24 @@ type inputCmd struct {
 // InputInjector injects mouse/keyboard events via Win32 SendInput on a dedicated OS-locked thread
 // that follows the active input desktop (Default / Winlogon / UAC).
 type InputInjector struct {
-	mu        sync.Mutex
-	pressed   map[string]KeyInfo
-	buttons   [3]bool
-	monLeft   int
-	monTop    int
-	monWidth  int
-	monHeight int
-	monCount  int
+	mu            sync.Mutex
+	pressed       map[string]KeyInfo
+	buttons       [3]bool
+	monLeft       int
+	monTop        int
+	monWidth      int
+	monHeight     int
+	monCount      int
+	vx            int
+	vy            int
+	vw            int
+	vh            int
+	sysMons       int
+	virtValid     bool
+	virtUpdatedAt time.Time
+
+	virtualScreenFn func() (int, int, int, int, int)
+	nowFn           func() time.Time
 
 	cmdCh     chan inputCmd
 	closeCh   chan struct{}
@@ -302,14 +314,58 @@ func (i *InputInjector) Close() {
 	})
 }
 
+func (i *InputInjector) now() time.Time {
+	if i.nowFn != nil {
+		return i.nowFn()
+	}
+	return time.Now()
+}
+
+func (i *InputInjector) getVirtualScreen() (vx, vy, vw, vh, sysMons int) {
+	if i.virtualScreenFn != nil {
+		return i.virtualScreenFn()
+	}
+	return VirtualScreenInfo()
+}
+
+func (i *InputInjector) displayGeometry() (ml, mt, mw, mh, mc, vx, vy, vw, vh, sysMons int) {
+	i.mu.Lock()
+	ml, mt, mw, mh, mc = i.monLeft, i.monTop, i.monWidth, i.monHeight, i.monCount
+	vx, vy, vw, vh, sysMons = i.vx, i.vy, i.vw, i.vh, i.sysMons
+	valid := i.virtValid
+	updatedAt := i.virtUpdatedAt
+	now := i.now()
+	i.mu.Unlock()
+
+	if !valid || now.Sub(updatedAt) >= virtualScreenCacheTTL {
+		vx, vy, vw, vh, sysMons = i.getVirtualScreen()
+		i.mu.Lock()
+		i.vx, i.vy, i.vw, i.vh, i.sysMons = vx, vy, vw, vh, sysMons
+		i.virtValid = true
+		i.virtUpdatedAt = i.now()
+		ml, mt, mw, mh, mc = i.monLeft, i.monTop, i.monWidth, i.monHeight, i.monCount
+		i.mu.Unlock()
+	}
+	return
+}
+
 // SetMonitorRect sets the physical desktop bounds and attached monitor count for the captured monitor.
 func (i *InputInjector) SetMonitorRect(left, top, width, height, count int) {
+	vx, vy, vw, vh, sysMons := i.getVirtualScreen()
+	now := i.now()
 	i.mu.Lock()
 	i.monLeft = left
 	i.monTop = top
 	i.monWidth = width
 	i.monHeight = height
 	i.monCount = count
+	i.vx = vx
+	i.vy = vy
+	i.vw = vw
+	i.vh = vh
+	i.sysMons = sysMons
+	i.virtValid = true
+	i.virtUpdatedAt = now
 	i.mu.Unlock()
 }
 
@@ -363,28 +419,14 @@ func mapScreenToMonitorNorm(screenX, screenY int32, ml, mt, mw, mh, vx, vy, vw, 
 // ScreenToMonitorNorm converts physical screen coordinates into normalized [0..65535] coordinates
 // relative to the currently captured monitor. The bool indicates whether the point lies inside it.
 func (i *InputInjector) ScreenToMonitorNorm(screenX, screenY int32) (uint16, uint16, bool) {
-	i.mu.Lock()
-	ml, mt, mw, mh, mc := i.monLeft, i.monTop, i.monWidth, i.monHeight, i.monCount
-	i.mu.Unlock()
-
-	vx := getSystemMetric(smXVirtualScreen)
-	vy := getSystemMetric(smYVirtualScreen)
-	vw := getSystemMetric(smCXVirtualScreen)
-	vh := getSystemMetric(smCYVirtualScreen)
-	effCount := resolveEffectiveMonCount(mc, getSystemMetric(smCMonitors))
+	ml, mt, mw, mh, mc, vx, vy, vw, vh, sysMons := i.displayGeometry()
+	effCount := resolveEffectiveMonCount(mc, sysMons)
 	return mapScreenToMonitorNorm(screenX, screenY, ml, mt, mw, mh, vx, vy, vw, vh, effCount)
 }
 
 func (i *InputInjector) MoveAbs(xNorm, yNorm uint16) {
-	i.mu.Lock()
-	ml, mt, mw, mh, mc := i.monLeft, i.monTop, i.monWidth, i.monHeight, i.monCount
-	i.mu.Unlock()
-
-	vx := getSystemMetric(smXVirtualScreen)
-	vy := getSystemMetric(smYVirtualScreen)
-	vw := getSystemMetric(smCXVirtualScreen)
-	vh := getSystemMetric(smCYVirtualScreen)
-	effCount := resolveEffectiveMonCount(mc, getSystemMetric(smCMonitors))
+	ml, mt, mw, mh, mc, vx, vy, vw, vh, sysMons := i.displayGeometry()
+	effCount := resolveEffectiveMonCount(mc, sysMons)
 	dx, dy := mapNormToVirtualDesktop(xNorm, yNorm, ml, mt, mw, mh, vx, vy, vw, vh, effCount)
 
 	i.sendMouse(mouseInput{

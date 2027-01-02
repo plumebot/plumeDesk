@@ -33,4 +33,5 @@
 | 文档 | 内容说明 |
 | :--- | :--- |
 | [系统架构与协议规范](ARCHITECTURE.md) | 系统拓扑、真实目录映射、WebSocket 信令 JSON、`input`/`ctrl`/`file` DataChannel 协议、Native C ABI 与低延迟机制 |
+| [性能优化深度解析与实施方案](PERFORMANCE_OPTIMIZATION.md) | 全链路 10 项性能瓶颈剖析（采编 Zero-Copy、办公延迟陷阱、ABR/GOP、Overlay 合成、文件传输与 TURN）、分阶段改造方案与量化验收矩阵 |
 | [开发计划与路线图](ROADMAP.md) | Milestone 1 ~ 5 完成记录、实测基线数据、可选桌面壳规划与关键技术风险规避 |

@@ -3,9 +3,11 @@
 package host
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -13,12 +15,174 @@ import (
 
 	"github.com/pion/interceptor"
 	"github.com/pion/rtcp"
+	"github.com/pion/transport/v5"
+	"github.com/pion/transport/v5/stdnet"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
 	"plumedesk/proto"
 )
 
-const disconnectGracePeriod = 8 * time.Second
+const (
+	disconnectGracePeriod = 8 * time.Second
+	udpSocketBufferBytes  = 4 * 1024 * 1024 // 4 MB for high-bitrate keyframe bursts
+)
+
+// tunedUDPNet wraps stdnet.Net to enlarge kernel UDP send/receive socket buffers.
+type tunedUDPNet struct {
+	*stdnet.Net
+	bufBytes int
+}
+
+func newTunedUDPNet(bufBytes int) (*tunedUDPNet, error) {
+	base, err := stdnet.NewNet()
+	if err != nil {
+		return nil, err
+	}
+	return &tunedUDPNet{Net: base, bufBytes: bufBytes}, nil
+}
+
+func tunePacketConn(pc any, bufBytes int) {
+	if bufBytes <= 0 || pc == nil {
+		return
+	}
+	if s, ok := pc.(interface {
+		SetReadBuffer(int) error
+		SetWriteBuffer(int) error
+	}); ok {
+		_ = s.SetReadBuffer(bufBytes)
+		_ = s.SetWriteBuffer(bufBytes)
+	}
+}
+
+func (n *tunedUDPNet) ListenPacket(network, address string) (net.PacketConn, error) {
+	pc, err := n.Net.ListenPacket(network, address)
+	if err == nil {
+		tunePacketConn(pc, n.bufBytes)
+	}
+	return pc, err
+}
+
+func (n *tunedUDPNet) ListenUDP(network string, locAddr *net.UDPAddr) (transport.UDPConn, error) {
+	conn, err := n.Net.ListenUDP(network, locAddr)
+	if err == nil {
+		tunePacketConn(conn, n.bufBytes)
+	}
+	return conn, err
+}
+
+func (n *tunedUDPNet) DialUDP(network string, laddr, raddr *net.UDPAddr) (transport.UDPConn, error) {
+	conn, err := n.Net.DialUDP(network, laddr, raddr)
+	if err == nil {
+		tunePacketConn(conn, n.bufBytes)
+	}
+	return conn, err
+}
+
+type tunedListenConfig struct {
+	transport.ListenConfig
+	bufBytes int
+}
+
+func (lc tunedListenConfig) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
+	pc, err := lc.ListenConfig.ListenPacket(ctx, network, address)
+	if err == nil {
+		tunePacketConn(pc, lc.bufBytes)
+	}
+	return pc, err
+}
+
+func (n *tunedUDPNet) CreateListenConfig(d *net.ListenConfig) transport.ListenConfig {
+	return tunedListenConfig{
+		ListenConfig: n.Net.CreateListenConfig(d),
+		bufBytes:     n.bufBytes,
+	}
+}
+
+// videoFrameQueue is a triple-buffered, 1-slot drop-oldest mailbox decoupling capture from WebRTC send.
+type videoFrameQueue struct {
+	mu         sync.Mutex
+	slots      [3][]byte
+	prodIdx    int
+	pendIdx    int
+	consIdx    int
+	pendLen    int
+	pendDur    time.Duration
+	pendKey    bool
+	hasPending bool
+	notifyCh   chan struct{}
+}
+
+func newVideoFrameQueue(initialSize int) *videoFrameQueue {
+	return &videoFrameQueue{
+		slots: [3][]byte{
+			make([]byte, initialSize),
+			make([]byte, initialSize),
+			make([]byte, initialSize),
+		},
+		prodIdx:  0,
+		pendIdx:  1,
+		consIdx:  2,
+		notifyCh: make(chan struct{}, 1),
+	}
+}
+
+func (q *videoFrameQueue) ProducerBuf() []byte {
+	q.mu.Lock()
+	buf := q.slots[q.prodIdx]
+	q.mu.Unlock()
+	return buf
+}
+
+func (q *videoFrameQueue) GrowProducerBuf(maxSize int) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	cur := len(q.slots[q.prodIdx])
+	if cur >= maxSize {
+		return false
+	}
+	newSize := cur * 2
+	if newSize > maxSize {
+		newSize = maxSize
+	}
+	q.slots[q.prodIdx] = make([]byte, newSize)
+	return true
+}
+
+func (q *videoFrameQueue) Publish(n int, dur time.Duration, keyframe bool) (dropped bool) {
+	q.mu.Lock()
+	dropped = q.hasPending
+	q.prodIdx, q.pendIdx = q.pendIdx, q.prodIdx
+	q.pendLen = n
+	q.pendDur = dur
+	q.pendKey = keyframe
+	q.hasPending = true
+	q.mu.Unlock()
+
+	select {
+	case q.notifyCh <- struct{}{}:
+	default:
+	}
+	return dropped
+}
+
+func (q *videoFrameQueue) Acquire() (data []byte, dur time.Duration, ok bool) {
+	q.mu.Lock()
+	if !q.hasPending {
+		q.mu.Unlock()
+		return nil, 0, false
+	}
+	q.consIdx, q.pendIdx = q.pendIdx, q.consIdx
+	n := q.pendLen
+	dur = q.pendDur
+	q.hasPending = false
+	data = q.slots[q.consIdx][:n]
+	q.mu.Unlock()
+	return data, dur, true
+}
+
+func (q *videoFrameQueue) Notify() <-chan struct{} {
+	return q.notifyCh
+}
 
 // PeerSession owns one active WebRTC connection from a viewer.
 type PeerSession struct {
@@ -42,6 +206,7 @@ type PeerSession struct {
 	pc       *webrtc.PeerConnection
 	videoTrk *webrtc.TrackLocalStaticSample
 	audioTrk *webrtc.TrackLocalStaticSample
+	inputDC  *webrtc.DataChannel
 	ctrlDC   *webrtc.DataChannel
 	fileDC   *webrtc.DataChannel
 
@@ -55,6 +220,12 @@ type PeerSession struct {
 	lastMonW     int
 	lastMonH     int
 	lastMonCount int
+
+	lastInfoSeq       atomic.Uint64
+	pongMu            sync.Mutex
+	fullPongSent      bool
+	lastPongInfoSeq   uint64
+	lastPongPadActive bool
 
 	stopOnce       sync.Once
 	stopCh          chan struct{}
@@ -118,35 +289,33 @@ func NewPeerSession(
 		}
 		log.Printf("[rtc:%s] video codec negotiated: H.265 (HEVC)", sessionID)
 	} else {
-		if err := m.RegisterCodec(webrtc.RTPCodecParameters{
-			RTPCodecCapability: webrtc.RTPCodecCapability{
-				MimeType:    webrtc.MimeTypeH264,
-				ClockRate:   90000,
-				SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f",
-				RTCPFeedback: []webrtc.RTCPFeedback{
-					{Type: "nack"},
-					{Type: "nack", Parameter: "pli"},
-					{Type: "ccm", Parameter: "fir"},
-				},
-			},
-			PayloadType: 96,
-		}, webrtc.RTPCodecTypeVideo); err != nil {
-			return nil, err
+		h264Profiles := []struct {
+			pt   webrtc.PayloadType
+			fmtp string
+		}{
+			{96, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64002a"},  // High 4.2
+			{97, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f"},  // High 3.1
+			{98, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d002a"},  // Main 4.2
+			{99, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f"},  // Main 3.1
+			{102, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"}, // Constrained Baseline 3.1
+			{103, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"}, // Baseline 3.1
 		}
-		if err := m.RegisterCodec(webrtc.RTPCodecParameters{
-			RTPCodecCapability: webrtc.RTPCodecCapability{
-				MimeType:     webrtc.MimeTypeH264,
-				ClockRate:    90000,
-				SDPFmtpLine:  "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
-				RTCPFeedback: []webrtc.RTCPFeedback{
-					{Type: "nack"},
-					{Type: "nack", Parameter: "pli"},
-					{Type: "ccm", Parameter: "fir"},
+		for _, p := range h264Profiles {
+			if err := m.RegisterCodec(webrtc.RTPCodecParameters{
+				RTPCodecCapability: webrtc.RTPCodecCapability{
+					MimeType:    webrtc.MimeTypeH264,
+					ClockRate:   90000,
+					SDPFmtpLine: p.fmtp,
+					RTCPFeedback: []webrtc.RTCPFeedback{
+						{Type: "nack"},
+						{Type: "nack", Parameter: "pli"},
+						{Type: "ccm", Parameter: "fir"},
+					},
 				},
-			},
-			PayloadType: 102,
-		}, webrtc.RTPCodecTypeVideo); err != nil {
-			return nil, err
+				PayloadType: p.pt,
+			}, webrtc.RTPCodecTypeVideo); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if err := m.RegisterCodec(webrtc.RTPCodecParameters{
@@ -169,9 +338,17 @@ func NewPeerSession(
 		return nil, err
 	}
 
+	se := webrtc.SettingEngine{}
+	if tn, terr := newTunedUDPNet(udpSocketBufferBytes); terr == nil {
+		se.SetNet(tn)
+	} else {
+		log.Printf("[rtc:%s] tuned UDP net unavailable, using default buffers: %v", sessionID, terr)
+	}
+
 	api := webrtc.NewAPI(
 		webrtc.WithMediaEngine(m),
 		webrtc.WithInterceptorRegistry(ir),
+		webrtc.WithSettingEngine(se),
 	)
 
 	var webrtcICE []webrtc.ICEServer
@@ -293,6 +470,7 @@ func NewPeerSession(
 		_ = pc.Close()
 		return nil, err
 	}
+	ps.inputDC = inputDC
 	inputDC.OnMessage(func(msg webrtc.DataChannelMessage) {
 		ps.handleInputBinary(msg.Data)
 	})
@@ -453,7 +631,9 @@ func NewPeerSession(
 		ps.hiResTimer.Enable()
 	}
 	initOK = true
-	go ps.captureLoop()
+	vfq := newVideoFrameQueue(2 * 1024 * 1024)
+	go ps.videoSendLoop(vfq)
+	go ps.captureLoop(vfq)
 	if ps.audioCap != nil && ps.audioTrk != nil {
 		go ps.audioLoop()
 	}
@@ -461,6 +641,12 @@ func NewPeerSession(
 }
 
 func (ps *PeerSession) syncMonitorRect() bool {
+	// Read InfoSeq before Info so a concurrent refresh cannot be skipped.
+	seq, hasSeq := ps.capturer.InfoSeq()
+	if hasSeq && seq != 0 && ps.lastInfoSeq.Load() == seq {
+		return false
+	}
+
 	info := ps.capturer.Info()
 	srcW := info.SrcWidth
 	srcH := info.SrcHeight
@@ -483,6 +669,9 @@ func (ps *PeerSession) syncMonitorRect() bool {
 	ps.lastMonH = srcH
 	ps.lastMonCount = info.MonitorCount
 	ps.lastMonMu.Unlock()
+	if hasSeq && seq != 0 {
+		ps.lastInfoSeq.Store(seq)
+	}
 	if changed {
 		vx, vy, vw, vh, sysMons := VirtualScreenInfo()
 		log.Printf("[display:%s] monitor rect updated: mon=%d rect=(%d,%d %dx%d) dllMons=%d virtual=(%d,%d %dx%d) sysMons=%d",
@@ -504,16 +693,6 @@ func (ps *PeerSession) currentConfig() CaptureConfig {
 }
 
 func (ps *PeerSession) sendStatusPong(ts int64) {
-	info := ps.capturer.Info()
-	monIdx := info.MonitorIndex
-	scaleH := int(ps.scaleHeight.Load())
-	hevcAvail := ps.hevcSupported.Load()
-	audioAvail := ps.audioAvailable.Load()
-	audioOn := ps.audioEnabled.Load()
-	padAvail := ps.gamepad != nil && ps.gamepad.Available()
-	padActive := ps.gamepad != nil && ps.gamepad.Active()
-	privOn := ps.privacy != nil && ps.privacy.Enabled()
-	vddAvail := ps.virtualDisplay
 	locked := IsSessionLocked()
 	prevLocked := ps.lastLocked.Swap(locked)
 	if prevLocked != locked && ps.injector != nil {
@@ -524,6 +703,39 @@ func (ps *PeerSession) sendStatusPong(ts int64) {
 	if !locked {
 		ps.autoUnlockTriedForLock.Store(false)
 	}
+	padActive := ps.gamepad != nil && ps.gamepad.Active()
+
+	seq, hasSeq := ps.capturer.InfoSeq()
+	needFull := ts == 0 || !hasSeq || seq == 0
+	if !needFull {
+		ps.pongMu.Lock()
+		needFull = !ps.fullPongSent || seq != ps.lastPongInfoSeq || padActive != ps.lastPongPadActive
+		ps.pongMu.Unlock()
+	}
+
+	if !needFull {
+		ps.sendCtrl(proto.CtrlMsg{
+			Type:         proto.CtrlPong,
+			Timestamp:    ts,
+			CurrentFPS:   float64(ps.encFPS.Load()) / 10.0,
+			ActualKbps:   ps.abr.CurrentKbps(),
+			ScreenLocked: &locked,
+		})
+		if locked {
+			ps.maybeTriggerAutoUnlock()
+		}
+		return
+	}
+
+	info := ps.capturer.Info()
+	monIdx := info.MonitorIndex
+	scaleH := int(ps.scaleHeight.Load())
+	hevcAvail := ps.hevcSupported.Load()
+	audioAvail := ps.audioAvailable.Load()
+	audioOn := ps.audioEnabled.Load()
+	padAvail := ps.gamepad != nil && ps.gamepad.Available()
+	privOn := ps.privacy != nil && ps.privacy.Enabled()
+	vddAvail := ps.virtualDisplay
 	unlockCfg := ps.unlockMgr != nil && ps.unlockMgr.Configured()
 	autoUnlockOn := ps.unlockMgr != nil && ps.unlockMgr.AutoUnlockEnabled()
 	secDeskOK := CanAccessSecureDesktop()
@@ -550,6 +762,13 @@ func (ps *PeerSession) sendStatusPong(ts int64) {
 		UnlockConfigured: &unlockCfg,
 		AutoUnlock:       &autoUnlockOn,
 		SecureDesktopOK:  &secDeskOK,
+	}
+	if hasSeq && seq != 0 {
+		ps.pongMu.Lock()
+		ps.fullPongSent = true
+		ps.lastPongInfoSeq = seq
+		ps.lastPongPadActive = padActive
+		ps.pongMu.Unlock()
 	}
 	ps.sendCtrl(resp)
 	if locked {
@@ -609,10 +828,8 @@ func (ps *PeerSession) audioLoop() {
 		if durMs <= 0 {
 			durMs = 20
 		}
-		pkt := make([]byte, n)
-		copy(pkt, buf[:n])
 		if werr := ps.audioTrk.WriteSample(media.Sample{
-			Data:     pkt,
+			Data:     buf[:n],
 			Duration: time.Duration(durMs) * time.Millisecond,
 		}); werr != nil {
 			if ps.closed.Load() {
@@ -659,6 +876,15 @@ func (ps *PeerSession) cursorLoop() {
 		}
 		first = false
 		lastShape = st.Shape
+		if !shapeChanged && validPos {
+			lastX, lastY = nx, ny
+			hasLastPos = true
+			lastReportedSeq = curSeq
+			pkt := proto.EncodeCursorPos(nx, ny)
+			if ps.sendInputBinary(pkt[:]) {
+				return
+			}
+		}
 		msg := proto.CtrlMsg{
 			Type:   proto.CtrlCursor,
 			Cursor: st.Shape,
@@ -703,15 +929,47 @@ func (ps *PeerSession) AddICE(raw json.RawMessage) error {
 	return ps.pc.AddICECandidate(init)
 }
 
-func (ps *PeerSession) captureLoop() {
+func (ps *PeerSession) videoSendLoop(vfq *videoFrameQueue) {
+	for {
+		select {
+		case <-ps.stopCh:
+			return
+		case <-vfq.Notify():
+		}
+		for {
+			data, dur, ok := vfq.Acquire()
+			if !ok {
+				break
+			}
+			if werr := ps.videoTrk.WriteSample(media.Sample{
+				Data:     data,
+				Duration: dur,
+			}); werr != nil {
+				if ps.closed.Load() {
+					return
+				}
+			}
+		}
+	}
+}
+
+func (ps *PeerSession) captureLoop(vfq *videoFrameQueue) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	buf := make([]byte, 2*1024*1024) // 2 MB initial max single encoded frame (auto-grows up to 8 MB)
 	const maxBufSize = 8 * 1024 * 1024
 	lastFrameAt := time.Now()
 	frames := 0
 	windowStart := time.Now()
+
+	paceTimer := time.NewTimer(time.Hour)
+	if !paceTimer.Stop() {
+		select {
+		case <-paceTimer.C:
+		default:
+		}
+	}
+	defer paceTimer.Stop()
 
 	for {
 		select {
@@ -733,16 +991,13 @@ func (ps *PeerSession) captureLoop() {
 			}
 		}
 
-		n, keyframe, err := ps.capturer.NextFrame(buf, timeoutMs)
+		n, keyframe, err := ps.capturer.NextFrame(vfq.ProducerBuf(), timeoutMs)
 		if err != nil {
-			if len(buf) < maxBufSize && (err.Error() == "capture buffer too small" || containsStr(err.Error(), "buffer too small")) {
-				newSize := len(buf) * 2
-				if newSize > maxBufSize {
-					newSize = maxBufSize
+			if err.Error() == "capture buffer too small" || containsStr(err.Error(), "buffer too small") {
+				if vfq.GrowProducerBuf(maxBufSize) {
+					ps.capturer.RequestIDR()
+					continue
 				}
-				buf = make([]byte, newSize)
-				ps.capturer.RequestIDR()
-				continue
 			}
 			log.Printf("[capture:%s] error: %v", ps.sessionID, err)
 			time.Sleep(50 * time.Millisecond)
@@ -759,15 +1014,8 @@ func (ps *PeerSession) captureLoop() {
 			dur = time.Second / time.Duration(targetFPS)
 		}
 
-		sample := media.Sample{
-			Data:     buf[:n],
-			Duration: dur,
-		}
-		_ = keyframe
-		if werr := ps.videoTrk.WriteSample(sample); werr != nil {
-			if ps.closed.Load() {
-				return
-			}
+		if dropped := vfq.Publish(n, dur, keyframe); dropped {
+			ps.capturer.RequestIDR()
 		}
 		if ps.syncMonitorRect() {
 			ps.sendStatusPong(0)
@@ -780,16 +1028,15 @@ func (ps *PeerSession) captureLoop() {
 			windowStart = now
 		}
 
-		// Frame pacing in game mode (measures from before NextFrame so capture/encode time is accounted for).
+		// Frame pacing in game mode (reuses a single timer; accounts for capture/encode time).
 		if ps.mode.Load() == 0 {
 			targetDur := time.Second / time.Duration(targetFPS)
 			if elapsed := time.Since(frameStart); elapsed < targetDur {
-				t := time.NewTimer(targetDur - elapsed)
+				paceTimer.Reset(targetDur - elapsed)
 				select {
 				case <-ps.stopCh:
-					t.Stop()
 					return
-				case <-t.C:
+				case <-paceTimer.C:
 				}
 			}
 		}
@@ -937,15 +1184,27 @@ func (ps *PeerSession) handleCtrlJSON(data []byte) {
 			ps.sessionID, info.MonitorIndex, ps.scaleHeight.Load(), info.Width, info.Height, info.Encoder)
 
 	case proto.CtrlClientStats:
-		if newBr, changed := ps.abr.OnFeedback(msg.LossPct, msg.JitterMs, msg.RTTMs, time.Now()); changed {
-			cfg := ps.currentConfig()
-			cfg.BitrateKbps = int32(newBr)
-			if err := ps.capturer.UpdateConfig(cfg); err != nil {
-				log.Printf("[abr:%s] UpdateConfig failed: %v", ps.sessionID, err)
-			} else {
-				log.Printf("[abr:%s] adjusted bitrate=%dkbps (loss=%.1f%% jitter=%.1fms rtt=%dms)",
-					ps.sessionID, newBr, msg.LossPct, msg.JitterMs, msg.RTTMs)
-			}
+		if _, changed := ps.abr.OnFeedback(msg.LossPct, msg.JitterMs, msg.RTTMs, time.Now()); changed {
+			lossPct, jitterMs, rttMs := msg.LossPct, msg.JitterMs, msg.RTTMs
+			go func() {
+				if ps.closed.Load() {
+					return
+				}
+				targetBr := int32(ps.abr.CurrentKbps())
+				if err := ps.capturer.SetBitrate(targetBr); err == nil {
+					log.Printf("[abr:%s] adjusted bitrate=%dkbps (loss=%.1f%% jitter=%.1fms rtt=%dms)",
+						ps.sessionID, targetBr, lossPct, jitterMs, rttMs)
+					return
+				}
+				cfg := ps.currentConfig()
+				cfg.BitrateKbps = targetBr
+				if err := ps.capturer.UpdateConfig(cfg); err != nil {
+					log.Printf("[abr:%s] UpdateConfig failed: %v", ps.sessionID, err)
+				} else {
+					log.Printf("[abr:%s] adjusted bitrate=%dkbps (loss=%.1f%% jitter=%.1fms rtt=%dms)",
+						ps.sessionID, targetBr, lossPct, jitterMs, rttMs)
+				}
+			}()
 		}
 
 	case proto.CtrlPing:
@@ -1098,6 +1357,14 @@ func (ps *PeerSession) handleCtrlJSON(data []byte) {
 			ps.sendStatusPong(0)
 		}()
 	}
+}
+
+func (ps *PeerSession) sendInputBinary(data []byte) bool {
+	dc := ps.inputDC
+	if dc == nil || dc.ReadyState() != webrtc.DataChannelStateOpen {
+		return false
+	}
+	return dc.Send(data) == nil
 }
 
 func (ps *PeerSession) sendCtrl(msg proto.CtrlMsg) {

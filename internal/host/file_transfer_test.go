@@ -288,3 +288,92 @@ func TestFileManagerSecurityControls(t *testing.T) {
 		t.Fatalf("expected disabled FileManager to reject list_req")
 	}
 }
+
+func TestFileManagerConcurrentBufferedUploads(t *testing.T) {
+	dir := t.TempDir()
+	tr := newMockFileTransport()
+	fm := NewFileManager(tr, dir)
+	defer fm.Close()
+
+	const numTasks = 4
+	const fileSize = 600 * 1024 // spans multiple 256KB buffer flushes
+	type job struct {
+		id      string
+		payload []byte
+		sha     string
+	}
+	jobs := make([]job, numTasks)
+	for i := 0; i < numTasks; i++ {
+		buf := make([]byte, fileSize)
+		if _, err := rand.Read(buf); err != nil {
+			t.Fatalf("rand: %v", err)
+		}
+		sum := sha256.Sum256(buf)
+		id := string(rune('a'+i)) + "_conc"
+		jobs[i] = job{id: id, payload: buf, sha: hex.EncodeToString(sum[:])}
+		fm.HandleText(mustJSON(t, proto.FileMsg{
+			Type: proto.FileUploadMeta,
+			ID:   id,
+			Dir:  dir,
+			Name: id + ".bin",
+			Size: int64(len(buf)),
+		}))
+	}
+
+	acks := 0
+	for acks < numTasks {
+		msg := <-tr.textCh
+		if msg.Type != proto.FileUploadAck || !msg.OK {
+			t.Fatalf("expected upload ack, got %+v", msg)
+		}
+		acks++
+	}
+
+	var wg sync.WaitGroup
+	for _, j := range jobs {
+		wg.Add(1)
+		go func(j job) {
+			defer wg.Done()
+			for off := 0; off < len(j.payload); off += proto.FileChunkPayloadSize {
+				end := off + proto.FileChunkPayloadSize
+				if end > len(j.payload) {
+					end = len(j.payload)
+				}
+				frame, err := proto.EncodeFileChunk(j.id, j.payload[off:end])
+				if err != nil {
+					t.Errorf("encode chunk %s: %v", j.id, err)
+					return
+				}
+				fm.HandleBinary(frame)
+			}
+			fm.HandleText(mustJSON(t, proto.FileMsg{
+				Type:   proto.FileUploadDone,
+				ID:     j.id,
+				SHA256: j.sha,
+			}))
+		}(j)
+	}
+	wg.Wait()
+
+	want := make(map[string]string, numTasks)
+	for _, j := range jobs {
+		want[j.id] = j.sha
+	}
+	deadline := time.After(5 * time.Second)
+	for len(want) > 0 {
+		select {
+		case msg := <-tr.textCh:
+			if msg.Type != proto.FileResult || !msg.OK {
+				t.Fatalf("unexpected upload result: %+v", msg)
+			}
+			if exp, ok := want[msg.ID]; ok {
+				if msg.SHA256 != exp {
+					t.Fatalf("upload %s sha mismatch: got %s want %s", msg.ID, msg.SHA256, exp)
+				}
+				delete(want, msg.ID)
+			}
+		case <-deadline:
+			t.Fatalf("timeout waiting for concurrent uploads, remaining=%d", len(want))
+		}
+	}
+}
