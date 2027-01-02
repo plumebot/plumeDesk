@@ -15,7 +15,29 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"golang.org/x/sys/windows"
 )
+
+func grantPrivacyFileACL(path string) {
+	sd, err := windows.SecurityDescriptorFromString("D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;BU)")
+	if err != nil {
+		return
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil || dacl == nil {
+		return
+	}
+	_ = windows.SetNamedSecurityInfo(
+		path,
+		windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION,
+		nil,
+		nil,
+		dacl,
+		nil,
+	)
+}
 
 const (
 	PrivacyModeBlack = "black"
@@ -111,7 +133,11 @@ func SavePrivacyConfig(cfg PrivacyConfig) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(privacyConfigPath(), raw, 0644)
+	if err := os.WriteFile(privacyConfigPath(), raw, 0644); err != nil {
+		return err
+	}
+	grantPrivacyFileACL(privacyConfigPath())
+	return nil
 }
 
 // HasPrivacyImage reports whether a custom privacy image file exists on disk.
@@ -143,6 +169,7 @@ func SavePrivacyImageBytes(data []byte, fit string) error {
 		_ = os.Remove(tmp)
 		return err
 	}
+	grantPrivacyFileACL(privacyImagePath())
 	return SavePrivacyConfig(PrivacyConfig{
 		Mode: PrivacyModeImage,
 		Fit:  normalizePrivacyFit(fit),

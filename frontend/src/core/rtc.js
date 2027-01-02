@@ -480,7 +480,9 @@ export class PlumeClient {
       const st = pc.connectionState;
       this.h.onRTCState?.(st);
       if (st === 'connected') {
-        this._startStats();
+        if (this.sessionPurpose !== 'file') {
+          this._startStats();
+        }
       } else if (st === 'failed') {
         this.stopSession(true);
         this.h.onSessionStopped?.('P2P/中继连接失败');
@@ -692,6 +694,71 @@ export class PlumeClient {
     if (this.ctrlDC && this.ctrlDC.readyState === 'open') {
       this.ctrlDC.send(JSON.stringify(obj));
     }
+  }
+
+  async sendCtrlWithBackpressure(obj, highWaterMark = 256 * 1024) {
+    const dc = this.ctrlDC;
+    if (!dc || dc.readyState !== 'open') {
+      throw new Error('控制通道未连接');
+    }
+    if (dc.bufferedAmount > highWaterMark) {
+      const lowThreshold = Math.floor(highWaterMark / 2);
+      try {
+        dc.bufferedAmountLowThreshold = lowThreshold;
+      } catch {}
+      await new Promise((resolve, reject) => {
+        let settled = false;
+        let pollTimer = null;
+        let timeoutTimer = null;
+        const cleanup = () => {
+          if (pollTimer) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+          }
+          if (timeoutTimer) {
+            clearTimeout(timeoutTimer);
+            timeoutTimer = null;
+          }
+          try {
+            dc.removeEventListener('bufferedamountlow', onLow);
+          } catch {}
+        };
+        const finishOk = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve();
+        };
+        const finishErr = (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        };
+        const check = () => {
+          if (this.ctrlDC !== dc || dc.readyState !== 'open') {
+            finishErr(new Error('控制通道已断开'));
+            return;
+          }
+          if (dc.bufferedAmount <= lowThreshold) {
+            finishOk();
+          }
+        };
+        const onLow = () => check();
+        try {
+          dc.addEventListener('bufferedamountlow', onLow);
+        } catch {}
+        pollTimer = setInterval(check, 30);
+        timeoutTimer = setTimeout(() => {
+          finishErr(new Error('控制通道发送超时'));
+        }, 10000);
+        check();
+      });
+    }
+    if (this.ctrlDC !== dc || dc.readyState !== 'open') {
+      throw new Error('控制通道已断开');
+    }
+    dc.send(JSON.stringify(obj));
   }
 
   _sendInputBytes(buf) {

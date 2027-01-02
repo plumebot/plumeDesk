@@ -4,11 +4,14 @@ import {
   state,
   activeServer,
   initAppMeta,
+  persistServers,
   setServerToken,
+  clearSavedToken,
   setCachedDevices,
   toast,
   type DeviceInfo,
 } from '@/stores/app';
+import { pingServer, getProfile, type APIError } from '@/core/api';
 import { PlumeClient, supportsWebRTCH265 } from '@/core/rtc.js';
 import { checkForUpdates } from '@/core/updater';
 import {
@@ -56,13 +59,17 @@ const client = new PlumeClient({
       toast(reason || '会话已断开');
       state.view = 'main';
       state.activeDevice = null;
+      restoreWindowModePreference();
     } else if (state.view === 'main') {
       mainShellRef.value?.handleFileSessionStopped(reason);
     }
   },
   onError(msg: string, raw?: { code?: string }) {
     if (state.view === 'main') {
-      mainShellRef.value?.handleFileSessionError(msg, raw);
+      if (mainShellRef.value?.handleFileSessionError(msg, raw)) {
+        return;
+      }
+      toast(msg);
       return;
     }
     const isBusy = raw?.code === 'host_busy' || String(msg || '').includes('设备正在被其他客户端控制');
@@ -121,7 +128,66 @@ function applyInitialWindowMode() {
   }
 }
 
-function onAuthenticated(scope: 'onboarding' | 'full') {
+function restoreWindowModePreference() {
+  if (state.platform !== 'pc') return;
+  if (state.prefs.windowSizeMode === 'small') {
+    setWindowSizeMode('small');
+  }
+}
+
+function resetToLoginAfterInvalidAuth(serverId: string, message?: string) {
+  client.closeWS();
+  clearSavedToken(serverId);
+  state.token = '';
+  state.tokenScope = '';
+  state.hostToken = '';
+  state.devices = [];
+  state.activeDevice = null;
+  state.forceTakeover = false;
+  state.view = 'login';
+  if (message) toast(message);
+}
+
+function verifyFastResume(serverId: string, serverUrl: string, savedTok: string) {
+  void Promise.allSettled([pingServer(serverUrl), getProfile(serverUrl, savedTok)]).then(([pingRes, profRes]) => {
+    const srv = activeServer.value;
+    if (!srv || srv.id !== serverId || state.token !== savedTok) return;
+    if (pingRes.status === 'fulfilled') {
+      const { info, rttMs } = pingRes.value;
+      srv.lastRttMs = rttMs;
+      persistServers();
+      state.serverName = info.server_name;
+      state.serverVersion = info.version || '';
+      state.accountName = info.account_name;
+      state.turnPublicIP = info.turn_public_ip;
+      state.turnPort = info.turn_port;
+      state.tlsMode = info.tls_mode;
+      if (info.must_change_password) {
+        resetToLoginAfterInvalidAuth(serverId, '检测到默认密码状态，请重新登录');
+        return;
+      }
+    }
+    if (profRes.status === 'fulfilled') {
+      const prof = profRes.value;
+      if (prof.scope === 'full') {
+        state.serverVersion = prof.version || state.serverVersion;
+        state.totpEnabled = prof.totp_enabled;
+        state.mustChangePassword = prof.must_change_password;
+        state.recoveryRemaining = prof.recovery_remaining;
+        state.hostToken = prof.host_token || '';
+      } else {
+        resetToLoginAfterInvalidAuth(serverId);
+      }
+    } else {
+      const err = profRes.reason as APIError | undefined;
+      if (err?.status === 401 || err?.status === 403) {
+        resetToLoginAfterInvalidAuth(serverId, '登录状态已过期，请重新登录');
+      }
+    }
+  });
+}
+
+function onAuthenticated(scope: 'onboarding' | 'full', opts?: { fastResume?: boolean }) {
   if (scope === 'onboarding') {
     state.view = 'onboarding';
     return;
@@ -131,6 +197,9 @@ function onAuthenticated(scope: 'onboarding' | 'full') {
   connectSignaling();
   void refreshHostStatus();
   syncCurrentTrayContext();
+  if (opts?.fastResume && activeServer.value?.id && activeServer.value?.url && state.token) {
+    verifyFastResume(activeServer.value.id, activeServer.value.url, state.token);
+  }
 }
 
 function onOnboardingDone() {
@@ -149,6 +218,17 @@ function onOnboardingBack() {
 }
 
 function onConnectDevice(d: DeviceInfo, force = false) {
+  if (state.fileTransferBusy) {
+    if (!confirm('当前有文件传输任务正在进行，进入远控桌面将中断传输，确定继续吗？')) {
+      return;
+    }
+  }
+  if (state.fileSessionActive) {
+    mainShellRef.value?.disconnectFileSession(true);
+  }
+  if (state.platform === 'pc' && state.prefs.windowSizeMode === 'small') {
+    setWindowSizeMode('large');
+  }
   state.activeDevice = d;
   state.forceTakeover = force;
   state.view = 'remote';
@@ -162,6 +242,7 @@ function onExitRemote() {
   state.view = 'main';
   state.activeDevice = null;
   state.forceTakeover = false;
+  restoreWindowModePreference();
 }
 
 function onSwitchServer() {

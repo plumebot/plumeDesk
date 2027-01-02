@@ -14,7 +14,29 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"golang.org/x/sys/windows"
 )
+
+func grantPrivacyFileACL(path string) {
+	sd, err := windows.SecurityDescriptorFromString("D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;BU)")
+	if err != nil {
+		return
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil || dacl == nil {
+		return
+	}
+	_ = windows.SetNamedSecurityInfo(
+		path,
+		windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION,
+		nil,
+		nil,
+		dacl,
+		nil,
+	)
+}
 
 const maxLocalPrivacyImageBytes = 4 * 1024 * 1024
 
@@ -107,6 +129,7 @@ func writeLocalPrivacyConfig(mode, fit string) (LocalPrivacyConfig, error) {
 	if err := os.WriteFile(localPrivacyCfgPath(), raw, 0644); err != nil {
 		return readLocalPrivacyConfig(), err
 	}
+	grantPrivacyFileACL(localPrivacyCfgPath())
 	return readLocalPrivacyConfig(), nil
 }
 
@@ -137,6 +160,7 @@ func saveLocalPrivacyImageB64(b64, fit string) (LocalPrivacyConfig, error) {
 		_ = os.Remove(tmp)
 		return readLocalPrivacyConfig(), err
 	}
+	grantPrivacyFileACL(localPrivacyImgPath())
 	return writeLocalPrivacyConfig("image", fit)
 }
 

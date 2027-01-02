@@ -617,7 +617,7 @@ async function onUploadRemotePrivacyImage(ev: Event) {
     }
     for (let i = 0; i < total; i++) {
       const slice = comp.base64.slice(i * chunkSize, (i + 1) * chunkSize);
-      props.client.sendCtrl({
+      await props.client.sendCtrlWithBackpressure({
         type: 'privacy_image',
         privacy_fit: privacyFit.value,
         privacy_image_b64: slice,
@@ -625,9 +625,7 @@ async function onUploadRemotePrivacyImage(ev: Event) {
         privacy_total: total,
       });
     }
-    privacyMode.value = 'image';
-    privacyHasImage.value = true;
-    toast(`已上传隐私屏图片 (${comp.width}×${comp.height})`);
+    toast(`已发送隐私屏图片 (${comp.width}×${comp.height})，等待主机生效...`);
   } catch (e) {
     toast(e instanceof Error ? e.message : '上传隐私屏图片失败');
   } finally {

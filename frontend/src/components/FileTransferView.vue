@@ -120,8 +120,8 @@ function disconnectSession(notify = true) {
   connecting.value = false;
   fileReady.value = false;
   fileClient?.detachChannel();
-  if (notify && hadSession) {
-    props.client.stopSession(true);
+  if (hadSession) {
+    props.client.stopSession(notify);
   }
   state.fileSessionActive = false;
   state.fileTransferBusy = false;
@@ -189,8 +189,8 @@ function handleSessionStopped(reason?: string) {
   }
 }
 
-function handleSessionError(msg: string, raw?: { code?: string }) {
-  if (!connecting.value && !fileReady.value) return;
+function handleSessionError(msg: string, raw?: { code?: string }): boolean {
+  if (!connecting.value && !fileReady.value) return false;
   const isBusy = raw?.code === 'host_busy' || String(msg || '').includes('设备正在被其他客户端控制');
   if (isBusy && selectedDevice.value) {
     clearConnectTimeout();
@@ -198,13 +198,14 @@ function handleSessionError(msg: string, raw?: { code?: string }) {
       const target = selectedDevice.value;
       selectedDeviceId.value = '';
       startFileConnection(target, true);
-      return;
+      return true;
     }
     disconnectSession(true);
-    return;
+    return true;
   }
   toast(msg);
   disconnectSession(false);
+  return true;
 }
 
 function openDir(path: string) {

@@ -58,8 +58,11 @@ defineExpose({
   handleFileSessionStopped(reason?: string) {
     fileTransferRef.value?.handleSessionStopped(reason);
   },
-  handleFileSessionError(msg: string, raw?: { code?: string }) {
-    fileTransferRef.value?.handleSessionError(msg, raw);
+  handleFileSessionError(msg: string, raw?: { code?: string }): boolean {
+    return Boolean(fileTransferRef.value?.handleSessionError(msg, raw));
+  },
+  disconnectFileSession(notify = true) {
+    fileTransferRef.value?.disconnectSession(notify);
   },
 });
 </script>

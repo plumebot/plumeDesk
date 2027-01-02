@@ -71,6 +71,7 @@ export class VirtualGamepadManager {
 
     this.activeWASD = { KeyW: false, KeyA: false, KeyS: false, KeyD: false };
     this.activeReleases = new Set();
+    this.pendingTapReleases = new Set();
     this.camTouchId = null;
     this.camLast = { x: 0, y: 0 };
 
@@ -337,6 +338,10 @@ export class VirtualGamepadManager {
       try { fn(); } catch {}
     }
     this.activeReleases.clear();
+    for (const fn of [...this.pendingTapReleases]) {
+      try { fn(); } catch {}
+    }
+    this.pendingTapReleases.clear();
     this.camTouchId = null;
   }
 
@@ -534,12 +539,29 @@ export class VirtualGamepadManager {
         }
       };
       const isTapMacro = item.kind === 'macro' && item.triggerMode === 'tap';
+      let tapTimer = null;
+      let tapKeys = [];
+      const flushTapRelease = () => {
+        if (tapTimer !== null) {
+          clearTimeout(tapTimer);
+          tapTimer = null;
+        }
+        this.pendingTapReleases.delete(flushTapRelease);
+        if (tapKeys.length > 0) {
+          const keysToRelease = tapKeys;
+          tapKeys = [];
+          for (const k of [...keysToRelease].reverse()) sendToken(k, false);
+        }
+      };
       const triggerTapMacro = () => {
         const keys = (item.macro || '').split('+').map((s) => s.trim()).filter(Boolean);
         if (keys.length === 0) return;
+        flushTapRelease();
+        tapKeys = keys;
         for (const k of keys) sendToken(k, true);
-        setTimeout(() => {
-          for (const k of [...keys].reverse()) sendToken(k, false);
+        this.pendingTapReleases.add(flushTapRelease);
+        tapTimer = setTimeout(() => {
+          flushTapRelease();
         }, 50);
       };
       const releaseBtn = () => {

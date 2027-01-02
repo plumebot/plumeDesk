@@ -91,16 +91,19 @@ func (a *App) hideWindow() {
 }
 
 func (a *App) updateTrayTooltip() {
-	if a.tray == nil || a.host == nil {
+	a.mu.RLock()
+	tr := a.tray
+	a.mu.RUnlock()
+	if tr == nil || a.host == nil {
 		return
 	}
 	st := a.host.Status()
 	if st.ServiceRunning {
-		a.tray.UpdateTooltip("PlumeDesk - 被控运行中 (服务)")
+		tr.UpdateTooltip("PlumeDesk - 被控运行中 (服务)")
 	} else if st.Running {
-		a.tray.UpdateTooltip("PlumeDesk - 被控运行中")
+		tr.UpdateTooltip("PlumeDesk - 被控运行中")
 	} else {
-		a.tray.UpdateTooltip("PlumeDesk")
+		tr.UpdateTooltip("PlumeDesk")
 	}
 }
 
@@ -142,74 +145,74 @@ func (a *App) startup(ctx context.Context) {
 	}()
 	go func() {
 		tr := startTrayIcon("PlumeDesk", trayCallbacks{
-		OnShow: a.showWindow,
-		OnHide: a.hideWindow,
-		OnToggleHost: func() {
-			if a.host.Status().Running {
-				_, _ = a.host.Stop()
-				return
-			}
-			a.mu.RLock()
-			tc := a.trayCtx
-			a.mu.RUnlock()
-			if tc.serverURL == "" || tc.hostToken == "" {
+			OnShow: a.showWindow,
+			OnHide: a.hideWindow,
+			OnToggleHost: func() {
+				if a.host.Status().Running {
+					_, _ = a.host.Stop()
+					return
+				}
+				a.mu.RLock()
+				tc := a.trayCtx
+				a.mu.RUnlock()
+				if tc.serverURL == "" || tc.hostToken == "" {
+					a.showWindow()
+					if a.ctx != nil {
+						runtime.EventsEmit(a.ctx, "tray:action", "open-devices")
+					}
+					return
+				}
+				_, _ = a.host.Start(tc.serverURL, tc.hostToken, tc.deviceName, tc.insecure)
+			},
+			OnToggleService: func() {
+				if a.host.Status().ServiceInstalled {
+					_, _ = a.host.UninstallService()
+					return
+				}
+				a.mu.RLock()
+				tc := a.trayCtx
+				a.mu.RUnlock()
+				if tc.serverURL == "" || tc.hostToken == "" {
+					a.showWindow()
+					if a.ctx != nil {
+						runtime.EventsEmit(a.ctx, "tray:action", "open-devices")
+					}
+					return
+				}
+				_, _ = a.host.InstallService(tc.serverURL, tc.hostToken, tc.deviceName, tc.insecure)
+			},
+			OnToggleAutoRun: func() {
+				cur := getAutoStartEnabled()
+				setAutoStartEnabled(!cur)
+			},
+			OnCheckUpdate: func() {
 				a.showWindow()
 				if a.ctx != nil {
-					runtime.EventsEmit(a.ctx, "tray:action", "open-devices")
+					runtime.EventsEmit(a.ctx, "tray:action", "check-update")
 				}
-				return
-			}
-			_, _ = a.host.Start(tc.serverURL, tc.hostToken, tc.deviceName, tc.insecure)
-		},
-		OnToggleService: func() {
-			if a.host.Status().ServiceInstalled {
-				_, _ = a.host.UninstallService()
-				return
-			}
-			a.mu.RLock()
-			tc := a.trayCtx
-			a.mu.RUnlock()
-			if tc.serverURL == "" || tc.hostToken == "" {
+			},
+			OnOpenSettings: func() {
 				a.showWindow()
 				if a.ctx != nil {
-					runtime.EventsEmit(a.ctx, "tray:action", "open-devices")
+					runtime.EventsEmit(a.ctx, "tray:action", "open-settings")
 				}
-				return
-			}
-			_, _ = a.host.InstallService(tc.serverURL, tc.hostToken, tc.deviceName, tc.insecure)
-		},
-		OnToggleAutoRun: func() {
-			cur := getAutoStartEnabled()
-			setAutoStartEnabled(!cur)
-		},
-		OnCheckUpdate: func() {
-			a.showWindow()
-			if a.ctx != nil {
-				runtime.EventsEmit(a.ctx, "tray:action", "check-update")
-			}
-		},
-		OnOpenSettings: func() {
-			a.showWindow()
-			if a.ctx != nil {
-				runtime.EventsEmit(a.ctx, "tray:action", "open-settings")
-			}
-		},
-		OnExit: a.WindowQuit,
-		GetState: func() trayMenuState {
-			st := a.host.Status()
-			a.mu.RLock()
-			vis := a.windowVisible
-			a.mu.RUnlock()
-			return trayMenuState{
-				Version:          Version,
-				WindowVisible:    vis,
-				HostRunning:      st.Running,
-				ServiceInstalled: st.ServiceInstalled,
-				ServiceRunning:   st.ServiceRunning,
-				AutoStartEnabled: getAutoStartEnabled(),
-			}
-		},
-	})
+			},
+			OnExit: a.WindowQuit,
+			GetState: func() trayMenuState {
+				st := a.host.Status()
+				a.mu.RLock()
+				vis := a.windowVisible
+				a.mu.RUnlock()
+				return trayMenuState{
+					Version:          Version,
+					WindowVisible:    vis,
+					HostRunning:      st.Running,
+					ServiceInstalled: st.ServiceInstalled,
+					ServiceRunning:   st.ServiceRunning,
+					AutoStartEnabled: getAutoStartEnabled(),
+				}
+			},
+		})
 		a.mu.Lock()
 		if a.quitting {
 			a.mu.Unlock()
@@ -220,6 +223,7 @@ func (a *App) startup(ctx context.Context) {
 		}
 		a.tray = tr
 		a.mu.Unlock()
+		a.updateTrayTooltip()
 	}()
 }
 
@@ -290,6 +294,7 @@ func (a *App) WindowSetSizeMode(mode string) {
 		runtime.WindowSetSize(a.ctx, 420, 680)
 	default:
 		runtime.WindowSetSize(a.ctx, 1180, 740)
+		runtime.WindowCenter(a.ctx)
 	}
 }
 

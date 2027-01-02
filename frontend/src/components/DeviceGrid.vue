@@ -320,9 +320,10 @@ async function toggleHostService(ev: Event) {
             v-if="d.online"
             class="btn primary full"
             type="button"
+            :disabled="state.wsState !== 'open'"
             @click="emit('connect', d, false)"
           >
-            {{ d.busy ? '接管控制' : '进入桌面' }}
+            {{ state.wsState !== 'open' ? '同步中...' : d.busy ? '接管控制' : '进入桌面' }}
           </button>
           <button
             v-else

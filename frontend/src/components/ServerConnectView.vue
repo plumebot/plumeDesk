@@ -21,7 +21,7 @@ import {
 } from '@/bridge/native';
 
 const emit = defineEmits<{
-  (e: 'authenticated', scope: 'onboarding' | 'full'): void;
+  (e: 'authenticated', scope: 'onboarding' | 'full', opts?: { fastResume?: boolean }): void;
 }>();
 
 const password = ref('');
@@ -61,6 +61,7 @@ async function probeCurrent(allowAutoResume = false) {
 
     const savedTok = getSavedToken(srv.id);
     // Fast-path: optimistically enter main shell immediately on app startup with cached devices.
+    // Background verification runs in persistent App.vue so teardown on failure cleans up WebSocket too.
     if (allowAutoResume && savedTok) {
       const cached = getCachedDevices(srv.id);
       if (cached.length > 0 && state.devices.length === 0) {
@@ -68,51 +69,7 @@ async function probeCurrent(allowAutoResume = false) {
       }
       state.token = savedTok;
       state.tokenScope = 'full';
-      emit('authenticated', 'full');
-
-      void Promise.allSettled([pingServer(srv.url), getProfile(srv.url, savedTok)]).then(([pingRes, profRes]) => {
-        if (activeServer.value?.id !== srv.id) return;
-        if (pingRes.status === 'fulfilled') {
-          const { info, rttMs } = pingRes.value;
-          srv.lastRttMs = rttMs;
-          persistServers();
-          state.serverName = info.server_name;
-          state.serverVersion = info.version || '';
-          state.accountName = info.account_name;
-          state.turnPublicIP = info.turn_public_ip;
-          state.turnPort = info.turn_port;
-          state.tlsMode = info.tls_mode;
-          if (info.must_change_password) {
-            clearSavedToken(srv.id);
-            state.token = '';
-            state.view = 'login';
-            toast('检测到默认密码状态，请重新登录');
-            return;
-          }
-        }
-        if (profRes.status === 'fulfilled') {
-          const prof = profRes.value;
-          if (prof.scope === 'full') {
-            state.serverVersion = prof.version || state.serverVersion;
-            state.totpEnabled = prof.totp_enabled;
-            state.mustChangePassword = prof.must_change_password;
-            state.recoveryRemaining = prof.recovery_remaining;
-            state.hostToken = prof.host_token || '';
-          } else {
-            clearSavedToken(srv.id);
-            state.token = '';
-            state.view = 'login';
-          }
-        } else {
-          const err = profRes.reason as APIError | undefined;
-          if (err?.status === 401 || err?.status === 403) {
-            clearSavedToken(srv.id);
-            state.token = '';
-            state.view = 'login';
-            toast('登录状态已过期，请重新登录');
-          }
-        }
-      });
+      emit('authenticated', 'full', { fastResume: true });
       return;
     }
 

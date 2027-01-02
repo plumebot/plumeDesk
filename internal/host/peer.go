@@ -1262,7 +1262,13 @@ func (ps *PeerSession) handleCtrlJSON(data []byte) {
 		}
 		if msg.PrivacyImageB64 != "" && msg.PrivacyTotal > 0 {
 			const maxChunks = 256
-			if msg.PrivacyTotal > maxChunks || msg.PrivacySeq < 0 || msg.PrivacySeq >= msg.PrivacyTotal {
+			const maxChunkChars = 64 * 1024
+			const maxTotalChars = (MaxPrivacyImageBytes*4)/3 + 1024
+			if msg.PrivacyTotal > maxChunks || msg.PrivacySeq < 0 || msg.PrivacySeq >= msg.PrivacyTotal || len(msg.PrivacyImageB64) > maxChunkChars {
+				ps.privUploadMu.Lock()
+				ps.privUploadChunks = nil
+				ps.privUploadMu.Unlock()
+				ps.sendStatusPong(0)
 				return
 			}
 			ps.privUploadMu.Lock()
@@ -1272,32 +1278,41 @@ func (ps *PeerSession) handleCtrlJSON(data []byte) {
 			}
 			ps.privUploadChunks[msg.PrivacySeq] = msg.PrivacyImageB64
 			complete := true
+			totalChars := 0
 			for _, ch := range ps.privUploadChunks {
 				if ch == "" {
 					complete = false
 					break
 				}
+				totalChars += len(ch)
 			}
-			var joined string
+			if !complete {
+				ps.privUploadMu.Unlock()
+				return
+			}
 			fit := ps.privUploadFit
-			if complete {
-				joined = strings.Join(ps.privUploadChunks, "")
+			if totalChars > maxTotalChars {
 				ps.privUploadChunks = nil
+				ps.privUploadMu.Unlock()
+				log.Printf("[privacy:%s] upload rejected: total base64 length %d exceeds limit", ps.sessionID, totalChars)
+				ps.sendStatusPong(0)
+				return
 			}
+			joined := strings.Join(ps.privUploadChunks, "")
+			ps.privUploadChunks = nil
 			ps.privUploadMu.Unlock()
-			if complete {
-				if idx := strings.Index(joined, ","); idx >= 0 && strings.HasPrefix(joined[:idx], "data:") {
-					joined = joined[idx+1:]
-				}
-				if raw, err := base64.StdEncoding.DecodeString(joined); err != nil {
-					log.Printf("[privacy:%s] decode image failed: %v", ps.sessionID, err)
-				} else if err := SavePrivacyImageBytes(raw, fit); err != nil {
-					log.Printf("[privacy:%s] save image failed: %v", ps.sessionID, err)
-				} else {
-					log.Printf("[privacy:%s] custom privacy image saved (%d bytes, fit=%s)", ps.sessionID, len(raw), fit)
-					if ps.privacy != nil {
-						ps.privacy.ReloadImage()
-					}
+
+			if idx := strings.Index(joined, ","); idx >= 0 && strings.HasPrefix(joined[:idx], "data:") {
+				joined = joined[idx+1:]
+			}
+			if raw, err := base64.StdEncoding.DecodeString(joined); err != nil {
+				log.Printf("[privacy:%s] decode image failed: %v", ps.sessionID, err)
+			} else if err := SavePrivacyImageBytes(raw, fit); err != nil {
+				log.Printf("[privacy:%s] save image failed: %v", ps.sessionID, err)
+			} else {
+				log.Printf("[privacy:%s] custom privacy image saved (%d bytes, fit=%s)", ps.sessionID, len(raw), fit)
+				if ps.privacy != nil {
+					ps.privacy.ReloadImage()
 				}
 			}
 			ps.sendStatusPong(0)
@@ -1512,6 +1527,13 @@ func (ps *PeerSession) Close() {
 				log.Printf("[privacy:%s] lock on disconnect failed: %v", ps.sessionID, err)
 			} else {
 				log.Printf("[privacy:%s] locked workstation on disconnect", ps.sessionID)
+				deadline := time.Now().Add(1500 * time.Millisecond)
+				for time.Now().Before(deadline) {
+					if IsSessionLocked() {
+						break
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
 			}
 			ps.privacy.Close()
 		} else if ps.privacy != nil {

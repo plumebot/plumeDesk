@@ -244,6 +244,15 @@ class MainActivity : AppCompatActivity() {
                 else -> "application/octet-stream"
             }
 
+            private fun guessAssetEncoding(mime: String): String? = when {
+                mime.startsWith("text/") -> "utf-8"
+                mime == "application/javascript" -> "utf-8"
+                mime == "application/json" -> "utf-8"
+                mime == "application/manifest+json" -> "utf-8"
+                mime == "image/svg+xml" -> "utf-8"
+                else -> null
+            }
+
             override fun shouldInterceptRequest(
                 view: WebView,
                 request: WebResourceRequest,
@@ -258,6 +267,7 @@ class MainActivity : AppCompatActivity() {
                     return null
                 }
                 val rel = rawPath.trimStart('/').ifEmpty { "index.html" }
+                var effectiveRel = rel
                 val stream = try {
                     assets.open("www/$rel")
                 } catch (_: Exception) {
@@ -265,20 +275,22 @@ class MainActivity : AppCompatActivity() {
                         return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), null)
                     }
                     try {
+                        effectiveRel = "index.html"
                         assets.open("www/index.html")
                     } catch (_: Exception) {
                         return null
                     }
                 }
-                val effectiveRel = if (rel.substringAfterLast('/').contains('.')) rel else "index.html"
+                val mime = guessAssetMime(effectiveRel)
+                val encoding = guessAssetEncoding(mime)
                 val cacheControl = if (effectiveRel.startsWith("assets/")) {
                     "public, max-age=31536000, immutable"
                 } else {
                     "no-cache"
                 }
                 return WebResourceResponse(
-                    guessAssetMime(effectiveRel),
-                    "utf-8",
+                    mime,
+                    encoding,
                     200,
                     "OK",
                     mapOf("Cache-Control" to cacheControl),
