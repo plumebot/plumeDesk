@@ -41,3 +41,29 @@ func TestQuoteArgEscapesTrailingBackslashAndQuotes(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkerCreationFlagsNoWindow(t *testing.T) {
+	const createNoWindow = 0x08000000
+	flags := workerCreationFlags()
+	if flags&createNoWindow == 0 {
+		t.Fatalf("expected CREATE_NO_WINDOW (0x08000000) in workerCreationFlags, got 0x%x", flags)
+	}
+}
+
+func TestCalcWorkerRestartBackoff(t *testing.T) {
+	if got := calcWorkerRestartBackoff(1).Seconds(); got != 2 {
+		t.Fatalf("backoff(1) = %vs, want 2s", got)
+	}
+	if got := calcWorkerRestartBackoff(2).Seconds(); got != 4 {
+		t.Fatalf("backoff(2) = %vs, want 4s", got)
+	}
+	if got := calcWorkerRestartBackoff(3).Seconds(); got != 8 {
+		t.Fatalf("backoff(3) = %vs, want 8s", got)
+	}
+	if got := calcWorkerRestartBackoff(4).Seconds(); got != 15 {
+		t.Fatalf("backoff(4) = %vs, want 15s", got)
+	}
+	if got := calcWorkerRestartBackoff(10).Seconds(); got != 30 {
+		t.Fatalf("backoff(10) = %vs, want 30s", got)
+	}
+}

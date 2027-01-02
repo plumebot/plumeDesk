@@ -246,3 +246,8 @@ func TestFetchUpdateManifestRacingAndFallback(t *testing.T) {
 		t.Fatalf("unexpected manifest race result: %+v", res)
 	}
 }
+
+func TestServiceQueryDoesNotPanic(t *testing.T) {
+	_ = isHostServiceInstalled()
+	_ = isHostServiceRunning()
+}

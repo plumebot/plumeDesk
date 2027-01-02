@@ -20,6 +20,29 @@ import (
 const (
 	seeMaskNoCloseProcess = 0x00000040
 	waitInfinite          = 0xFFFFFFFF
+	createNoWindowFlag    = 0x08000000
+
+	scManagerConnect    = 0x0001
+	serviceQueryStatus  = 0x0004
+	serviceStateRunning = 0x00000004
+)
+
+type winServiceStatus struct {
+	ServiceType             uint32
+	CurrentState            uint32
+	ControlsAccepted        uint32
+	Win32ExitCode           uint32
+	ServiceSpecificExitCode uint32
+	CheckPoint              uint32
+	WaitHint                uint32
+}
+
+var (
+	modAdvapi32             = syscall.NewLazyDLL("advapi32.dll")
+	procOpenSCManagerW      = modAdvapi32.NewProc("OpenSCManagerW")
+	procOpenServiceW        = modAdvapi32.NewProc("OpenServiceW")
+	procQueryServiceStatus  = modAdvapi32.NewProc("QueryServiceStatus")
+	procCloseServiceHandle  = modAdvapi32.NewProc("CloseServiceHandle")
 )
 
 type shellExecuteInfoW struct {
@@ -126,20 +149,39 @@ func toWSURL(raw string) string {
 	return u.String()
 }
 
+func queryHostServiceState() (installed bool, running bool) {
+	scm, _, _ := procOpenSCManagerW.Call(0, 0, scManagerConnect)
+	if scm == 0 {
+		return false, false
+	}
+	defer procCloseServiceHandle.Call(scm)
+
+	namePtr, err := syscall.UTF16PtrFromString("PlumeDeskHost")
+	if err != nil {
+		return false, false
+	}
+	svc, _, _ := procOpenServiceW.Call(scm, uintptr(unsafe.Pointer(namePtr)), serviceQueryStatus)
+	if svc == 0 {
+		return false, false
+	}
+	defer procCloseServiceHandle.Call(svc)
+
+	var st winServiceStatus
+	ok, _, _ := procQueryServiceStatus.Call(svc, uintptr(unsafe.Pointer(&st)))
+	if ok == 0 {
+		return true, false
+	}
+	return true, st.CurrentState == serviceStateRunning
+}
+
 func isHostServiceInstalled() bool {
-	cmd := exec.Command("sc.exe", "query", "PlumeDeskHost")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	return cmd.Run() == nil
+	installed, _ := queryHostServiceState()
+	return installed
 }
 
 func isHostServiceRunning() bool {
-	cmd := exec.Command("sc.exe", "query", "PlumeDeskHost")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	out, err := cmd.Output()
-	if err != nil {
-		return false
-	}
-	return strings.Contains(strings.ToUpper(string(out)), "RUNNING")
+	_, running := queryHostServiceState()
+	return running
 }
 
 func (m *hostManager) Status() LocalHostStatus {
@@ -189,7 +231,10 @@ func (m *hostManager) Start(serverURL, hostToken, deviceName string, insecure bo
 
 	cmd := exec.Command(hostExe, args...)
 	cmd.Dir = filepath.Dir(hostExe)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: createNoWindowFlag,
+	}
 	cmd.Env = append(os.Environ(), "PLUME_PASSWORD="+hostToken)
 
 	stdout, _ := cmd.StdoutPipe()
@@ -328,7 +373,7 @@ func shellExecuteRunAsWait(exe, params string) error {
 		LpFile:       file,
 		LpParameters: args,
 		LpDirectory:  dir,
-		NShow:        1, // SW_SHOWNORMAL
+		NShow:        0, // SW_HIDE
 	}
 	ok, _, callErr := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&sei)))
 	if ok == 0 {

@@ -16,7 +16,33 @@ import (
 	"plumedesk/internal/host"
 )
 
-const serviceName = "PlumeDeskHost"
+const (
+	serviceName          = "PlumeDeskHost"
+	maxServiceLogBytes   = 2 << 20 // 2 MiB
+)
+
+func initServiceFileLog() {
+	candidates := []string{}
+	if pd := strings.TrimSpace(os.Getenv("ProgramData")); pd != "" {
+		candidates = append(candidates, filepath.Join(pd, "PlumeDesk", "host-service.log"))
+	}
+	candidates = append(candidates, filepath.Join(os.TempDir(), "PlumeDesk-host-service.log"))
+
+	for _, p := range candidates {
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			continue
+		}
+		flags := os.O_CREATE | os.O_WRONLY | os.O_APPEND
+		if fi, err := os.Stat(p); err == nil && fi.Size() > maxServiceLogBytes {
+			flags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+		}
+		f, err := os.OpenFile(p, flags, 0600)
+		if err == nil {
+			log.SetOutput(f)
+			return
+		}
+	}
+}
 
 type plumeService struct {
 	exePath string
@@ -158,6 +184,7 @@ func uninstallService() error {
 }
 
 func runWindowsService(extraArgs []string) error {
+	initServiceFileLog()
 	exePath, err := os.Executable()
 	if err != nil {
 		return err

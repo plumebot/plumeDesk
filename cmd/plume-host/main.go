@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -74,11 +75,20 @@ func main() {
 	vx, vy, vw, vh, sysMons := host.VirtualScreenInfo()
 	log.Printf("[host] dpi=%s virtual=(%d,%d %dx%d) sysMons=%d", dpiMode, vx, vy, vw, vh, sysMons)
 
+	workerThreadLocked := false
 	if *worker {
+		initServiceFileLog()
+		runtime.LockOSThread()
+		workerThreadLocked = true
 		if err := host.SyncInputDesktop(); err != nil {
 			log.Printf("[worker] SyncInputDesktop warning: %v", err)
 		}
 	}
+	defer func() {
+		if workerThreadLocked {
+			runtime.UnlockOSThread()
+		}
+	}()
 
 	if *testGamepad {
 		runGamepadSmokeTest()
@@ -136,11 +146,33 @@ func main() {
 		Codec:        reqCodec,
 	}
 
-	capturer, err := host.NewCapturer(resolvedDLL, initCfg)
+	var capturer *host.Capturer
+	if *worker {
+		delays := []time.Duration{time.Second, 2 * time.Second, 2 * time.Second, 3 * time.Second}
+		for attempt := 0; attempt < 5; attempt++ {
+			if attempt > 0 {
+				time.Sleep(delays[attempt-1])
+				if serr := host.SyncInputDesktop(); serr != nil {
+					log.Printf("[worker] SyncInputDesktop retry warning: %v", serr)
+				}
+			}
+			capturer, err = host.NewCapturer(resolvedDLL, initCfg)
+			if err == nil {
+				break
+			}
+			log.Printf("[worker] capture init attempt %d/5 failed: %v", attempt+1, err)
+		}
+	} else {
+		capturer, err = host.NewCapturer(resolvedDLL, initCfg)
+	}
 	if err != nil {
 		log.Fatalf("[host] capture init failed: %v", err)
 	}
 	defer capturer.Close()
+	if workerThreadLocked {
+		runtime.UnlockOSThread()
+		workerThreadLocked = false
+	}
 
 	info := capturer.Info()
 	log.Printf("[host] capture ready: %dx%d (src=%dx%d, mon=%d, codec=%s) encoder=%q",

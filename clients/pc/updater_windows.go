@@ -415,7 +415,10 @@ start "" /b cmd /c "timeout /t 2 /nobreak >NUL & rmdir /S /Q ""%PLUME_TMP_DIR%""
 
 	cmd := exec.Command("cmd.exe", "/C", batPath)
 	cmd.Dir = os.TempDir()
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: createNoWindowFlag,
+	}
 	cmd.Env = append(os.Environ(),
 		fmt.Sprintf("PLUME_PID=%d", pid),
 		"PLUME_EXTRACT_DIR="+extractDir,

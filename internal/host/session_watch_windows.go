@@ -43,6 +43,9 @@ var (
 	procWTSFreeMemory             = modWtsapi32.NewProc("WTSFreeMemory")
 	modSAS                        = windows.NewLazySystemDLL("sas.dll")
 	procSendSAS                   = modSAS.NewProc("SendSAS")
+	modUserenv                    = windows.NewLazySystemDLL("userenv.dll")
+	procCreateEnvironmentBlock    = modUserenv.NewProc("CreateEnvironmentBlock")
+	procDestroyEnvironmentBlock   = modUserenv.NewProc("DestroyEnvironmentBlock")
 	tokenSessionIDClass           = uint32(12) // TokenSessionId
 )
 
@@ -225,15 +228,39 @@ func SendSAS() error {
 	return nil
 }
 
+// workerCreationFlags returns Win32 process creation flags that prevent console/terminal flicker.
+func workerCreationFlags() uint32 {
+	return windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_NEW_PROCESS_GROUP | windows.CREATE_NO_WINDOW
+}
+
+// calcWorkerRestartBackoff computes exponential backoff for quick worker exits (2s -> 4s -> 8s -> 15s -> 30s).
+func calcWorkerRestartBackoff(quickExits int) time.Duration {
+	switch {
+	case quickExits <= 1:
+		return 2 * time.Second
+	case quickExits == 2:
+		return 4 * time.Second
+	case quickExits == 3:
+		return 8 * time.Second
+	case quickExits == 4:
+		return 15 * time.Second
+	default:
+		return 30 * time.Second
+	}
+}
+
 // SessionSupervisor spawns and monitors a worker process inside the active console session
 // so the host works across lock screens (Winlogon), user switches, and UAC prompts.
 type SessionSupervisor struct {
 	exePath string
 	args    []string
 
-	mu            sync.Mutex
-	workerProc    windows.Handle
-	workerSession uint32
+	mu                    sync.Mutex
+	workerProc            windows.Handle
+	workerSession         uint32
+	workerStartedAt       time.Time
+	consecutiveQuickExits int
+	nextSpawnAfter        time.Time
 }
 
 // NewSessionSupervisor creates a supervisor for exePath with raw service args.
@@ -258,6 +285,10 @@ func (s *SessionSupervisor) Run(stopCh <-chan struct{}, sessionChangeCh <-chan s
 		case <-stopCh:
 			return
 		case <-sessionChangeCh:
+			s.mu.Lock()
+			s.consecutiveQuickExits = 0
+			s.nextSpawnAfter = time.Time{}
+			s.mu.Unlock()
 			s.ensureWorker(stopCh)
 		case <-ticker.C:
 			s.ensureWorker(stopCh)
@@ -274,19 +305,60 @@ func (s *SessionSupervisor) ensureWorker(stopCh <-chan struct{}) {
 	s.mu.Lock()
 	proc := s.workerProc
 	curSess := s.workerSession
+	startedAt := s.workerStartedAt
+	nextAfter := s.nextSpawnAfter
 	s.mu.Unlock()
 
 	if proc != 0 {
 		if curSess == active && !isProcessExited(proc) {
+			if !startedAt.IsZero() && time.Since(startedAt) >= 15*time.Second {
+				s.mu.Lock()
+				s.consecutiveQuickExits = 0
+				s.nextSpawnAfter = time.Time{}
+				s.mu.Unlock()
+			}
 			return
 		}
+		var exitCode uint32
+		if isProcessExited(proc) {
+			_ = windows.GetExitCodeProcess(proc, &exitCode)
+			uptime := time.Since(startedAt)
+			if curSess == active && uptime < 10*time.Second {
+				s.mu.Lock()
+				s.consecutiveQuickExits++
+				delay := calcWorkerRestartBackoff(s.consecutiveQuickExits)
+				s.nextSpawnAfter = time.Now().Add(delay)
+				quick := s.consecutiveQuickExits
+				s.mu.Unlock()
+				log.Printf("[service] worker exited quickly (code=%d uptime=%v count=%d), retrying in %v", exitCode, uptime.Round(time.Millisecond), quick, delay)
+			} else {
+				log.Printf("[service] worker exited (code=%d uptime=%v session=%d active=%d)", exitCode, uptime.Round(time.Millisecond), curSess, active)
+				s.mu.Lock()
+				s.consecutiveQuickExits = 0
+				s.nextSpawnAfter = time.Time{}
+				s.mu.Unlock()
+			}
+		}
 		s.stopWorker()
+		s.mu.Lock()
+		nextAfter = s.nextSpawnAfter
+		s.mu.Unlock()
+	}
+
+	if !nextAfter.IsZero() && time.Now().Before(nextAfter) {
+		return
 	}
 
 	h, err := spawnInSession(s.exePath, s.args, active)
 	if err != nil {
-		log.Printf("[service] spawn worker in session %d failed: %v", active, err)
-		t := time.NewTimer(2 * time.Second)
+		s.mu.Lock()
+		s.consecutiveQuickExits++
+		delay := calcWorkerRestartBackoff(s.consecutiveQuickExits)
+		s.nextSpawnAfter = time.Now().Add(delay)
+		quick := s.consecutiveQuickExits
+		s.mu.Unlock()
+		log.Printf("[service] spawn worker in session %d failed (count=%d): %v (retrying in %v)", active, quick, err, delay)
+		t := time.NewTimer(delay)
 		select {
 		case <-stopCh:
 			t.Stop()
@@ -297,6 +369,8 @@ func (s *SessionSupervisor) ensureWorker(stopCh <-chan struct{}) {
 	s.mu.Lock()
 	s.workerProc = h
 	s.workerSession = active
+	s.workerStartedAt = time.Now()
+	s.nextSpawnAfter = time.Time{}
 	s.mu.Unlock()
 	log.Printf("[service] worker started in session %d", active)
 }
@@ -306,6 +380,7 @@ func (s *SessionSupervisor) stopWorker() {
 	h := s.workerProc
 	s.workerProc = 0
 	s.workerSession = 0
+	s.workerStartedAt = time.Time{}
 	s.mu.Unlock()
 	if h != 0 {
 		_ = windows.TerminateProcess(h, 0)
@@ -320,6 +395,24 @@ func isProcessExited(h windows.Handle) bool {
 		return true
 	}
 	return event == windows.WAIT_OBJECT_0
+}
+
+func createEnvBlockForToken(token windows.Token) *uint16 {
+	if procCreateEnvironmentBlock.Find() != nil || procDestroyEnvironmentBlock.Find() != nil {
+		return nil
+	}
+	var env *uint16
+	ok, _, _ := procCreateEnvironmentBlock.Call(uintptr(unsafe.Pointer(&env)), uintptr(token), 0)
+	if ok == 0 {
+		return nil
+	}
+	return env
+}
+
+func destroyEnvBlock(env *uint16) {
+	if env != nil {
+		_, _, _ = procDestroyEnvironmentBlock.Call(uintptr(unsafe.Pointer(env)))
+	}
 }
 
 func spawnInSession(exePath string, args []string, sessionID uint32) (windows.Handle, error) {
@@ -345,12 +438,17 @@ func spawnInSession(exePath string, args []string, sessionID uint32) (windows.Ha
 	desktopPtr, _ := windows.UTF16PtrFromString(`winsta0\default`)
 	workDirPtr, _ := windows.UTF16PtrFromString(dirOfExe(exePath))
 
+	envBlock := createEnvBlockForToken(token)
+	defer destroyEnvBlock(envBlock)
+
 	var si windows.StartupInfo
 	si.Cb = uint32(unsafe.Sizeof(si))
 	si.Desktop = desktopPtr
+	si.Flags = windows.STARTF_USESHOWWINDOW
+	si.ShowWindow = windows.SW_HIDE
 
 	var pi windows.ProcessInformation
-	flags := uint32(windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_NEW_PROCESS_GROUP)
+	flags := workerCreationFlags()
 	if err := windows.CreateProcessAsUser(
 		token,
 		nil,
@@ -359,7 +457,7 @@ func spawnInSession(exePath string, args []string, sessionID uint32) (windows.Ha
 		nil,
 		false,
 		flags,
-		nil,
+		envBlock,
 		workDirPtr,
 		&si,
 		&pi,
@@ -386,7 +484,7 @@ func duplicateSystemTokenForSession(sessionID uint32) (windows.Token, error) {
 		procTok,
 		windows.MAXIMUM_ALLOWED,
 		nil,
-		windows.SecurityIdentification,
+		windows.SecurityImpersonation,
 		windows.TokenPrimary,
 		&dup,
 	); err != nil {
