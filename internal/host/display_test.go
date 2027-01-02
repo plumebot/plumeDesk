@@ -23,7 +23,16 @@ func TestDisplayStructSizes(t *testing.T) {
 }
 
 func TestSuppressedPopupClasses(t *testing.T) {
-	for _, cls := range []string{"TaskListThumbnailWnd", "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland", "Xaml_WindowedPopupClass"} {
+	allSuppressed := []string{
+		"TaskListThumbnailWnd",
+		"TaskListOverlayWnd",
+		"NotifyIconOverflowWindow",
+		"TopLevelWindowForOverflowXamlIsland",
+		"Xaml_WindowedPopupClass",
+		"PopupHost",
+		"tooltips_class32",
+	}
+	for _, cls := range allSuppressed {
 		if !isSuppressedPopupClass(cls) {
 			t.Fatalf("expected %q to be suppressed in privacy mode", cls)
 		}
@@ -32,6 +41,33 @@ func TestSuppressedPopupClasses(t *testing.T) {
 		if isSuppressedPopupClass(cls) {
 			t.Fatalf("did not expect normal window class %q to be suppressed", cls)
 		}
+	}
+	for _, cls := range []string{
+		"TaskListThumbnailWnd",
+		"TaskListOverlayWnd",
+		"NotifyIconOverflowWindow",
+		"TopLevelWindowForOverflowXamlIsland",
+	} {
+		if !isAlwaysSuppressedPopupClass(cls) {
+			t.Fatalf("expected %q to be always suppressed", cls)
+		}
+	}
+	if isAlwaysSuppressedPopupClass("Xaml_WindowedPopupClass") || isAlwaysSuppressedPopupClass("tooltips_class32") {
+		t.Fatalf("did not expect generic popup/tooltip class to be unconditionally suppressed")
+	}
+	if !isTaskbarWindowClass("Shell_TrayWnd") || !isTaskbarWindowClass("Shell_SecondaryTrayWnd") {
+		t.Fatalf("expected taskbar classes to be recognized")
+	}
+	if isTaskbarWindowClass("Notepad") {
+		t.Fatalf("did not expect Notepad to be recognized as taskbar class")
+	}
+	for _, name := range []string{"explorer.exe", "shellhost.exe", "shellexperiencehost.exe"} {
+		if !isShellProcessName(name) {
+			t.Fatalf("expected %q to be recognized as shell process", name)
+		}
+	}
+	if isShellProcessName("chrome.exe") || isShellProcessName("notepad.exe") {
+		t.Fatalf("did not expect normal app to be recognized as shell process")
 	}
 }
 

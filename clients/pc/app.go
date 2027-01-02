@@ -36,6 +36,7 @@ type App struct {
 	host          *hostManager
 	tray          *trayController
 	hotkeys       *hotkeyController
+	fgWatch       *foregroundWatcher
 	proxy         *tlsProxy
 	quitting      bool
 	windowVisible bool
@@ -116,6 +117,11 @@ func (a *App) startup(ctx context.Context) {
 				"code": code,
 				"down": down,
 			})
+		}
+	})
+	a.fgWatch = startForegroundWatcher(func(fg bool) {
+		if a.ctx != nil {
+			runtime.EventsEmit(a.ctx, "window:foreground", fg)
 		}
 	})
 	a.tray = startTrayIcon("PlumeDesk", trayCallbacks{
@@ -203,6 +209,9 @@ func (a *App) beforeClose(ctx context.Context) bool {
 }
 
 func (a *App) shutdown(ctx context.Context) {
+	if a.fgWatch != nil {
+		a.fgWatch.Close()
+	}
 	if a.hotkeys != nil {
 		a.hotkeys.Close()
 	}
@@ -252,6 +261,9 @@ func (a *App) WindowQuit() {
 	a.mu.Lock()
 	a.quitting = true
 	a.mu.Unlock()
+	if a.fgWatch != nil {
+		a.fgWatch.Close()
+	}
 	if a.hotkeys != nil {
 		a.hotkeys.Close()
 	}
@@ -261,6 +273,10 @@ func (a *App) WindowQuit() {
 	if a.ctx != nil {
 		runtime.Quit(a.ctx)
 	}
+}
+
+func (a *App) IsWindowForeground() bool {
+	return isOwnWindowForeground()
 }
 
 func (a *App) GetHostStatus() LocalHostStatus {

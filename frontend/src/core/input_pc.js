@@ -70,8 +70,11 @@ export class PCInputController {
     this.isActive = isActiveFn;
     this.onBeforePaste = opts.onBeforePaste || null;
     this.getFallbackSize = opts.getFallbackSize || null;
+    this.shouldIgnoreMetaKeys = opts.shouldIgnoreMetaKeys || null;
     this.disableMouse = Boolean(opts.disableMouse);
     this.pointerLocked = false;
+    this.windowFocused = typeof document !== 'undefined' ? document.hasFocus() : true;
+    this.nativeForeground = true;
     this.lastMoveTs = 0;
     this.lastTouchTs = 0;
     this._pendingMove = null;
@@ -84,6 +87,38 @@ export class PCInputController {
 
   _fallbackSize() {
     return this.getFallbackSize ? this.getFallbackSize() : null;
+  }
+
+  _canSendInput() {
+    if (!this.isActive() || !this.windowFocused || !this.nativeForeground) return false;
+    if (typeof document !== 'undefined') {
+      if (document.hidden) return false;
+      if (typeof document.hasFocus === 'function' && !document.hasFocus()) return false;
+    }
+    return true;
+  }
+
+  setNativeForeground(fg) {
+    this.nativeForeground = Boolean(fg);
+    if (!this.nativeForeground) {
+      this.releaseAll();
+      if (document.pointerLockElement === this.video) {
+        try { document.exitPointerLock?.(); } catch {}
+      }
+    }
+  }
+
+  handleExternalKey(code, down) {
+    if (!code) return;
+    if (down) {
+      if (!this._canSendInput()) return;
+      this.pressedKeys.add(code);
+      this.client.sendKey(code, true);
+      return;
+    }
+    if (!this.pressedKeys.has(code) && !this._canSendInput()) return;
+    this.pressedKeys.delete(code);
+    this.client.sendKey(code, false);
   }
 
   _isSyntheticMouse() {
@@ -103,7 +138,7 @@ export class PCInputController {
       clearTimeout(this._moveTimer);
       this._moveTimer = null;
     }
-    if (!this._pendingMove || !this.isActive() || this.pointerLocked) {
+    if (!this._pendingMove || !this._canSendInput() || this.pointerLocked) {
       this._pendingMove = null;
       return;
     }
@@ -131,11 +166,11 @@ export class PCInputController {
       }, { passive: true, signal: this._abort.signal });
 
       v.addEventListener('contextmenu', (e) => {
-        if (this.isActive()) e.preventDefault();
+        if (this._canSendInput()) e.preventDefault();
       }, sig);
 
       v.addEventListener('mouseenter', (e) => {
-        if (!this.isActive() || this._isSyntheticMouse() || this.pointerLocked) return;
+        if (!this._canSendInput() || this._isSyntheticMouse() || this.pointerLocked) return;
         const pt = getVideoNormCoords(v, e.clientX, e.clientY, this._fallbackSize());
         if (pt) {
           this._clearPendingMove();
@@ -145,7 +180,7 @@ export class PCInputController {
       }, sig);
 
       v.addEventListener('mousemove', (e) => {
-        if (!this.isActive() || this._isSyntheticMouse()) return;
+        if (!this._canSendInput() || this._isSyntheticMouse()) return;
         if (this.pointerLocked) {
           this._clearPendingMove();
           this.client.sendMouseRel(e.movementX, e.movementY);
@@ -164,7 +199,7 @@ export class PCInputController {
       }, sig);
 
       v.addEventListener('mousedown', (e) => {
-        if (!this.isActive() || this._isSyntheticMouse()) return;
+        if (!this._canSendInput() || this._isSyntheticMouse()) return;
         e.preventDefault();
         this._clearPendingMove();
         this.pressedButtons.add(e.button);
@@ -178,7 +213,7 @@ export class PCInputController {
 
       window.addEventListener('mouseup', (e) => {
         if (this._isSyntheticMouse()) return;
-        if (!this.pressedButtons.has(e.button) && !this.isActive()) return;
+        if (!this.pressedButtons.has(e.button)) return;
         this._clearPendingMove();
         this.pressedButtons.delete(e.button);
         if (this.pointerLocked) {
@@ -190,7 +225,7 @@ export class PCInputController {
       }, sig);
 
       v.addEventListener('wheel', (e) => {
-        if (!this.isActive()) return;
+        if (!this._canSendInput()) return;
         e.preventDefault();
         const dy = e.deltaY > 0 ? -120 : e.deltaY < 0 ? 120 : 0;
         const dx = e.deltaX > 0 ? 120 : e.deltaX < 0 ? -120 : 0;
@@ -204,7 +239,8 @@ export class PCInputController {
     }, sig);
 
     window.addEventListener('keydown', (e) => {
-      if (!this.isActive() || this._isTypingInInput(e.target)) return;
+      if (!this._canSendInput() || this._isTypingInInput(e.target)) return;
+      if ((e.code === 'MetaLeft' || e.code === 'MetaRight') && this.shouldIgnoreMetaKeys?.()) return;
       e.preventDefault();
       if ((e.ctrlKey || e.metaKey) && e.code === 'KeyV' && this.onBeforePaste && !e.repeat) {
         const code = e.code;
@@ -222,15 +258,29 @@ export class PCInputController {
     }, sig);
 
     window.addEventListener('keyup', (e) => {
-      if (!this.pressedKeys.has(e.code) && (!this.isActive() || this._isTypingInInput(e.target))) return;
+      if (!this.pressedKeys.has(e.code) && (!this._canSendInput() || this._isTypingInInput(e.target))) return;
       e.preventDefault();
       this.pressedKeys.delete(e.code);
       this.client.sendKey(e.code, false);
     }, sig);
 
-    window.addEventListener('blur', () => this.releaseAll(), sig);
+    window.addEventListener('focus', () => {
+      this.windowFocused = true;
+    }, sig);
+
+    window.addEventListener('blur', () => {
+      this.windowFocused = false;
+      this.releaseAll();
+      if (document.pointerLockElement === this.video) {
+        try { document.exitPointerLock?.(); } catch {}
+      }
+    }, sig);
+
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden) this.releaseAll();
+      if (document.hidden) {
+        this.windowFocused = false;
+        this.releaseAll();
+      }
     }, sig);
   }
 

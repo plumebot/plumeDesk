@@ -29,27 +29,38 @@ const (
 	swShowNA         = 8
 	wmQuit           = 0x0012
 	wmTimer          = 0x0113
+	wmCancelMode     = 0x001F
 	wmDisplayChange  = 0x007E
 	wmWindowPosChg   = 0x0046
 	wmAppRebuild     = 0x8001
 	wmAppEnforce     = 0x8002
 	privacyTimerID   = 1
-	privacyTimerMs   = 50
+	privacyTimerMs   = 16
 	blackBrush       = 4
 	smCxVirtual      = 78
 	smCyVirtual      = 79
 
-	hwndTopmost    = ^uintptr(0) // (HWND)-1
-	swpNoZOrder    = 0x0004
-	swpNoActivate  = 0x0010
-	swpShowWindow  = 0x0040
-	swpHideWindow  = 0x0080
-	gwHwndPrev     = 3
-	wineventOutCtx = 0x0000
-	evSysForegnd   = 0x0003
-	evMenuStart    = 0x0004
-	evObjectShow   = 0x8002
-	objidWindow    = 0
+	hwndTopmost            = ^uintptr(0) // (HWND)-1
+	hwndBottom             = uintptr(1)  // (HWND)1
+	swpNoSize              = 0x0001
+	swpNoMove              = 0x0002
+	swpNoZOrder            = 0x0004
+	swpNoActivate          = 0x0010
+	swpShowWindow          = 0x0040
+	swpHideWindow          = 0x0080
+	swpAsyncWindowPos      = 0x4000
+	gwHwndPrev             = 3
+	gwOwner                = 4
+	wineventOutCtx         = 0x0000
+	evSysForegnd           = 0x0003
+	evSysMenuPopupStart    = 0x0006
+	evObjectCreate         = 0x8000
+	evObjectReorder        = 0x8004
+	evObjectLocationChange = 0x800B
+	evObjectUncloaked      = 0x8018
+	objidWindow            = 0
+	spiSetCursors          = 0x0057
+	processQueryLimitedInfo = 0x1000
 
 	enumCurrentSettings = 0xFFFFFFFF
 	displayDevActive    = 0x00000001
@@ -62,6 +73,10 @@ const (
 
 var (
 	modGDI32                       = windows.NewLazySystemDLL("gdi32.dll")
+	modMagnification               = windows.NewLazySystemDLL("Magnification.dll")
+	procMagInitialize              = modMagnification.NewProc("MagInitialize")
+	procMagUninitialize            = modMagnification.NewProc("MagUninitialize")
+	procMagShowSystemCursor        = modMagnification.NewProc("MagShowSystemCursor")
 	procGetStockObject             = modGDI32.NewProc("GetStockObject")
 	procSetLayeredWindowAttributes = user32.NewProc("SetLayeredWindowAttributes")
 	procSetWindowDisplayAffinity   = user32.NewProc("SetWindowDisplayAffinity")
@@ -83,6 +98,13 @@ var (
 	procEnumDisplayDevicesW        = user32.NewProc("EnumDisplayDevicesW")
 	procEnumDisplaySettingsW       = user32.NewProc("EnumDisplaySettingsW")
 	procChangeDisplaySettingsExW   = user32.NewProc("ChangeDisplaySettingsExW")
+	procCreateCursor               = user32.NewProc("CreateCursor")
+	procDestroyCursor              = user32.NewProc("DestroyCursor")
+	procCopyIcon                   = user32.NewProc("CopyIcon")
+	procSetSystemCursor            = user32.NewProc("SetSystemCursor")
+	procSystemParametersInfoW      = user32.NewProc("SystemParametersInfoW")
+	procOpenProcess                = kernel32.NewProc("OpenProcess")
+	procQueryFullProcessImageNameW = kernel32.NewProc("QueryFullProcessImageNameW")
 
 	privacyClassOnce   sync.Once
 	privacyClassErr    error
@@ -90,9 +112,19 @@ var (
 	privacyEnumCB      uintptr
 	privacyEnumMu      sync.Mutex
 	privacyEnumRects   []winRect
+	privacyWinEnumOnce sync.Once
+	privacyWinEnumCB   uintptr
+	privacyWinEnumMu   sync.Mutex
+	privacyWinEnumList []uintptr
 	privacyHookOnce    sync.Once
 	privacyHookCB      uintptr
 	activePrivacy      atomic.Pointer[PrivacyScreen]
+
+	standardOCRCursors = []uintptr{
+		32512, 32513, 32514, 32515, 32516,
+		32631, 32642, 32643, 32644, 32645,
+		32646, 32648, 32649, 32650, 32651,
+	}
 )
 
 type winRect struct {
@@ -180,14 +212,119 @@ type privacyWindowEntry struct {
 // and suppresses taskbar thumbnail previews / explorer popups above them.
 // Requires Windows 10 2004+ (WDA_EXCLUDEFROMCAPTURE).
 type PrivacyScreen struct {
-	mu       sync.Mutex
-	enabled  bool
-	starting bool
-	closed   bool
-	closing  atomic.Bool
-	ctrlHwnd uintptr
-	windows  []privacyWindowEntry
-	done     chan struct{}
+	mu             sync.Mutex
+	enabled        bool
+	starting       bool
+	closed         bool
+	closing        atomic.Bool
+	enforcePending atomic.Bool
+	ctrlHwnd       uintptr
+	windows        []privacyWindowEntry
+	done           chan struct{}
+}
+
+type privacyCursorHider struct {
+	usingMag    bool
+	magInited   bool
+	usingSysCur bool
+	blank       uintptr
+	saved       map[uintptr]uintptr
+}
+
+func (h *privacyCursorHider) Hide(hInst uintptr) {
+	if procMagInitialize.Find() == nil && procMagShowSystemCursor.Find() == nil {
+		if ok, _, _ := procMagInitialize.Call(); ok != 0 {
+			h.magInited = true
+			if shown, _, _ := procMagShowSystemCursor.Call(0); shown != 0 {
+				h.usingMag = true
+				return
+			}
+			if procMagUninitialize.Find() == nil {
+				_, _, _ = procMagUninitialize.Call()
+			}
+			h.magInited = false
+		}
+	}
+
+	// Fallback: replace standard system cursors with a 1x1 transparent cursor.
+	andMask := [1]byte{0xFF}
+	xorMask := [1]byte{0x00}
+	blank, _, _ := procCreateCursor.Call(
+		hInst, 0, 0, 1, 1,
+		uintptr(unsafe.Pointer(&andMask[0])),
+		uintptr(unsafe.Pointer(&xorMask[0])),
+	)
+	if blank == 0 {
+		return
+	}
+	h.blank = blank
+	h.saved = make(map[uintptr]uintptr, len(standardOCRCursors))
+	replaced := false
+	for _, id := range standardOCRCursors {
+		orig, _, _ := procLoadCursorW.Call(0, id)
+		if orig != 0 {
+			if dup, _, _ := procCopyIcon.Call(orig); dup != 0 {
+				h.saved[id] = dup
+			}
+		}
+		if dupBlank, _, _ := procCopyIcon.Call(blank); dupBlank != 0 {
+			if ok, _, _ := procSetSystemCursor.Call(dupBlank, id); ok != 0 {
+				replaced = true
+			} else {
+				_, _, _ = procDestroyCursor.Call(dupBlank)
+			}
+		}
+	}
+	h.usingSysCur = replaced
+}
+
+func (h *privacyCursorHider) Reassert() {
+	if h.usingMag && procMagShowSystemCursor.Find() == nil {
+		_, _, _ = procMagShowSystemCursor.Call(0)
+	}
+}
+
+func (h *privacyCursorHider) Restore() {
+	if h.usingMag {
+		if procMagShowSystemCursor.Find() == nil {
+			_, _, _ = procMagShowSystemCursor.Call(1)
+		}
+		h.usingMag = false
+	}
+	if h.magInited {
+		if procMagUninitialize.Find() == nil {
+			_, _, _ = procMagUninitialize.Call()
+		}
+		h.magInited = false
+	}
+	if h.usingSysCur {
+		allRestored := len(h.saved) > 0
+		for id, saved := range h.saved {
+			if dup, _, _ := procCopyIcon.Call(saved); dup != 0 {
+				if ok, _, _ := procSetSystemCursor.Call(dup, id); ok == 0 {
+					_, _, _ = procDestroyCursor.Call(dup)
+					allRestored = false
+				}
+			} else {
+				allRestored = false
+			}
+			_, _, _ = procDestroyCursor.Call(saved)
+		}
+		h.saved = nil
+		if !allRestored {
+			_, _, _ = procSystemParametersInfoW.Call(spiSetCursors, 0, 0, 0)
+		}
+		h.usingSysCur = false
+	} else {
+		for _, saved := range h.saved {
+			_, _, _ = procDestroyCursor.Call(saved)
+		}
+		h.saved = nil
+	}
+	if h.blank != 0 {
+		_, _, _ = procDestroyCursor.Call(h.blank)
+		h.blank = 0
+	}
 }
 
 // NewPrivacyScreen constructs a disabled privacy screen controller.
@@ -276,10 +413,146 @@ func (p *PrivacyScreen) Close() {
 
 func isSuppressedPopupClass(className string) bool {
 	switch className {
-	case "TaskListThumbnailWnd", "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland", "Xaml_WindowedPopupClass":
+	case "TaskListThumbnailWnd",
+		"TaskListOverlayWnd",
+		"NotifyIconOverflowWindow",
+		"TopLevelWindowForOverflowXamlIsland",
+		"Xaml_WindowedPopupClass",
+		"PopupHost",
+		"tooltips_class32":
 		return true
 	default:
 		return false
+	}
+}
+
+func isAlwaysSuppressedPopupClass(className string) bool {
+	switch className {
+	case "TaskListThumbnailWnd",
+		"TaskListOverlayWnd",
+		"NotifyIconOverflowWindow",
+		"TopLevelWindowForOverflowXamlIsland":
+		return true
+	default:
+		return false
+	}
+}
+
+func isTaskbarWindowClass(className string) bool {
+	switch className {
+	case "Shell_TrayWnd", "Shell_SecondaryTrayWnd":
+		return true
+	default:
+		return false
+	}
+}
+
+func isShellProcessName(baseLower string) bool {
+	switch baseLower {
+	case "explorer.exe", "shellhost.exe", "shellexperiencehost.exe":
+		return true
+	default:
+		return false
+	}
+}
+
+func getProcessBaseName(pid uint32) string {
+	if pid == 0 {
+		return ""
+	}
+	hProc, _, _ := procOpenProcess.Call(processQueryLimitedInfo, 0, uintptr(pid))
+	if hProc == 0 {
+		return ""
+	}
+	defer windows.CloseHandle(windows.Handle(hProc))
+	var buf [512]uint16
+	size := uint32(len(buf))
+	ok, _, _ := procQueryFullProcessImageNameW.Call(hProc, 0, uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)))
+	if ok == 0 || size == 0 {
+		return ""
+	}
+	full := syscall.UTF16ToString(buf[:size])
+	if idx := strings.LastIndexAny(full, `\/`); idx >= 0 {
+		full = full[idx+1:]
+	}
+	return strings.ToLower(full)
+}
+
+func shouldSuppressPopup(hwnd uintptr, cls string, explorerPID uint32) bool {
+	if !isSuppressedPopupClass(cls) {
+		return false
+	}
+	if isAlwaysSuppressedPopupClass(cls) {
+		return true
+	}
+	pid := getWindowPID(hwnd)
+	if explorerPID != 0 && pid == explorerPID {
+		return true
+	}
+	if owner, _, _ := procGetWindow.Call(hwnd, gwOwner); owner != 0 {
+		if (explorerPID != 0 && getWindowPID(owner) == explorerPID) || isTaskbarWindowClass(getWindowClassName(owner)) {
+			return true
+		}
+	}
+	if cls == "Xaml_WindowedPopupClass" || cls == "PopupHost" {
+		return isShellProcessName(getProcessBaseName(pid))
+	}
+	return false
+}
+
+func suppressPopupWindow(hwnd uintptr) {
+	_, _, _ = procPostMessageW.Call(hwnd, wmCancelMode, 0, 0)
+	_, _, _ = procShowWindowAsync.Call(hwnd, swHide)
+	_, _, _ = procSetWindowPos.Call(
+		hwnd,
+		hwndBottom,
+		0, 0, 0, 0,
+		swpNoMove|swpNoSize|swpNoActivate|swpHideWindow|swpAsyncWindowPos,
+	)
+}
+
+func enumTopLevelWindows() []uintptr {
+	privacyWinEnumOnce.Do(func() {
+		privacyWinEnumCB = syscall.NewCallback(func(hwnd, lParam uintptr) uintptr {
+			privacyWinEnumList = append(privacyWinEnumList, hwnd)
+			return 1
+		})
+	})
+	privacyWinEnumMu.Lock()
+	privacyWinEnumList = privacyWinEnumList[:0]
+	_, _, _ = procEnumWindows.Call(privacyWinEnumCB, 0)
+	list := append([]uintptr(nil), privacyWinEnumList...)
+	privacyWinEnumMu.Unlock()
+	return list
+}
+
+func (p *PrivacyScreen) isOverlayWindow(hwnd uintptr) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, e := range p.windows {
+		if e.hwnd == hwnd {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *PrivacyScreen) postEnforce() {
+	if p.closing.Load() {
+		return
+	}
+	if !p.enforcePending.CompareAndSwap(false, true) {
+		return
+	}
+	p.mu.Lock()
+	ch := p.ctrlHwnd
+	p.mu.Unlock()
+	if ch == 0 {
+		p.enforcePending.Store(false)
+		return
+	}
+	if ok, _, _ := procPostMessageW.Call(ch, wmAppEnforce, 0, 0); ok == 0 {
+		p.enforcePending.Store(false)
 	}
 }
 
@@ -406,6 +679,7 @@ func (p *PrivacyScreen) destroyOverlays(entries []privacyWindowEntry) {
 }
 
 func (p *PrivacyScreen) enforceZOrderAndSuppressPreviews() {
+	p.enforcePending.Store(false)
 	if p.closing.Load() {
 		return
 	}
@@ -421,34 +695,38 @@ func (p *PrivacyScreen) enforceZOrderAndSuppressPreviews() {
 		overlaySet[e.hwnd] = true
 	}
 
-	// Hide taskbar thumbnail preview windows and explorer popups sitting above our privacy screen.
 	explorerPID := getExplorerPID()
-	thumbCls, _ := syscall.UTF16PtrFromString("TaskListThumbnailWnd")
-	if thumbHwnd, _, _ := procFindWindowW.Call(uintptr(unsafe.Pointer(thumbCls)), 0); thumbHwnd != 0 {
-		if vis, _, _ := procIsWindowVisible.Call(thumbHwnd); vis != 0 {
-			_, _, _ = procShowWindowAsync.Call(thumbHwnd, swHide)
+	topWindows := enumTopLevelWindows()
+	seenOverlays := 0
+	needsTopmost := false
+
+	for _, hwnd := range topWindows {
+		if overlaySet[hwnd] {
+			seenOverlays++
+			continue
+		}
+		if vis, _, _ := procIsWindowVisible.Call(hwnd); vis == 0 {
+			continue
+		}
+		cls := getWindowClassName(hwnd)
+		if shouldSuppressPopup(hwnd, cls, explorerPID) {
+			suppressPopupWindow(hwnd)
+		}
+		if seenOverlays < len(entries) {
+			needsTopmost = true
+			if isTaskbarWindowClass(cls) {
+				_, _, _ = procSetWindowPos.Call(
+					hwnd,
+					entries[0].hwnd,
+					0, 0, 0, 0,
+					swpNoMove|swpNoSize|swpNoActivate|swpAsyncWindowPos,
+				)
+			}
 		}
 	}
 
-	for _, e := range entries {
-		prev, _, _ := procGetWindow.Call(e.hwnd, gwHwndPrev)
-		for hops := 0; prev != 0 && hops < 48; hops++ {
-			if !overlaySet[prev] {
-				if vis, _, _ := procIsWindowVisible.Call(prev); vis != 0 {
-					cls := getWindowClassName(prev)
-					if isSuppressedPopupClass(cls) {
-						if cls == "TaskListThumbnailWnd" || explorerPID == 0 || getWindowPID(prev) == explorerPID {
-							_, _, _ = procShowWindowAsync.Call(prev, swHide)
-						}
-					}
-				}
-			}
-			nextPrev, _, _ := procGetWindow.Call(prev, gwHwndPrev)
-			prev = nextPrev
-		}
-
-		// Ensure this overlay window remains topmost at exact monitor bounds.
-		if topPrev, _, _ := procGetWindow.Call(e.hwnd, gwHwndPrev); topPrev != 0 {
+	if needsTopmost {
+		for _, e := range entries {
 			w := e.rect.Right - e.rect.Left
 			h := e.rect.Bottom - e.rect.Top
 			_, _, _ = procSetWindowPos.Call(
@@ -514,6 +792,10 @@ func (p *PrivacyScreen) runWindow(errCh chan<- error, doneCh chan<- struct{}) {
 	activePrivacy.Store(p)
 	defer activePrivacy.CompareAndSwap(p, nil)
 
+	var hider privacyCursorHider
+	hider.Hide(hInst)
+	defer hider.Restore()
+
 	// Install WinEvent hooks for immediate reaction to taskbar previews/popups/focus changes.
 	privacyHookOnce.Do(func() {
 		privacyHookCB = syscall.NewCallback(func(hHook uintptr, event uint32, hwnd uintptr, idObject, idChild int32, idThread, time uint32) uintptr {
@@ -521,28 +803,31 @@ func (p *PrivacyScreen) runWindow(errCh chan<- error, doneCh chan<- struct{}) {
 				return 0
 			}
 			ps := activePrivacy.Load()
-			if ps == nil || ps.closing.Load() {
+			if ps == nil || ps.closing.Load() || ps.isOverlayWindow(hwnd) {
 				return 0
 			}
 			cls := getWindowClassName(hwnd)
-			if isSuppressedPopupClass(cls) {
-				if cls == "TaskListThumbnailWnd" || getWindowPID(hwnd) == getExplorerPID() {
-					_, _, _ = procShowWindowAsync.Call(hwnd, swHide)
+			if shouldSuppressPopup(hwnd, cls, getExplorerPID()) {
+				suppressPopupWindow(hwnd)
+				ps.postEnforce()
+				return 0
+			}
+			if event == evObjectLocationChange {
+				if isTaskbarWindowClass(cls) {
+					ps.postEnforce()
 				}
+				return 0
 			}
-			ps.mu.Lock()
-			ch := ps.ctrlHwnd
-			ps.mu.Unlock()
-			if ch != 0 {
-				_, _, _ = procPostMessageW.Call(ch, wmAppEnforce, 0, 0)
-			}
+			ps.postEnforce()
 			return 0
 		})
 	})
 	var hooks []uintptr
 	for _, ev := range [][2]uint32{
-		{evSysForegnd, evMenuStart},
-		{evObjectShow, evObjectShow},
+		{evSysForegnd, evSysMenuPopupStart},
+		{evObjectCreate, evObjectReorder},
+		{evObjectLocationChange, evObjectLocationChange},
+		{evObjectUncloaked, evObjectUncloaked},
 	} {
 		h, _, _ := procSetWinEventHook.Call(
 			uintptr(ev[0]),
@@ -586,6 +871,8 @@ func (p *PrivacyScreen) runWindow(errCh chan<- error, doneCh chan<- struct{}) {
 				p.ctrlHwnd = next[0].hwnd
 				p.mu.Unlock()
 				_, _, _ = procSetTimer.Call(next[0].hwnd, privacyTimerID, privacyTimerMs, 0)
+				hider.Reassert()
+				p.enforceZOrderAndSuppressPreviews()
 			}
 			continue
 		}

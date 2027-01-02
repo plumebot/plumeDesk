@@ -33,6 +33,8 @@ import {
   hideAndroidSoftKeyboard,
   copyToClipboard,
   onHotkeyEvent,
+  isWindowForeground,
+  onWindowForegroundChange,
 } from '@/bridge/native';
 import VirtualMousePad from './VirtualMousePad.vue';
 import MobileKeyboardPanel from './MobileKeyboardPanel.vue';
@@ -169,30 +171,35 @@ function clampHudPos() {
 
 let hudDragActive = false;
 let hudDragMoved = false;
+let hudPointerId: number | null = null;
+let hudSuppressBodyClickUntil = 0;
 let hudDragStartX = 0;
 let hudDragStartY = 0;
 let hudOrigX = 0;
 let hudOrigY = 0;
 
 function onHudPointerDown(e: PointerEvent) {
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  if ((e.target as HTMLElement | null)?.closest('.hud-fold-btn')) return;
   hudDragActive = true;
   hudDragMoved = false;
+  hudPointerId = e.pointerId;
   hudDragStartX = e.clientX;
   hudDragStartY = e.clientY;
   const rect = hudEl.value?.getBoundingClientRect();
   hudOrigX = rect ? rect.left : Math.max(4, window.innerWidth - 220);
   hudOrigY = rect ? rect.top : 8;
-  try {
-    (e.currentTarget as HTMLElement)?.setPointerCapture?.(e.pointerId);
-  } catch {}
 }
 
 function onHudPointerMove(e: PointerEvent) {
-  if (!hudDragActive) return;
+  if (!hudDragActive || (hudPointerId !== null && e.pointerId !== hudPointerId)) return;
   const dx = e.clientX - hudDragStartX;
   const dy = e.clientY - hudDragStartY;
   if (!hudDragMoved && Math.hypot(dx, dy) > 8) {
     hudDragMoved = true;
+    try {
+      hudEl.value?.setPointerCapture?.(e.pointerId);
+    } catch {}
   }
   if (!hudDragMoved) return;
   hudPos.value = { x: hudOrigX + dx, y: hudOrigY + dy };
@@ -200,12 +207,16 @@ function onHudPointerMove(e: PointerEvent) {
 }
 
 function onHudPointerUp(e: PointerEvent) {
-  if (!hudDragActive) return;
+  if (!hudDragActive || (hudPointerId !== null && e.pointerId !== hudPointerId)) return;
+  const wasDragged = hudDragMoved;
   hudDragActive = false;
+  hudDragMoved = false;
+  hudPointerId = null;
   try {
-    (e.currentTarget as HTMLElement)?.releasePointerCapture?.(e.pointerId);
+    hudEl.value?.releasePointerCapture?.(e.pointerId);
   } catch {}
-  if (hudDragMoved && hudPos.value) {
+  if (wasDragged && hudPos.value) {
+    hudSuppressBodyClickUntil = performance.now() + 250;
     clampHudPos();
     try {
       localStorage.setItem(HUD_POS_KEY, JSON.stringify(hudPos.value));
@@ -213,17 +224,17 @@ function onHudPointerUp(e: PointerEvent) {
   }
 }
 
-function toggleHudCollapsed() {
-  if (hudDragMoved) return;
+function toggleHudCollapsed(e?: MouseEvent) {
   hudCollapsed.value = !hudCollapsed.value;
   try {
     localStorage.setItem(HUD_COLLAPSED_KEY, hudCollapsed.value ? '1' : '0');
   } catch {}
+  (e?.currentTarget as HTMLElement | null)?.blur?.();
   nextTick(() => clampHudPos());
 }
 
 function onHudBodyClick() {
-  if (hudDragMoved) return;
+  if (performance.now() < hudSuppressBodyClickUntil) return;
   drawerOpen.value = !drawerOpen.value;
 }
 
@@ -355,13 +366,14 @@ let physGamepad: InstanceType<typeof PhysicalGamepadController> | null = null;
 let padManager: InstanceType<typeof VirtualGamepadManager> | null = null;
 let fileClient: InstanceType<typeof FileTransferClient> | null = null;
 let offHotkey: (() => void) | null = null;
+let offForeground: (() => void) | null = null;
 let gestureHintTimer: ReturnType<typeof setTimeout> | null = null;
 let lastClipText = '';
 let pendingClipText = '';
 let onTrackFn: ((s: MediaStream) => void) | null = null;
 
 function isSessionActive() {
-  return state.view === 'remote' && !drawerOpen.value && !filePanelOpen.value;
+  return state.view === 'remote' && !drawerOpen.value && !filePanelOpen.value && !unlockModalOpen.value;
 }
 
 function sendModeUpdate() {
@@ -779,6 +791,7 @@ onMounted(async () => {
     pcInput = new PCInputController(videoEl.value, props.client, isSessionActive, {
       getFallbackSize,
       disableMouse: isTouch,
+      shouldIgnoreMetaKeys: () => state.platform === 'pc' && !state.prefs.globalHotkeys,
       onBeforePaste: () => {
         if (!state.prefs.autoClip) return;
         navigator.clipboard?.readText?.().then((t) => {
@@ -841,9 +854,13 @@ onMounted(async () => {
 
   if (state.platform === 'pc') {
     offHotkey = onHotkeyEvent(({ code, down }) => {
-      if (isSessionActive()) {
-        props.client.sendKey(code, down);
-      }
+      pcInput?.handleExternalKey(code, down);
+    });
+    offForeground = onWindowForegroundChange((fg) => {
+      pcInput?.setNativeForeground(fg);
+    });
+    void isWindowForeground().then((fg) => {
+      pcInput?.setNativeForeground(fg);
     });
   }
 
@@ -970,6 +987,8 @@ onBeforeUnmount(() => {
   hideAndroidSoftKeyboard();
   offHotkey?.();
   offHotkey = null;
+  offForeground?.();
+  offForeground = null;
   void setGlobalHotkeyHook(false);
   setRemoteMobileMode(false);
   pcInput?.destroy();
@@ -1331,7 +1350,7 @@ onBeforeUnmount(() => {
       @pointerup.stop="onHudPointerUp"
       @pointercancel.stop="onHudPointerUp"
       @touchstart.stop
-      @touchmove.stop.prevent
+      @touchmove.stop
       @touchend.stop
     >
       <div class="hud-body" @click.stop="onHudBodyClick">
@@ -1352,7 +1371,9 @@ onBeforeUnmount(() => {
         class="hud-fold-btn"
         :title="hudCollapsed ? '展开状态栏' : '折叠状态栏'"
         @pointerdown.stop
-        @click.stop="toggleHudCollapsed"
+        @mousedown.stop
+        @touchstart.stop
+        @click.stop="toggleHudCollapsed($event)"
       >
         <ChevronLeft v-if="hudCollapsed" :size="12" />
         <ChevronRight v-else :size="12" />
@@ -1558,6 +1579,7 @@ onBeforeUnmount(() => {
   color: #d4d4d8; background: rgba(255, 255, 255, 0.08);
 }
 .hud-fold-btn:hover { background: rgba(255, 255, 255, 0.18); color: #fff; }
+.hud-fold-btn svg { pointer-events: none; }
 
 .lock-bar {
   position: fixed; top: 38px; left: 50%; transform: translateX(-50%); z-index: 33;

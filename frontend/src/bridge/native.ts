@@ -28,6 +28,7 @@ interface WailsAppBinding {
   InstallHostService?: (serverUrl: string, hostToken: string, deviceName: string, insecure: boolean) => Promise<string>;
   UninstallHostService?: () => Promise<string>;
   SetGlobalHotkeyHook?: (enabled: boolean) => Promise<boolean>;
+  IsWindowForeground?: () => Promise<boolean>;
   SetAutoStart?: (enabled: boolean) => Promise<boolean>;
   GetAutoStart?: () => Promise<boolean>;
   SyncTrayContext?: (serverUrl: string, hostToken: string, deviceName: string, insecure: boolean) => Promise<void>;
@@ -93,7 +94,7 @@ export async function getAppVersion(): Promise<string> {
       return window.PlumeAndroid.getVersion();
     } catch {}
   }
-  return '0.1.3';
+  return '0.1.4';
 }
 
 export function minimizeWindow(): void {
@@ -178,6 +179,22 @@ export async function setGlobalHotkeyHook(enabled: boolean): Promise<boolean> {
     return window.go.main.App.SetGlobalHotkeyHook(enabled);
   }
   return false;
+}
+
+export async function isWindowForeground(): Promise<boolean> {
+  if (window.go?.main?.App?.IsWindowForeground) {
+    try {
+      return Boolean(await window.go.main.App.IsWindowForeground());
+    } catch {}
+  }
+  return typeof document === 'undefined' ? true : document.hasFocus();
+}
+
+export function onWindowForegroundChange(cb: (foreground: boolean) => void): () => void {
+  const off = window.runtime?.EventsOn?.('window:foreground', (data) => {
+    if (typeof data === 'boolean') cb(data);
+  });
+  return () => off?.();
 }
 
 export async function getAutoStart(): Promise<boolean> {

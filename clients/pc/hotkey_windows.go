@@ -18,10 +18,12 @@ const (
 	wmSysKeyDown = 0x0104
 	wmSysKeyUp   = 0x0105
 	pmNoRemove   = 0x0000
-	vkLWin       = 0x5B
-	vkRWin       = 0x5C
-	vkTab        = 0x09
-	llkhfAltDown = 0x20
+	vkLWin             = 0x5B
+	vkRWin             = 0x5C
+	vkTab              = 0x09
+	llkhfAltDown       = 0x20
+	evSystemForeground = 0x0003
+	wineventOutCtx     = 0x0000
 )
 
 type kbdLLHookStruct struct {
@@ -48,8 +50,12 @@ var (
 	procGetWindowThreadPID   = modUser32.NewProc("GetWindowThreadProcessId")
 	procGetCurrentProcessId  = modKernel32.NewProc("GetCurrentProcessId")
 	procRtlMoveMemory        = modKernel32.NewProc("RtlMoveMemory")
+	procSetWinEventHook      = modUser32.NewProc("SetWinEventHook")
+	procUnhookWinEvent       = modUser32.NewProc("UnhookWinEvent")
 	activeHotkeyController   atomic.Pointer[hotkeyController]
+	activeFgWatcher          atomic.Pointer[foregroundWatcher]
 	globalHotkeyHookCallback = syscall.NewCallback(lowLevelKeyboardProc)
+	fgWinEventCallback       = syscall.NewCallback(foregroundWinEventProc)
 )
 
 func isOwnWindowForeground() bool {
@@ -64,36 +70,56 @@ func isOwnWindowForeground() bool {
 }
 
 func lowLevelKeyboardProc(nCode uintptr, wParam uintptr, lParam uintptr) uintptr {
-	if int32(nCode) >= 0 && lParam != 0 && isOwnWindowForeground() {
+	if int32(nCode) >= 0 && lParam != 0 {
 		var ks kbdLLHookStruct
 		procRtlMoveMemory.Call(
 			uintptr(unsafe.Pointer(&ks)),
 			lParam,
 			unsafe.Sizeof(ks),
 		)
+		hc := activeHotkeyController.Load()
 		var code string
+		var swallowedFlag *atomic.Bool
 		switch ks.VkCode {
 		case vkLWin:
 			code = "MetaLeft"
+			if hc != nil {
+				swallowedFlag = &hc.swallowedLWin
+			}
 		case vkRWin:
 			code = "MetaRight"
+			if hc != nil {
+				swallowedFlag = &hc.swallowedRWin
+			}
 		case vkTab:
-			if (ks.Flags & llkhfAltDown) != 0 {
+			if hc != nil && ((ks.Flags&llkhfAltDown) != 0 || hc.swallowedTab.Load()) {
+				code = "Tab"
+				swallowedFlag = &hc.swallowedTab
+			} else if (ks.Flags & llkhfAltDown) != 0 {
 				code = "Tab"
 			}
 		}
-		if code != "" {
-			down := wParam == wmKeyDown || wParam == wmSysKeyDown
-			if wParam == wmKeyDown || wParam == wmSysKeyDown || wParam == wmKeyUp || wParam == wmSysKeyUp {
-				if hc := activeHotkeyController.Load(); hc != nil {
-					select {
-					case hc.eventCh <- hotkeyEvent{code: code, down: down}:
-					default:
-					}
+		if code != "" && hc != nil {
+			isDown := wParam == wmKeyDown || wParam == wmSysKeyDown
+			isUp := wParam == wmKeyUp || wParam == wmSysKeyUp
+			if isDown && isOwnWindowForeground() {
+				if swallowedFlag != nil {
+					swallowedFlag.Store(true)
 				}
+				select {
+				case hc.eventCh <- hotkeyEvent{code: code, down: true}:
+				default:
+				}
+				// Swallow local Win / Alt+Tab so they are forwarded solely to the remote session.
+				return 1
 			}
-			// Swallow local Win / Alt+Tab so they are forwarded solely to the remote session.
-			return 1
+			if isUp && swallowedFlag != nil && swallowedFlag.CompareAndSwap(true, false) {
+				select {
+				case hc.eventCh <- hotkeyEvent{code: code, down: false}:
+				default:
+				}
+				return 1
+			}
 		}
 	}
 	r, _, _ := procCallNextHookEx.Call(0, nCode, wParam, lParam)
@@ -101,14 +127,17 @@ func lowLevelKeyboardProc(nCode uintptr, wParam uintptr, lParam uintptr) uintptr
 }
 
 type hotkeyController struct {
-	mu       sync.Mutex
-	enabled  bool
-	threadID uint32
-	done     chan struct{}
-	eventCh  chan hotkeyEvent
-	onKey    func(code string, down bool)
-	stopOnce sync.Once
-	stopDisp chan struct{}
+	mu            sync.Mutex
+	enabled       bool
+	threadID      uint32
+	done          chan struct{}
+	eventCh       chan hotkeyEvent
+	onKey         func(code string, down bool)
+	swallowedLWin atomic.Bool
+	swallowedRWin atomic.Bool
+	swallowedTab  atomic.Bool
+	stopOnce      sync.Once
+	stopDisp      chan struct{}
 }
 
 func newHotkeyController() *hotkeyController {
@@ -221,4 +250,111 @@ func (h *hotkeyController) SetEnabled(enabled bool) bool {
 	h.done = done
 	h.enabled = true
 	return true
+}
+
+func foregroundWinEventProc(hHook, event, hwnd uintptr, idObject, idChild int32, idThread, time uint32) uintptr {
+	fw := activeFgWatcher.Load()
+	if fw == nil {
+		return 0
+	}
+	fw.notifyCurrent()
+	return 0
+}
+
+type foregroundWatcher struct {
+	mu       sync.Mutex
+	threadID uint32
+	done     chan struct{}
+	closed   bool
+	lastFg   atomic.Int32
+	onChange func(fg bool)
+}
+
+func (fw *foregroundWatcher) notifyCurrent() {
+	fg := isOwnWindowForeground()
+	next := int32(0)
+	if fg {
+		next = 1
+	}
+	if fw.lastFg.Swap(next) == next {
+		return
+	}
+	if fw.onChange != nil {
+		go fw.onChange(fg)
+	}
+}
+
+func startForegroundWatcher(onChange func(fg bool)) *foregroundWatcher {
+	fw := &foregroundWatcher{
+		onChange: onChange,
+		done:     make(chan struct{}),
+	}
+	fw.lastFg.Store(-1)
+	activeFgWatcher.Store(fw)
+
+	ready := make(chan uint32, 1)
+	go func() {
+		defer close(fw.done)
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		// Ensure this OS thread has a message queue before PostThreadMessageW can target it.
+		var initMsg winMsg
+		procPeekMessageW.Call(uintptr(unsafe.Pointer(&initMsg)), 0, 0, 0, pmNoRemove)
+
+		tid, _, _ := procGetCurrentThreadId.Call()
+		hook, _, _ := procSetWinEventHook.Call(
+			evSystemForeground,
+			evSystemForeground,
+			0,
+			fgWinEventCallback,
+			0, 0,
+			wineventOutCtx,
+		)
+		ready <- uint32(tid)
+		fw.notifyCurrent()
+
+		var m winMsg
+		for {
+			ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
+			if int32(ret) <= 0 {
+				break
+			}
+			procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+			procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+		}
+		if hook != 0 {
+			procUnhookWinEvent.Call(hook)
+		}
+	}()
+
+	tid := <-ready
+	fw.mu.Lock()
+	fw.threadID = tid
+	fw.mu.Unlock()
+	return fw
+}
+
+func (fw *foregroundWatcher) Close() {
+	if fw == nil {
+		return
+	}
+	fw.mu.Lock()
+	if fw.closed {
+		done := fw.done
+		fw.mu.Unlock()
+		<-done
+		return
+	}
+	fw.closed = true
+	tid := fw.threadID
+	fw.threadID = 0
+	done := fw.done
+	fw.mu.Unlock()
+
+	activeFgWatcher.CompareAndSwap(fw, nil)
+	if tid != 0 {
+		procPostThreadMessageW.Call(uintptr(tid), wmQuit, 0, 0)
+	}
+	<-done
 }
