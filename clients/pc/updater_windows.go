@@ -7,6 +7,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,7 +24,16 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-const maxUpdateArchiveBytes int64 = 512 << 20 // 512 MiB
+const (
+	maxUpdateArchiveBytes int64 = 512 << 20 // 512 MiB
+	maxManifestBytes      int64 = 4 << 20
+)
+
+// ManifestFetchResult returns the raw update-manifest.json text and the winning source URL.
+type ManifestFetchResult struct {
+	Body    string `json:"body"`
+	UsedURL string `json:"usedUrl"`
+}
 
 var updateRunning atomic.Bool
 
@@ -57,13 +68,253 @@ func emitProgress(ctx context.Context, stage string, percent int, msg string) {
 	}
 }
 
+func fetchManifestSingle(ctx context.Context, client *http.Client, rawURL string) (string, error) {
+	if err := validateHTTPSURL(rawURL); err != nil {
+		return "", err
+	}
+	reqURL := strings.TrimSpace(rawURL)
+	if strings.Contains(reqURL, "?") {
+		reqURL += fmt.Sprintf("&t=%d", time.Now().Unix())
+	} else {
+		reqURL += fmt.Sprintf("?t=%d", time.Now().Unix())
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "PlumeDesk-Updater")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxManifestBytes))
+	if err != nil {
+		return "", err
+	}
+	var chk map[string]any
+	if err := json.Unmarshal(body, &chk); err != nil || strings.TrimSpace(fmt.Sprint(chk["version"])) == "" || chk["version"] == nil {
+		return "", errors.New("更新清单 JSON 格式无效")
+	}
+	return string(body), nil
+}
+
+func raceFetchManifestWithClient(parent context.Context, client *http.Client, urls []string) (ManifestFetchResult, error) {
+	if len(urls) == 0 {
+		return ManifestFetchResult{}, errors.New("未提供更新清单地址")
+	}
+	// Race first 2 distinct URLs in parallel for fast response across both VPN and mainland networks.
+	raceCount := len(urls)
+	if raceCount > 2 {
+		raceCount = 2
+	}
+	type raceRes struct {
+		body string
+		url  string
+		err  error
+	}
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	ch := make(chan raceRes, raceCount)
+	for i := 0; i < raceCount; i++ {
+		u := urls[i]
+		go func() {
+			b, err := fetchManifestSingle(ctx, client, u)
+			ch <- raceRes{body: b, url: u, err: err}
+		}()
+	}
+	var lastErr error
+	for i := 0; i < raceCount; i++ {
+		r := <-ch
+		if r.err == nil {
+			cancel()
+			return ManifestFetchResult{Body: r.body, UsedURL: r.url}, nil
+		}
+		lastErr = r.err
+	}
+	for i := raceCount; i < len(urls); i++ {
+		b, err := fetchManifestSingle(parent, client, urls[i])
+		if err == nil {
+			return ManifestFetchResult{Body: b, UsedURL: urls[i]}, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = errors.New("无法拉取更新清单")
+	}
+	return ManifestFetchResult{}, lastErr
+}
+
+func fetchUpdateManifest(urls []string, vpnActive bool, proxyClient, directClient *http.Client) (ManifestFetchResult, error) {
+	clean := make([]string, 0, len(urls))
+	seen := make(map[string]bool)
+	directURLs := make([]string, 0, 1)
+	mirrorURLs := make([]string, 0, len(urls))
+	for _, raw := range urls {
+		u := strings.TrimSpace(raw)
+		if u == "" || seen[u] {
+			continue
+		}
+		if err := validateHTTPSURL(u); err != nil {
+			continue
+		}
+		seen[u] = true
+		if strings.HasPrefix(strings.ToLower(u), "https://github.com/") {
+			directURLs = append(directURLs, u)
+		} else {
+			mirrorURLs = append(mirrorURLs, u)
+		}
+	}
+	if vpnActive {
+		clean = append(clean, directURLs...)
+		clean = append(clean, mirrorURLs...)
+	} else {
+		if len(mirrorURLs) > 0 {
+			clean = append(clean, mirrorURLs[0])
+		}
+		clean = append(clean, directURLs...)
+		if len(mirrorURLs) > 1 {
+			clean = append(clean, mirrorURLs[1:]...)
+		}
+	}
+	if len(clean) == 0 {
+		return ManifestFetchResult{}, errors.New("没有有效的 HTTPS 更新清单地址")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	res, err := raceFetchManifestWithClient(ctx, proxyClient, clean)
+	if err == nil {
+		return res, nil
+	}
+	// If proxy failed (e.g. stale system proxy left behind after closing VPN), retry direct.
+	if directClient != nil {
+		dctx, dcancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer dcancel()
+		if dres, derr := raceFetchManifestWithClient(dctx, directClient, clean); derr == nil {
+			return dres, nil
+		}
+	}
+	return ManifestFetchResult{}, err
+}
+
+func downloadWithFallback(client *http.Client, urls []string, zipPath, expectedSHA string, ctx context.Context) (string, error) {
+	var lastErr error
+	for _, rawURL := range urls {
+		u := strings.TrimSpace(rawURL)
+		if u == "" {
+			continue
+		}
+		if err := validateHTTPSURL(u); err != nil {
+			lastErr = err
+			continue
+		}
+		resp, err := client.Get(u)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			lastErr = fmt.Errorf("下载失败: HTTP %d", resp.StatusCode)
+			continue
+		}
+		out, err := os.Create(zipPath)
+		if err != nil {
+			_ = resp.Body.Close()
+			return "", err
+		}
+		h := sha256.New()
+		total := resp.ContentLength
+		var written int64
+		lastPct := -1
+		buf := make([]byte, 64*1024)
+		limitedBody := io.LimitReader(resp.Body, maxUpdateArchiveBytes+1)
+		var copyErr error
+		for {
+			n, rerr := limitedBody.Read(buf)
+			if n > 0 {
+				written += int64(n)
+				if written > maxUpdateArchiveBytes {
+					copyErr = errors.New("更新包体积超出限制")
+					break
+				}
+				if _, werr := out.Write(buf[:n]); werr != nil {
+					copyErr = werr
+					break
+				}
+				_, _ = h.Write(buf[:n])
+				if total > 0 {
+					pct := int((written * 90) / total)
+					if pct > 90 {
+						pct = 90
+					}
+					if pct >= lastPct+5 || pct == 90 {
+						lastPct = pct
+						emitProgress(ctx, "downloading", pct, "正在下载更新包...")
+					}
+				}
+			}
+			if rerr == io.EOF {
+				break
+			}
+			if rerr != nil {
+				copyErr = rerr
+				break
+			}
+		}
+		_ = resp.Body.Close()
+		cerr := out.Close()
+		if copyErr != nil {
+			_ = os.Remove(zipPath)
+			lastErr = copyErr
+			continue
+		}
+		if cerr != nil {
+			_ = os.Remove(zipPath)
+			return "", cerr
+		}
+		actualSHA := hex.EncodeToString(h.Sum(nil))
+		if actualSHA != expectedSHA {
+			_ = os.Remove(zipPath)
+			lastErr = fmt.Errorf("SHA-256 校验失败: got %s, want %s", actualSHA, expectedSHA)
+			continue
+		}
+		return u, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("所有更新下载源均失败")
+	}
+	return "", lastErr
+}
+
 func downloadAndApplyUpdate(ctx context.Context, host *hostManager, rawURL, expectedSHA string) error {
+	return downloadAndApplyUpdateCandidates(ctx, host, []string{rawURL}, expectedSHA)
+}
+
+func downloadAndApplyUpdateCandidates(ctx context.Context, host *hostManager, urls []string, expectedSHA string) error {
 	if !updateRunning.CompareAndSwap(false, true) {
 		return fmt.Errorf("正在执行更新，请勿重复操作")
 	}
 	defer updateRunning.Store(false)
 
-	if err := validateHTTPSURL(rawURL); err != nil {
+	if len(urls) == 0 {
+		err := fmt.Errorf("未提供更新包下载地址")
+		emitProgress(ctx, "error", 0, err.Error())
+		return err
+	}
+	validURLs := make([]string, 0, len(urls))
+	for _, u := range urls {
+		if err := validateHTTPSURL(u); err == nil {
+			validURLs = append(validURLs, strings.TrimSpace(u))
+		}
+	}
+	if len(validURLs) == 0 {
+		err := fmt.Errorf("更新包下载地址必须为有效的 HTTPS URL")
 		emitProgress(ctx, "error", 0, err.Error())
 		return err
 	}
@@ -88,86 +339,17 @@ func downloadAndApplyUpdate(ctx context.Context, host *hostManager, rawURL, expe
 	zipPath := filepath.Join(tmpDir, "update.zip")
 	emitProgress(ctx, "downloading", 0, "正在下载更新包...")
 
-	client := &http.Client{
-		Timeout: 5 * time.Minute,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return fmt.Errorf("重定向次数过多")
-			}
-			if !strings.EqualFold(req.URL.Scheme, "https") {
-				return fmt.Errorf("禁止从 HTTPS 降级至非加密协议")
-			}
-			return nil
-		},
-	}
-	resp, err := client.Get(strings.TrimSpace(rawURL))
-	if err != nil {
-		emitProgress(ctx, "error", 0, "下载失败: "+err.Error())
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		err = fmt.Errorf("下载失败: HTTP %d", resp.StatusCode)
-		emitProgress(ctx, "error", 0, err.Error())
-		return err
-	}
-
-	out, err := os.Create(zipPath)
-	if err != nil {
-		return err
-	}
-	h := sha256.New()
-	total := resp.ContentLength
-	var written int64
-	lastPct := -1
-	buf := make([]byte, 64*1024)
-	limitedBody := io.LimitReader(resp.Body, maxUpdateArchiveBytes+1)
-	for {
-		n, rerr := limitedBody.Read(buf)
-		if n > 0 {
-			written += int64(n)
-			if written > maxUpdateArchiveBytes {
-				_ = out.Close()
-				err = fmt.Errorf("更新包体积超出限制")
-				emitProgress(ctx, "error", 0, err.Error())
-				return err
-			}
-			if _, werr := out.Write(buf[:n]); werr != nil {
-				_ = out.Close()
-				return werr
-			}
-			_, _ = h.Write(buf[:n])
-			if total > 0 {
-				pct := int((written * 90) / total)
-				if pct > 90 {
-					pct = 90
-				}
-				if pct >= lastPct+5 || pct == 90 {
-					lastPct = pct
-					emitProgress(ctx, "downloading", pct, "正在下载更新包...")
-				}
-			}
+	proxyClient := newProxyAwareHTTPClient(5 * time.Minute)
+	directClient := newDirectHTTPClient(5 * time.Minute)
+	if _, err = downloadWithFallback(proxyClient, validURLs, zipPath, exp, ctx); err != nil {
+		// Retry direct in case a stale system proxy caused download failures.
+		if _, derr := downloadWithFallback(directClient, validURLs, zipPath, exp, ctx); derr != nil {
+			emitProgress(ctx, "error", 0, "下载失败: "+err.Error())
+			return err
 		}
-		if rerr == io.EOF {
-			break
-		}
-		if rerr != nil {
-			_ = out.Close()
-			emitProgress(ctx, "error", 0, "下载中断: "+rerr.Error())
-			return rerr
-		}
-	}
-	if err := out.Close(); err != nil {
-		return err
 	}
 
 	emitProgress(ctx, "verifying", 92, "正在校验 SHA-256...")
-	actualSHA := hex.EncodeToString(h.Sum(nil))
-	if actualSHA != exp {
-		err = fmt.Errorf("SHA-256 校验失败: got %s, want %s", actualSHA, exp)
-		emitProgress(ctx, "error", 0, err.Error())
-		return err
-	}
 
 	extractDir := filepath.Join(tmpDir, "extract")
 	if err := unzipDir(zipPath, extractDir); err != nil {

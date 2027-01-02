@@ -3,7 +3,9 @@
 package host
 
 import (
+	"runtime"
 	"sync"
+	"time"
 	"unicode/utf16"
 	"unsafe"
 
@@ -133,30 +135,18 @@ type rawInput struct {
 	data      [32]byte
 }
 
-func sendRaw(in rawInput) {
-	_, _, _ = procSendInput.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in))
-}
-
-func sendMouse(mi mouseInput) {
-	var in rawInput
-	in.inputType = inputMouse
-	*(*mouseInput)(unsafe.Pointer(&in.data[0])) = mi
-	sendRaw(in)
-}
-
-func sendKeybd(ki keybdInput) {
-	var in rawInput
-	in.inputType = inputKeyboard
-	*(*keybdInput)(unsafe.Pointer(&in.data[0])) = ki
-	sendRaw(in)
-}
-
 func getSystemMetric(index int) int {
 	r, _, _ := procGetSystemMetrics.Call(uintptr(index))
 	return int(int32(r))
 }
 
-// InputInjector injects mouse/keyboard events via Win32 SendInput and tracks pressed keys.
+func sendRawDirect(in rawInput) uintptr {
+	r, _, _ := procSendInput.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in))
+	return r
+}
+
+// InputInjector injects mouse/keyboard events via Win32 SendInput on a dedicated OS-locked thread
+// that follows the active input desktop (Default / Winlogon / UAC).
 type InputInjector struct {
 	mu        sync.Mutex
 	pressed   map[string]KeyInfo
@@ -166,12 +156,92 @@ type InputInjector struct {
 	monWidth  int
 	monHeight int
 	monCount  int
+
+	cmdCh    chan rawInput
+	closeCh  chan struct{}
+	doneCh   chan struct{}
+	closeOnce sync.Once
+	startOnce sync.Once
 }
 
 func NewInputInjector() *InputInjector {
 	return &InputInjector{
 		pressed: make(map[string]KeyInfo),
+		cmdCh:   make(chan rawInput, 256),
+		closeCh: make(chan struct{}),
+		doneCh:  make(chan struct{}),
 	}
+}
+
+func (i *InputInjector) ensureWorker() {
+	i.startOnce.Do(func() {
+		go i.workerLoop()
+	})
+}
+
+func (i *InputInjector) workerLoop() {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	defer close(i.doneCh)
+
+	var lastSync time.Time
+	_ = SyncInputDesktopIfChanged()
+	lastSync = time.Now()
+
+	for {
+		select {
+		case <-i.closeCh:
+			return
+		case in := <-i.cmdCh:
+			if time.Since(lastSync) >= 150*time.Millisecond {
+				_ = SyncInputDesktopIfChanged()
+				lastSync = time.Now()
+			}
+			if sendRawDirect(in) == 0 {
+				_ = SyncInputDesktopIfChanged()
+				lastSync = time.Now()
+				_ = sendRawDirect(in)
+			}
+		}
+	}
+}
+
+func (i *InputInjector) sendRaw(in rawInput) {
+	i.ensureWorker()
+	select {
+	case <-i.closeCh:
+		return
+	default:
+	}
+	select {
+	case i.cmdCh <- in:
+	case <-i.closeCh:
+	}
+}
+
+func (i *InputInjector) sendMouse(mi mouseInput) {
+	var in rawInput
+	in.inputType = inputMouse
+	*(*mouseInput)(unsafe.Pointer(&in.data[0])) = mi
+	i.sendRaw(in)
+}
+
+func (i *InputInjector) sendKeybd(ki keybdInput) {
+	var in rawInput
+	in.inputType = inputKeyboard
+	*(*keybdInput)(unsafe.Pointer(&in.data[0])) = ki
+	i.sendRaw(in)
+}
+
+// Close shuts down the dedicated input thread.
+func (i *InputInjector) Close() {
+	i.closeOnce.Do(func() {
+		close(i.closeCh)
+		i.startOnce.Do(func() {
+			close(i.doneCh)
+		})
+		<-i.doneCh
+	})
 }
 
 // SetMonitorRect sets the physical desktop bounds and attached monitor count for the captured monitor.
@@ -259,7 +329,7 @@ func (i *InputInjector) MoveAbs(xNorm, yNorm uint16) {
 	effCount := resolveEffectiveMonCount(mc, getSystemMetric(smCMonitors))
 	dx, dy := mapNormToVirtualDesktop(xNorm, yNorm, ml, mt, mw, mh, vx, vy, vw, vh, effCount)
 
-	sendMouse(mouseInput{
+	i.sendMouse(mouseInput{
 		dx:      dx,
 		dy:      dy,
 		dwFlags: mouseEventMove | mouseEventAbsolute | mouseEventVirtualDesk,
@@ -267,7 +337,7 @@ func (i *InputInjector) MoveAbs(xNorm, yNorm uint16) {
 }
 
 func (i *InputInjector) MoveRel(dx, dy int16) {
-	sendMouse(mouseInput{
+	i.sendMouse(mouseInput{
 		dx:      int32(dx),
 		dy:      int32(dy),
 		dwFlags: mouseEventMove,
@@ -276,13 +346,13 @@ func (i *InputInjector) MoveRel(dx, dy int16) {
 
 func (i *InputInjector) Wheel(dx, dy int16) {
 	if dy != 0 {
-		sendMouse(mouseInput{
+		i.sendMouse(mouseInput{
 			mouseData: uint32(int32(dy)),
 			dwFlags:   mouseEventWheel,
 		})
 	}
 	if dx != 0 {
-		sendMouse(mouseInput{
+		i.sendMouse(mouseInput{
 			mouseData: uint32(int32(dx)),
 			dwFlags:   mouseEventHWheel,
 		})
@@ -319,7 +389,7 @@ func (i *InputInjector) MouseButton(button int, down bool, x, y *uint16) {
 	i.mu.Lock()
 	i.buttons[button] = down
 	i.mu.Unlock()
-	sendMouse(mouseInput{dwFlags: flag})
+	i.sendMouse(mouseInput{dwFlags: flag})
 }
 
 func (i *InputInjector) Key(code string, down bool) {
@@ -335,10 +405,10 @@ func (i *InputInjector) Key(code string, down bool) {
 	}
 	i.mu.Unlock()
 
-	sendVK(ki, down)
+	i.sendVK(ki, down)
 }
 
-func sendVK(ki KeyInfo, down bool) {
+func (i *InputInjector) sendVK(ki KeyInfo, down bool) {
 	scan, _, _ := procMapVKeyW.Call(uintptr(ki.VK), 0)
 	flags := uint32(0)
 	if ki.Extended {
@@ -347,7 +417,7 @@ func sendVK(ki KeyInfo, down bool) {
 	if !down {
 		flags |= keyEventKeyUp
 	}
-	sendKeybd(keybdInput{
+	i.sendKeybd(keybdInput{
 		wVk:     ki.VK,
 		wScan:   uint16(scan),
 		dwFlags: flags,
@@ -356,16 +426,45 @@ func sendVK(ki KeyInfo, down bool) {
 
 const maxTypeTextRunes = 4096
 
-// TypeText injects arbitrary Unicode text (handy for mobile soft keyboards).
+// TypeText injects arbitrary Unicode text (handy for mobile soft keyboards and unlock secrets).
 func (i *InputInjector) TypeText(text string) {
 	runes := []rune(text)
 	if len(runes) > maxTypeTextRunes {
 		runes = runes[:maxTypeTextRunes]
 	}
 	for _, u := range utf16.Encode(runes) {
-		sendKeybd(keybdInput{wScan: u, dwFlags: keyEventUnicode})
-		sendKeybd(keybdInput{wScan: u, dwFlags: keyEventUnicode | keyEventKeyUp})
+		i.sendKeybd(keybdInput{wScan: u, dwFlags: keyEventUnicode})
+		i.sendKeybd(keybdInput{wScan: u, dwFlags: keyEventUnicode | keyEventKeyUp})
 	}
+}
+
+// TypeTextBytes injects Unicode text from a byte slice so callers can immediately zero sensitive memory.
+func (i *InputInjector) TypeTextBytes(secret []byte) {
+	if len(secret) == 0 {
+		return
+	}
+	runes := []rune(string(secret))
+	if len(runes) > maxTypeTextRunes {
+		runes = runes[:maxTypeTextRunes]
+	}
+	for _, u := range utf16.Encode(runes) {
+		i.sendKeybd(keybdInput{wScan: u, dwFlags: keyEventUnicode})
+		i.sendKeybd(keybdInput{wScan: u, dwFlags: keyEventUnicode | keyEventKeyUp})
+	}
+	for idx := range runes {
+		runes[idx] = 0
+	}
+}
+
+// IsCtrlAltDown reports whether either Ctrl and either Alt modifier are currently pressed.
+func (i *InputInjector) IsCtrlAltDown() bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	_, lCtrl := i.pressed["ControlLeft"]
+	_, rCtrl := i.pressed["ControlRight"]
+	_, lAlt := i.pressed["AltLeft"]
+	_, rAlt := i.pressed["AltRight"]
+	return (lCtrl || rCtrl) && (lAlt || rAlt)
 }
 
 // ReleaseAllKeys releases any keys or mouse buttons still held down on disconnect.
@@ -381,15 +480,15 @@ func (i *InputInjector) ReleaseAllKeys() {
 	i.mu.Unlock()
 
 	for _, k := range keys {
-		sendVK(k, false)
+		i.sendVK(k, false)
 	}
 	if btns[0] {
-		sendMouse(mouseInput{dwFlags: mouseEventLeftUp})
+		i.sendMouse(mouseInput{dwFlags: mouseEventLeftUp})
 	}
 	if btns[1] {
-		sendMouse(mouseInput{dwFlags: mouseEventMiddleUp})
+		i.sendMouse(mouseInput{dwFlags: mouseEventMiddleUp})
 	}
 	if btns[2] {
-		sendMouse(mouseInput{dwFlags: mouseEventRightUp})
+		i.sendMouse(mouseInput{dwFlags: mouseEventRightUp})
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
@@ -22,16 +23,25 @@ type LocalHostStatus struct {
 	Error            string `json:"error,omitempty"`
 }
 
+type trayHostContext struct {
+	serverURL  string
+	hostToken  string
+	deviceName string
+	insecure   bool
+}
+
 // App exposes native desktop capabilities to the shared Vue frontend.
 type App struct {
-	ctx        context.Context
-	host       *hostManager
-	tray       *trayController
-	hotkeys    *hotkeyController
-	proxy      *tlsProxy
-	quitting   bool
-	mu         sync.RWMutex
-	trustedTLS map[string]bool
+	ctx           context.Context
+	host          *hostManager
+	tray          *trayController
+	hotkeys       *hotkeyController
+	proxy         *tlsProxy
+	quitting      bool
+	windowVisible bool
+	trayCtx       trayHostContext
+	mu            sync.RWMutex
+	trustedTLS    map[string]bool
 }
 
 func NewApp() *App {
@@ -57,9 +67,45 @@ func (a *App) isHostTrusted(host string) bool {
 	return ok
 }
 
+func (a *App) showWindow() {
+	if a.ctx == nil {
+		return
+	}
+	a.mu.Lock()
+	a.windowVisible = true
+	a.mu.Unlock()
+	runtime.WindowShow(a.ctx)
+	runtime.WindowUnminimise(a.ctx)
+}
+
+func (a *App) hideWindow() {
+	if a.ctx == nil {
+		return
+	}
+	a.mu.Lock()
+	a.windowVisible = false
+	a.mu.Unlock()
+	runtime.WindowHide(a.ctx)
+}
+
+func (a *App) updateTrayTooltip() {
+	if a.tray == nil || a.host == nil {
+		return
+	}
+	if a.host.Status().Running {
+		a.tray.UpdateTooltip("PlumeDesk - 被控运行中")
+	} else {
+		a.tray.UpdateTooltip("PlumeDesk")
+	}
+}
+
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	a.mu.Lock()
+	a.windowVisible = true
+	a.mu.Unlock()
 	a.host.SetStatusHandler(func(st LocalHostStatus) {
+		a.updateTrayTooltip()
 		if a.ctx != nil {
 			runtime.EventsEmit(a.ctx, "host:status", st)
 		}
@@ -72,11 +118,73 @@ func (a *App) startup(ctx context.Context) {
 			})
 		}
 	})
-	a.tray = startTrayIcon("PlumeDesk", func() {
-		runtime.WindowShow(a.ctx)
-		runtime.WindowUnminimise(a.ctx)
-	}, func() {
-		a.WindowQuit()
+	a.tray = startTrayIcon("PlumeDesk", trayCallbacks{
+		OnShow: a.showWindow,
+		OnHide: a.hideWindow,
+		OnToggleHost: func() {
+			if a.host.Status().Running {
+				_, _ = a.host.Stop()
+				return
+			}
+			a.mu.RLock()
+			tc := a.trayCtx
+			a.mu.RUnlock()
+			if tc.serverURL == "" || tc.hostToken == "" {
+				a.showWindow()
+				if a.ctx != nil {
+					runtime.EventsEmit(a.ctx, "tray:action", "open-devices")
+				}
+				return
+			}
+			_, _ = a.host.Start(tc.serverURL, tc.hostToken, tc.deviceName, tc.insecure)
+		},
+		OnToggleService: func() {
+			if a.host.Status().ServiceInstalled {
+				_, _ = a.host.UninstallService()
+				return
+			}
+			a.mu.RLock()
+			tc := a.trayCtx
+			a.mu.RUnlock()
+			if tc.serverURL == "" || tc.hostToken == "" {
+				a.showWindow()
+				if a.ctx != nil {
+					runtime.EventsEmit(a.ctx, "tray:action", "open-devices")
+				}
+				return
+			}
+			_, _ = a.host.InstallService(tc.serverURL, tc.hostToken, tc.deviceName, tc.insecure)
+		},
+		OnToggleAutoRun: func() {
+			cur := getAutoStartEnabled()
+			setAutoStartEnabled(!cur)
+		},
+		OnCheckUpdate: func() {
+			a.showWindow()
+			if a.ctx != nil {
+				runtime.EventsEmit(a.ctx, "tray:action", "check-update")
+			}
+		},
+		OnOpenSettings: func() {
+			a.showWindow()
+			if a.ctx != nil {
+				runtime.EventsEmit(a.ctx, "tray:action", "open-settings")
+			}
+		},
+		OnExit: a.WindowQuit,
+		GetState: func() trayMenuState {
+			st := a.host.Status()
+			a.mu.RLock()
+			vis := a.windowVisible
+			a.mu.RUnlock()
+			return trayMenuState{
+				Version:          Version,
+				WindowVisible:    vis,
+				HostRunning:      st.Running,
+				ServiceInstalled: st.ServiceInstalled,
+				AutoStartEnabled: getAutoStartEnabled(),
+			}
+		},
 	})
 }
 
@@ -88,7 +196,7 @@ func (a *App) beforeClose(ctx context.Context) bool {
 		return false
 	}
 	if a.host != nil && a.host.Status().Running {
-		runtime.WindowHide(ctx)
+		a.hideWindow()
 		return true
 	}
 	return false
@@ -126,9 +234,18 @@ func (a *App) WindowToggleMaximize() {
 }
 
 func (a *App) WindowHideToTray() {
-	if a.ctx != nil {
-		runtime.WindowHide(a.ctx)
+	a.hideWindow()
+}
+
+func (a *App) SyncTrayContext(serverURL, hostToken, deviceName string, insecure bool) {
+	a.mu.Lock()
+	a.trayCtx = trayHostContext{
+		serverURL:  strings.TrimSpace(serverURL),
+		hostToken:  strings.TrimSpace(hostToken),
+		deviceName: strings.TrimSpace(deviceName),
+		insecure:   insecure,
 	}
+	a.mu.Unlock()
 }
 
 func (a *App) WindowQuit() {
@@ -180,6 +297,19 @@ func (a *App) SetAutoStart(enabled bool) bool {
 
 func (a *App) DownloadAndApplyUpdate(url, sha256Hex string) error {
 	return downloadAndApplyUpdate(a.ctx, a.host, url, sha256Hex)
+}
+
+func (a *App) DownloadAndApplyUpdateCandidates(urls []string, sha256Hex string) error {
+	return downloadAndApplyUpdateCandidates(a.ctx, a.host, urls, sha256Hex)
+}
+
+func (a *App) FetchUpdateManifest(urls []string) (ManifestFetchResult, error) {
+	return fetchUpdateManifest(
+		urls,
+		isVPNOrProxyActive(),
+		newProxyAwareHTTPClient(10*time.Second),
+		newDirectHTTPClient(10*time.Second),
+	)
 }
 
 func (a *App) TrustCertHost(host string, allow bool) {

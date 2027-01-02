@@ -163,7 +163,10 @@ func main() {
 	}
 
 	injector := host.NewInputInjector()
-	defer injector.ReleaseAllKeys()
+	defer func() {
+		injector.ReleaseAllKeys()
+		injector.Close()
+	}()
 
 	stopCh := make(chan struct{})
 	go func() {
@@ -306,6 +309,7 @@ func runSignalingLoop(
 	onAuthOK func(),
 ) error {
 	dialer := websocket.Dialer{
+		Proxy:            host.WindowsSystemProxyURL,
 		HandshakeTimeout: 10 * time.Second,
 		TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12,
@@ -316,6 +320,15 @@ func runSignalingLoop(
 		dialer.TLSClientConfig.InsecureSkipVerify = true
 	}
 	conn, _, err := dialer.Dial(serverURL, http.Header{})
+	if err != nil {
+		// Fallback to direct connection if a stale VPN/system proxy refused the dial.
+		directDialer := dialer
+		directDialer.Proxy = nil
+		if dconn, _, derr := directDialer.Dial(serverURL, http.Header{}); derr == nil {
+			conn = dconn
+			err = nil
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("dial %s: %w", serverURL, err)
 	}

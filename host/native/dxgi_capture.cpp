@@ -224,6 +224,8 @@ void ScreenCapturer::Shutdown() {
     has_frame_ = false;
     use_gdi_ = false;
     use_vp_ = false;
+    temp_gdi_fallback_ = false;
+    dxgi_retry_ticks_ = 0;
 }
 
 bool ScreenCapturer::InitDXGI(int target_width, int target_height) {
@@ -631,8 +633,85 @@ void ScreenCapturer::ReleaseGDI() {
     }
 }
 
+bool ScreenCapturer::SyncInputDesktop() {
+    auto get_desk_name = [](HDESK hDesk) -> std::wstring {
+        if (!hDesk) return L"";
+        wchar_t buf[128]{};
+        DWORD needed = 0;
+        if (GetUserObjectInformationW(hDesk, UOI_NAME, buf, sizeof(buf) - sizeof(wchar_t), &needed)) {
+            return std::wstring(buf);
+        }
+        return L"";
+    };
+
+    HDESK hInput = OpenInputDesktop(0, FALSE, GENERIC_READ | DESKTOP_READOBJECTS | DESKTOP_SWITCHDESKTOP);
+    if (!hInput) {
+        hInput = OpenInputDesktop(0, FALSE, MAXIMUM_ALLOWED);
+    }
+    if (!hInput) {
+        return false;
+    }
+
+    std::wstring input_name = get_desk_name(hInput);
+    std::wstring thread_name = get_desk_name(GetThreadDesktop(GetCurrentThreadId()));
+    bool same = !input_name.empty() && _wcsicmp(input_name.c_str(), thread_name.c_str()) == 0;
+    if (same) {
+        CloseDesktop(hInput);
+        if (current_desktop_name_.empty()) {
+            current_desktop_name_ = input_name;
+        }
+        return false;
+    }
+
+    BOOL ok = SetThreadDesktop(hInput);
+    CloseDesktop(hInput);
+    if (!ok) {
+        return false;
+    }
+    bool changed = current_desktop_name_.empty() || _wcsicmp(current_desktop_name_.c_str(), input_name.c_str()) != 0;
+    current_desktop_name_ = input_name;
+    return changed;
+}
+
 int ScreenCapturer::Capture(int timeout_ms, bool force_initial) {
+    bool desk_changed = SyncInputDesktop();
+    if (desk_changed) {
+        std::fprintf(stderr, "[capture] input desktop changed, resetting capturer\n");
+        ReleaseGDI();
+        ReleaseVideoProcessor();
+        if (dupl_) {
+            dupl_->Release();
+            dupl_ = nullptr;
+        }
+        if (staging_) {
+            staging_->Release();
+            staging_ = nullptr;
+        }
+        if (use_gdi_) {
+            InitGDI(req_width_, req_height_);
+        } else if (RecreateDuplication()) {
+            temp_gdi_fallback_ = false;
+            dxgi_retry_ticks_ = 0;
+        } else {
+            temp_gdi_fallback_ = true;
+            dxgi_retry_ticks_ = 0;
+            InitGDI(req_width_, req_height_);
+        }
+    }
+
     if (use_gdi_) {
+        return CaptureGDI();
+    }
+    if (temp_gdi_fallback_) {
+        dxgi_retry_ticks_++;
+        if (dxgi_retry_ticks_ >= 20) {
+            dxgi_retry_ticks_ = 0;
+            if (RecreateDuplication()) {
+                temp_gdi_fallback_ = false;
+                ReleaseGDI();
+                return CaptureDXGI(timeout_ms, force_initial);
+            }
+        }
         return CaptureGDI();
     }
     int r = CaptureDXGI(timeout_ms, force_initial);
@@ -647,6 +726,11 @@ int ScreenCapturer::Capture(int timeout_ms, bool force_initial) {
 int ScreenCapturer::CaptureDXGI(int timeout_ms, bool /*force_initial*/) {
     if (!dupl_ || (!use_vp_ && !staging_)) {
         if (!RecreateDuplication()) {
+            temp_gdi_fallback_ = true;
+            dxgi_retry_ticks_ = 0;
+            if (InitGDI(req_width_, req_height_)) {
+                return CaptureGDI();
+            }
             return -1;
         }
     }
@@ -657,8 +741,17 @@ int ScreenCapturer::CaptureDXGI(int timeout_ms, bool /*force_initial*/) {
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
         return 0;
     }
-    if (hr == DXGI_ERROR_ACCESS_LOST) {
-        RecreateDuplication();
+    if (hr == DXGI_ERROR_ACCESS_LOST || hr == E_ACCESSDENIED) {
+        SyncInputDesktop();
+        if (RecreateDuplication()) {
+            temp_gdi_fallback_ = false;
+            return 0;
+        }
+        temp_gdi_fallback_ = true;
+        dxgi_retry_ticks_ = 0;
+        if (InitGDI(req_width_, req_height_)) {
+            return CaptureGDI();
+        }
         return 0;
     }
     if (FAILED(hr) || !resource) {

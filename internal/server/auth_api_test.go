@@ -367,3 +367,43 @@ func TestTokenGenPersistenceAcrossRestart(t *testing.T) {
 		t.Fatalf("expected new token valid after restart, got %d", st)
 	}
 }
+
+func TestServerUpdateEndpointsAuthAndStatus(t *testing.T) {
+	pwHash, err := HashPassword("StrongPass!2027")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	hub := NewHub(Config{
+		Version:      "0.1.2",
+		PasswordHash: pwHash,
+	})
+	mux := http.NewServeMux()
+	hub.RegisterAPI(mux, APIOptions{})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	// Unauthenticated requests must be rejected.
+	if st, _, _ := apiDo(t, ts, http.MethodGet, "/api/server/update/status", "", nil); st != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauth status, got %d", st)
+	}
+	if st, _, _ := apiDo(t, ts, http.MethodPost, "/api/server/update/check", "", nil); st != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauth check, got %d", st)
+	}
+	if st, _, _ := apiDo(t, ts, http.MethodPost, "/api/server/update/apply", "", nil); st != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauth apply, got %d", st)
+	}
+
+	st, loginResp, _ := apiDo(t, ts, http.MethodPost, "/api/auth/login", "", map[string]any{"password": "StrongPass!2027"})
+	if st != http.StatusOK {
+		t.Fatalf("login failed: %d %+v", st, loginResp)
+	}
+	tok, _ := loginResp["token"].(string)
+
+	st, updResp, _ := apiDo(t, ts, http.MethodGet, "/api/server/update/status", tok, nil)
+	if st != http.StatusOK {
+		t.Fatalf("update status failed: %d %+v", st, updResp)
+	}
+	if updResp["current_version"] != "0.1.2" || updResp["state"] != "idle" {
+		t.Fatalf("unexpected update status payload: %+v", updResp)
+	}
+}

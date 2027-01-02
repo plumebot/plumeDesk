@@ -30,7 +30,10 @@ interface WailsAppBinding {
   SetGlobalHotkeyHook?: (enabled: boolean) => Promise<boolean>;
   SetAutoStart?: (enabled: boolean) => Promise<boolean>;
   GetAutoStart?: () => Promise<boolean>;
+  SyncTrayContext?: (serverUrl: string, hostToken: string, deviceName: string, insecure: boolean) => Promise<void>;
+  FetchUpdateManifest?: (urls: string[]) => Promise<{ body: string; usedUrl: string }>;
   DownloadAndApplyUpdate?: (url: string, sha256: string) => Promise<void>;
+  DownloadAndApplyUpdateCandidates?: (urls: string[], sha256: string) => Promise<void>;
   TrustCertHost?: (host: string, allow: boolean) => Promise<void>;
   ResolveServerURL?: (rawUrl: string) => Promise<string>;
   OpenExternal?: (url: string) => Promise<void>;
@@ -43,7 +46,9 @@ interface AndroidBridge {
   setKeepScreenOn?: (enabled: boolean) => void;
   hideSoftKeyboard?: () => void;
   trustCertHost?: (host: string, allow: boolean) => void;
+  fetchUpdateManifest?: (urlsJson: string) => string;
   downloadAndInstallAPK?: (url: string, sha256: string) => void;
+  downloadAndInstallAPKCandidates?: (urlsJson: string, sha256: string) => void;
   openExternal?: (url: string) => void;
   copyText?: (text: string) => void;
   startFileSave?: (id: string, filename: string) => boolean;
@@ -64,7 +69,7 @@ declare global {
     PlumeAndroid?: AndroidBridge;
     __plumeOnUpdateProgress?: (evt: UpdateProgressEvent) => void;
     __plumeOnBackPressed?: () => boolean;
-    __plumeOnImeHeight?: (heightPx: number) => void;
+    __plumeOnImeHeight?: (heightPx: number, containerResized?: boolean) => void;
   }
 }
 
@@ -88,7 +93,7 @@ export async function getAppVersion(): Promise<string> {
       return window.PlumeAndroid.getVersion();
     } catch {}
   }
-  return '0.1.2';
+  return '0.1.3';
 }
 
 export function minimizeWindow(): void {
@@ -189,6 +194,44 @@ export async function setAutoStart(enabled: boolean): Promise<boolean> {
   return false;
 }
 
+export async function syncTrayContext(
+  serverUrl: string,
+  hostToken: string,
+  deviceName: string,
+  insecure: boolean,
+): Promise<void> {
+  if (window.go?.main?.App?.SyncTrayContext) {
+    try {
+      await window.go.main.App.SyncTrayContext(serverUrl, hostToken, deviceName, insecure);
+    } catch {}
+  }
+}
+
+export function onTrayAction(cb: (action: string) => void): () => void {
+  const off = window.runtime?.EventsOn?.('tray:action', (data) => {
+    if (typeof data === 'string') cb(data);
+  });
+  return () => off?.();
+}
+
+export async function fetchNativeUpdateManifest(
+  urls: string[],
+): Promise<{ body: string; usedUrl: string } | null> {
+  const p = detectPlatform();
+  if (p === 'pc' && window.go?.main?.App?.FetchUpdateManifest) {
+    return window.go.main.App.FetchUpdateManifest(urls);
+  }
+  if (p === 'android' && window.PlumeAndroid?.fetchUpdateManifest) {
+    const raw = window.PlumeAndroid.fetchUpdateManifest(JSON.stringify(urls));
+    const parsed = JSON.parse(raw) as { ok?: boolean; body?: string; usedUrl?: string; error?: string };
+    if (!parsed.ok || !parsed.body) {
+      throw new Error(parsed.error || '无法拉取更新清单');
+    }
+    return { body: parsed.body, usedUrl: parsed.usedUrl || urls[0] || '' };
+  }
+  return null;
+}
+
 export function setRemoteMobileMode(active: boolean): void {
   if (window.PlumeAndroid) {
     window.PlumeAndroid.setOrientation?.(active ? 'landscape' : 'portrait');
@@ -228,28 +271,42 @@ export async function resolveEffectiveServerUrl(rawUrl: string): Promise<string>
 }
 
 export async function applyUpdate(
-  url: string,
+  urlOrList: string | string[],
   sha256: string,
   onProgress: (evt: UpdateProgressEvent) => void,
 ): Promise<void> {
+  const urls = Array.isArray(urlOrList) ? urlOrList.filter(Boolean) : [urlOrList].filter(Boolean);
+  const firstUrl = urls[0] || '';
   const p = detectPlatform();
   window.__plumeOnUpdateProgress = onProgress;
-  if (p === 'pc' && window.go?.main?.App?.DownloadAndApplyUpdate) {
+  if (p === 'pc' && window.go?.main?.App) {
     const off = window.runtime?.EventsOn?.('update:progress', (data) => {
       if (data && typeof data === 'object') onProgress(data as UpdateProgressEvent);
     });
     try {
-      await window.go.main.App.DownloadAndApplyUpdate(url, sha256);
+      if (window.go.main.App.DownloadAndApplyUpdateCandidates) {
+        await window.go.main.App.DownloadAndApplyUpdateCandidates(urls, sha256);
+      } else if (window.go.main.App.DownloadAndApplyUpdate) {
+        await window.go.main.App.DownloadAndApplyUpdate(firstUrl, sha256);
+      }
     } finally {
       off?.();
     }
     return;
   }
-  if (p === 'android' && window.PlumeAndroid?.downloadAndInstallAPK) {
-    window.PlumeAndroid.downloadAndInstallAPK(url, sha256);
-    return;
+  if (p === 'android' && window.PlumeAndroid) {
+    if (window.PlumeAndroid.downloadAndInstallAPKCandidates) {
+      window.PlumeAndroid.downloadAndInstallAPKCandidates(JSON.stringify(urls), sha256);
+      return;
+    }
+    if (window.PlumeAndroid.downloadAndInstallAPK) {
+      window.PlumeAndroid.downloadAndInstallAPK(firstUrl, sha256);
+      return;
+    }
   }
-  window.open(url, '_blank', 'noopener');
+  if (firstUrl) {
+    window.open(firstUrl, '_blank', 'noopener');
+  }
   onProgress({ stage: 'done', percent: 100, message: '已在新窗口打开下载地址' });
 }
 

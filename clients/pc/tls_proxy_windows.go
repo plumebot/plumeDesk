@@ -44,16 +44,14 @@ func newTLSProxy(isTrusted func(host string) bool) (*tlsProxy, error) {
 		InsecureSkipVerify: true, // Only used for hosts explicitly trusted via isTrusted().
 		MinVersion:         tls.VersionTLS12,
 	}
+	tr := newProxyAwareTransport(tlsCfg)
 	p := &tlsProxy{
 		addr:      ln.Addr().String(),
 		secret:    hex.EncodeToString(sb[:]),
 		isTrusted: isTrusted,
-		transport: &http.Transport{
-			TLSClientConfig:     tlsCfg,
-			MaxIdleConnsPerHost: 16,
-			IdleConnTimeout:     60 * time.Second,
-		},
+		transport: tr,
 		dialer: &websocket.Dialer{
+			Proxy:            windowsSystemProxyURL,
 			TLSClientConfig:  tlsCfg,
 			HandshakeTimeout: 10 * time.Second,
 		},

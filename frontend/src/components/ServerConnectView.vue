@@ -64,6 +64,7 @@ async function probeCurrent(allowAutoResume = false) {
     serverOnline.value = true;
     serverStatusText.value = `${info.server_name} · ${rttMs}ms`;
     state.serverName = info.server_name;
+    state.serverVersion = info.version || '';
     state.accountName = info.account_name;
     state.turnPublicIP = info.turn_public_ip;
     state.turnPort = info.turn_port;
@@ -80,6 +81,7 @@ async function probeCurrent(allowAutoResume = false) {
         if (prof.scope === 'full') {
           state.token = savedTok;
           state.tokenScope = 'full';
+          state.serverVersion = prof.version || state.serverVersion;
           state.totpEnabled = prof.totp_enabled;
           state.mustChangePassword = prof.must_change_password;
           state.recoveryRemaining = prof.recovery_remaining;
@@ -131,6 +133,7 @@ async function handleLogin() {
       setServerToken(srv.id, res.token);
       try {
         const prof = await getProfile(srv.url, res.token);
+        state.serverVersion = prof.version || state.serverVersion;
         state.hostToken = prof.host_token || '';
         state.recoveryRemaining = prof.recovery_remaining;
       } catch {}

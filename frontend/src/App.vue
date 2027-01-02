@@ -10,7 +10,13 @@ import {
 } from '@/stores/app';
 import { PlumeClient, supportsWebRTCH265 } from '@/core/rtc.js';
 import { checkForUpdates } from '@/core/updater';
-import { getLocalHostStatus, onHostStatusEvent, resolveEffectiveServerUrl } from '@/bridge/native';
+import {
+  getLocalHostStatus,
+  onHostStatusEvent,
+  onTrayAction,
+  resolveEffectiveServerUrl,
+  syncTrayContext,
+} from '@/bridge/native';
 import ServerConnectView from './components/ServerConnectView.vue';
 import OnboardingWizard from './components/OnboardingWizard.vue';
 import MainShell from './components/MainShell.vue';
@@ -84,6 +90,16 @@ async function connectSignaling() {
   });
 }
 
+function syncCurrentTrayContext() {
+  if (state.platform !== 'pc') return;
+  void syncTrayContext(
+    activeServer.value.url,
+    state.hostToken || '',
+    '',
+    Boolean(activeServer.value.allowSelfSigned),
+  );
+}
+
 function onAuthenticated(scope: 'onboarding' | 'full') {
   if (scope === 'onboarding') {
     state.view = 'onboarding';
@@ -92,12 +108,14 @@ function onAuthenticated(scope: 'onboarding' | 'full') {
   state.view = 'main';
   connectSignaling();
   void refreshHostStatus();
+  syncCurrentTrayContext();
 }
 
 function onOnboardingDone() {
   state.view = 'main';
   connectSignaling();
   void refreshHostStatus();
+  syncCurrentTrayContext();
 }
 
 function onOnboardingBack() {
@@ -170,6 +188,7 @@ async function silentCheckUpdate() {
 }
 
 let offHostStatus: (() => void) | null = null;
+let offTrayAction: (() => void) | null = null;
 
 onMounted(async () => {
   await initAppMeta();
@@ -177,6 +196,25 @@ onMounted(async () => {
   if (state.platform === 'pc') {
     offHostStatus = onHostStatusEvent((st) => {
       state.hostStatus = st;
+    });
+    offTrayAction = onTrayAction((action) => {
+      if (state.view === 'remote') return;
+      if (action === 'open-settings') {
+        state.mainPane = 'settings';
+      } else if (action === 'open-devices') {
+        state.mainPane = 'devices';
+      } else if (action === 'check-update') {
+        state.mainPane = 'settings';
+        void silentCheckUpdate().then(() => {
+          if (state.updateResult) {
+            toast(
+              state.updateResult.hasUpdate
+                ? `发现新版本 ${state.updateResult.latestVersion}`
+                : `当前已是最新版本 (${state.updateResult.currentVersion})`,
+            );
+          }
+        });
+      }
     });
   }
   void silentCheckUpdate();
@@ -187,6 +225,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   offHostStatus?.();
+  offTrayAction?.();
   client.closeWS();
 });
 </script>

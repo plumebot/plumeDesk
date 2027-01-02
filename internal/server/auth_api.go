@@ -10,6 +10,9 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
+	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -811,6 +814,309 @@ func (h *Hub) RegisterAPI(mux *http.ServeMux, opts APIOptions) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	}))
+
+	mux.HandleFunc("/api/server/update/status", withAPICORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeAPIErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+			return
+		}
+		if _, ok := h.requireAuth(w, r, true); !ok {
+			return
+		}
+		writeJSON(w, http.StatusOK, h.snapshotUpdateStatus())
+	}))
+
+	mux.HandleFunc("/api/server/update/check", withAPICORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeAPIErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+			return
+		}
+		if _, ok := h.requireAuth(w, r, true); !ok {
+			return
+		}
+		var req serverUpdateRequest
+		if r.Body != nil && r.ContentLength != 0 {
+			if !decodeJSONBody(w, r, &req) {
+				return
+			}
+		}
+		opts := h.buildUpdateOptions(req, true, nil)
+		res, err := RunSelfUpdate(opts)
+		if err != nil {
+			writeAPIErr(w, http.StatusBadGateway, "update_check_failed", err.Error())
+			return
+		}
+		h.updateMu.Lock()
+		h.updateStatus.CurrentVersion = res.CurrentVersion
+		h.updateStatus.LatestVersion = res.LatestVersion
+		h.updateStatus.Channel = res.Channel
+		h.updateStatus.UsedMirror = res.UsedMirror
+		h.updateStatus.HasUpdate = res.HasUpdate
+		h.updateStatus.Notes = res.Notes
+		h.updateStatus.Message = res.Message
+		h.updateStatus.InDocker = IsRunningInDocker()
+		h.updateStatus.CanAutoRestart = IsSystemdServiceActive("plume-server")
+		h.updateStatus.UpdatedAt = time.Now().Unix()
+		st := h.updateStatus
+		h.updateMu.Unlock()
+		writeJSON(w, http.StatusOK, st)
+	}))
+
+	mux.HandleFunc("/api/server/update/apply", withAPICORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeAPIErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+			return
+		}
+		if _, ok := h.requireAuth(w, r, true); !ok {
+			return
+		}
+		var req serverUpdateRequest
+		if r.Body != nil && r.ContentLength != 0 {
+			if !decodeJSONBody(w, r, &req) {
+				return
+			}
+		}
+		h.updateMu.Lock()
+		if h.updateStatus.State == "running" || h.updateStatus.State == "restarting" {
+			h.updateMu.Unlock()
+			writeAPIErr(w, http.StatusConflict, "update_in_progress", "服务端正在执行更新，请稍候")
+			return
+		}
+		h.updateStatus = serverUpdateStatus{
+			State:          "running",
+			Percent:        2,
+			CurrentVersion: h.version,
+			Channel:        firstNonEmpty(req.Channel, "stable"),
+			Message:        "正在初始化服务端更新任务...",
+			Logs:           []string{},
+			InDocker:       IsRunningInDocker(),
+			CanAutoRestart: IsSystemdServiceActive("plume-server"),
+			GOOS:           runtime.GOOS,
+			GOARCH:         runtime.GOARCH,
+			UpdatedAt:      time.Now().Unix(),
+		}
+		stCopy := h.updateStatus
+		h.updateMu.Unlock()
+
+		go h.runAsyncServerUpdate(req)
+		writeJSON(w, http.StatusAccepted, stCopy)
+	}))
+}
+
+type serverUpdateStatus struct {
+	State          string   `json:"state"` // "idle" | "running" | "restarting" | "done" | "error"
+	Percent        int      `json:"percent"`
+	CurrentVersion string   `json:"current_version"`
+	LatestVersion  string   `json:"latest_version,omitempty"`
+	Channel        string   `json:"channel,omitempty"`
+	UsedMirror     string   `json:"used_mirror,omitempty"`
+	HasUpdate      bool     `json:"has_update"`
+	Notes          string   `json:"notes,omitempty"`
+	Message        string   `json:"message,omitempty"`
+	Logs           []string `json:"logs,omitempty"`
+	InDocker       bool     `json:"in_docker"`
+	CanAutoRestart bool     `json:"can_auto_restart"`
+	GOOS           string   `json:"goos"`
+	GOARCH         string   `json:"goarch"`
+	UpdatedAt      int64    `json:"updated_at"`
+}
+
+type serverUpdateRequest struct {
+	Repo         string `json:"repo"`
+	Channel      string `json:"channel"`
+	CNAccel      *bool  `json:"cn_accel"`
+	CustomMirror string `json:"custom_mirror"`
+	Force        bool   `json:"force"`
+}
+
+func firstNonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return strings.TrimSpace(a)
+	}
+	return b
+}
+
+func (h *Hub) snapshotUpdateStatus() serverUpdateStatus {
+	h.updateMu.Lock()
+	defer h.updateMu.Unlock()
+	st := h.updateStatus
+	if st.CurrentVersion == "" {
+		st.CurrentVersion = h.version
+	}
+	st.InDocker = IsRunningInDocker()
+	st.CanAutoRestart = IsSystemdServiceActive("plume-server")
+	st.GOOS = runtime.GOOS
+	st.GOARCH = runtime.GOARCH
+	if len(st.Logs) > 0 {
+		st.Logs = append([]string(nil), st.Logs...)
+	}
+	return st
+}
+
+func (h *Hub) buildUpdateOptions(req serverUpdateRequest, checkOnly bool, out *updateLogWriter) UpdateOptions {
+	repo := strings.TrimSpace(req.Repo)
+	if repo == "" {
+		repo = strings.TrimSpace(os.Getenv("PLUME_UPDATE_REPO"))
+	}
+	if repo == "" {
+		repo = DefaultUpdateRepo
+	}
+	channel := strings.TrimSpace(req.Channel)
+	if channel == "" {
+		channel = "stable"
+	}
+	cnAccel := true
+	if req.CNAccel != nil {
+		cnAccel = *req.CNAccel
+	}
+	opts := UpdateOptions{
+		Repo:           repo,
+		Channel:        channel,
+		CNAccel:        cnAccel,
+		CustomMirror:   strings.TrimSpace(req.CustomMirror),
+		CurrentVersion: h.version,
+		CheckOnly:      checkOnly,
+		Force:          req.Force,
+		ServiceName:    "plume-server",
+		NoRestart:      true,
+	}
+	if out != nil {
+		opts.Out = out
+	}
+	return opts
+}
+
+type updateLogWriter struct {
+	hub *Hub
+	buf string
+}
+
+func (w *updateLogWriter) Write(p []byte) (int, error) {
+	w.buf += string(p)
+	for {
+		idx := strings.IndexByte(w.buf, '\n')
+		if idx < 0 {
+			break
+		}
+		line := strings.TrimSpace(w.buf[:idx])
+		w.buf = w.buf[idx+1:]
+		if line != "" {
+			w.hub.recordUpdateLog(line)
+		}
+	}
+	return len(p), nil
+}
+
+func (h *Hub) recordUpdateLog(line string) {
+	h.updateMu.Lock()
+	defer h.updateMu.Unlock()
+	h.updateStatus.Logs = append(h.updateStatus.Logs, line)
+	if len(h.updateStatus.Logs) > 80 {
+		h.updateStatus.Logs = h.updateStatus.Logs[len(h.updateStatus.Logs)-80:]
+	}
+	h.updateStatus.Message = strings.TrimPrefix(line, "[update] ")
+	h.updateStatus.UpdatedAt = time.Now().Unix()
+
+	if strings.Contains(line, "正在获取更新清单") {
+		if h.updateStatus.Percent < 8 {
+			h.updateStatus.Percent = 8
+		}
+	} else if strings.Contains(line, "正在下载更新包") {
+		if h.updateStatus.Percent < 15 {
+			h.updateStatus.Percent = 15
+		}
+	} else if idx := strings.Index(line, "下载进度:"); idx >= 0 {
+		rest := strings.TrimSpace(line[idx+len("下载进度:"):])
+		rest = strings.TrimSuffix(rest, "%")
+		if pct, err := strconv.Atoi(strings.TrimSpace(rest)); err == nil {
+			mapped := 15 + (pct*75)/100
+			if mapped > h.updateStatus.Percent && mapped <= 92 {
+				h.updateStatus.Percent = mapped
+			}
+		}
+	} else if strings.Contains(line, "SHA-256 校验通过") {
+		if h.updateStatus.Percent < 94 {
+			h.updateStatus.Percent = 94
+		}
+	} else if strings.Contains(line, "已成功更新至版本") {
+		if h.updateStatus.Percent < 96 {
+			h.updateStatus.Percent = 96
+		}
+	}
+}
+
+func (h *Hub) runAsyncServerUpdate(req serverUpdateRequest) {
+	lw := &updateLogWriter{hub: h}
+	opts := h.buildUpdateOptions(req, false, lw)
+	res, err := RunSelfUpdate(opts)
+	if err != nil {
+		h.updateMu.Lock()
+		h.updateStatus.State = "error"
+		h.updateStatus.Message = err.Error()
+		h.updateStatus.Logs = append(h.updateStatus.Logs, "[update] 错误: "+err.Error())
+		h.updateStatus.UpdatedAt = time.Now().Unix()
+		h.updateMu.Unlock()
+		return
+	}
+
+	if !res.Updated {
+		h.updateMu.Lock()
+		h.updateStatus.State = "done"
+		h.updateStatus.Percent = 100
+		h.updateStatus.LatestVersion = res.LatestVersion
+		h.updateStatus.UsedMirror = res.UsedMirror
+		h.updateStatus.HasUpdate = res.HasUpdate
+		h.updateStatus.Notes = res.Notes
+		h.updateStatus.Message = res.Message
+		h.updateStatus.UpdatedAt = time.Now().Unix()
+		h.updateMu.Unlock()
+		return
+	}
+
+	canRestart := IsSystemdServiceActive("plume-server")
+	inDocker := IsRunningInDocker()
+	if canRestart {
+		h.updateMu.Lock()
+		h.updateStatus.State = "restarting"
+		h.updateStatus.Percent = 98
+		h.updateStatus.LatestVersion = res.LatestVersion
+		h.updateStatus.UsedMirror = res.UsedMirror
+		h.updateStatus.HasUpdate = false
+		h.updateStatus.Notes = res.Notes
+		h.updateStatus.Message = "新版本已替换，正在重启服务端..."
+		h.updateStatus.CanAutoRestart = true
+		h.updateStatus.UpdatedAt = time.Now().Unix()
+		h.updateMu.Unlock()
+
+		// Delay slightly so polling clients receive the "restarting" status before systemd stops us.
+		time.Sleep(1500 * time.Millisecond)
+		if !RestartService("plume-server", lw) {
+			h.updateMu.Lock()
+			h.updateStatus.State = "done"
+			h.updateStatus.Percent = 100
+			h.updateStatus.Message = "二进制已替换，但自动重启服务失败，请手动重启 plume-server"
+			h.updateStatus.UpdatedAt = time.Now().Unix()
+			h.updateMu.Unlock()
+		}
+		return
+	}
+
+	msg := fmt.Sprintf("已更新至 %s，请重启服务端进程使新版本生效", res.LatestVersion)
+	if inDocker {
+		msg = fmt.Sprintf("已更新至 %s（Docker 容器环境，请执行 docker restart 使新版本生效）", res.LatestVersion)
+	}
+	h.updateMu.Lock()
+	h.updateStatus.State = "done"
+	h.updateStatus.Percent = 100
+	h.updateStatus.LatestVersion = res.LatestVersion
+	h.updateStatus.UsedMirror = res.UsedMirror
+	h.updateStatus.HasUpdate = false
+	h.updateStatus.Notes = res.Notes
+	h.updateStatus.InDocker = inDocker
+	h.updateStatus.CanAutoRestart = false
+	h.updateStatus.Message = msg
+	h.updateStatus.UpdatedAt = time.Now().Unix()
+	h.updateMu.Unlock()
 }
 
 const protoRoleClientLabel = "client"

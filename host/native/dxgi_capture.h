@@ -39,8 +39,8 @@ public:
     bool HasFrame() const { return has_frame_; }
     const uint8_t* NV12Data() const { return nv12_.data(); }
     int NV12Size() const { return static_cast<int>(nv12_.size()); }
-    bool UsingGDI() const { return use_gdi_; }
-    bool UsingVideoProcessor() const { return use_vp_; }
+    bool UsingGDI() const { return use_gdi_ || temp_gdi_fallback_; }
+    bool UsingVideoProcessor() const { return use_vp_ && !temp_gdi_fallback_; }
 
     // Captures a frame into the internal NV12 buffer.
     // Returns:
@@ -60,6 +60,7 @@ private:
     void ReleaseDXGI();
     bool InitGDI(int target_width, int target_height);
     void ReleaseGDI();
+    bool SyncInputDesktop();
     int CaptureDXGI(int timeout_ms, bool force_initial);
     int CaptureGDI();
     int CaptureGDIOnce();
@@ -85,6 +86,9 @@ private:
     bool has_frame_ = false;
     bool use_gdi_ = false;
     bool use_vp_ = false;
+    bool temp_gdi_fallback_ = false;
+    int dxgi_retry_ticks_ = 0;
+    std::wstring current_desktop_name_;
 
     // D3D11 / DXGI
     ID3D11Device* device_ = nullptr;

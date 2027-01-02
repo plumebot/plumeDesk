@@ -107,6 +107,9 @@ type Hub struct {
 	tokenGen           int64
 	revokedTokens      map[string]int64
 
+	updateMu     sync.Mutex
+	updateStatus serverUpdateStatus
+
 	mu       sync.RWMutex
 	hosts    map[string]*peer
 	clients  map[string]*peer
@@ -174,6 +177,15 @@ func NewHub(cfg Config) *Hub {
 		turnIP:             strings.TrimSpace(cfg.TURNIP),
 		tokenGen:           initGen,
 		revokedTokens:      make(map[string]int64),
+		updateStatus: serverUpdateStatus{
+			State:          "idle",
+			CurrentVersion: cfg.Version,
+			InDocker:       IsRunningInDocker(),
+			CanAutoRestart: IsSystemdServiceActive("plume-server"),
+			GOOS:           runtime.GOOS,
+			GOARCH:         runtime.GOARCH,
+			UpdatedAt:      time.Now().Unix(),
+		},
 		hosts:              make(map[string]*peer),
 		clients:            make(map[string]*peer),
 		sessions:           make(map[string]*session),

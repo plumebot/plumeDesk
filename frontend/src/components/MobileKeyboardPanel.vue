@@ -21,6 +21,7 @@ const props = defineProps<{
   panMode: boolean;
   zoom: number;
   initialMode?: KeyboardMode;
+  imeOffsetPx?: number;
 }>();
 
 const emit = defineEmits<{
@@ -418,6 +419,7 @@ onBeforeUnmount(() => {
     ref="panelEl"
     class="kb-panel"
     :class="{ 'is-pc': mode === 'pc' }"
+    :style="props.imeOffsetPx ? { bottom: `${props.imeOffsetPx}px` } : undefined"
     @touchstart.stop
     @touchmove.stop
     @touchend.stop
@@ -431,6 +433,8 @@ onBeforeUnmount(() => {
           type="button"
           class="kb-tab mono"
           :class="{ active: mode === 'phone' }"
+          @touchstart.stop
+          @mousedown.prevent
           @click="switchMode('phone')"
         >
           手机键盘
@@ -439,6 +443,8 @@ onBeforeUnmount(() => {
           type="button"
           class="kb-tab mono"
           :class="{ active: mode === 'pc' }"
+          @touchstart.stop
+          @mousedown.prevent
           @click="switchMode('pc')"
         >
           电脑键盘

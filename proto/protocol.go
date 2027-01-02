@@ -175,6 +175,14 @@ type CtrlMsg struct {
 	Restore          bool   `json:"restore,omitempty"`         // restore original monitor resolution
 	Auto             bool   `json:"auto,omitempty"`            // true when clipboard_data is auto-pushed
 	Text             string `json:"text,omitempty"`            // clipboard text or typed text
+	OK               *bool  `json:"ok,omitempty"`
+	Message          string `json:"message,omitempty"`
+	ScreenLocked     *bool  `json:"screen_locked,omitempty"`
+	UnlockConfigured *bool  `json:"unlock_configured,omitempty"`
+	AutoUnlock       *bool  `json:"auto_unlock,omitempty"`
+	SecureDesktopOK  *bool  `json:"secure_desktop_ok,omitempty"`
+	Save             bool   `json:"save,omitempty"`
+	Clear            bool   `json:"clear,omitempty"`
 }
 
 // Reliable control channel message types.
@@ -198,6 +206,10 @@ const (
 	CtrlClipboardGet      = "clipboard_get"
 	CtrlClipboardDat      = "clipboard_data"
 	CtrlTypeText          = "type_text"
+	CtrlUnlockConfig      = "unlock_config"
+	CtrlUnlockNow         = "unlock_now"
+	CtrlUnlockResult      = "unlock_result"
+	CtrlSAS               = "sas"
 )
 
 // GamepadState holds the normalized state of an Xbox 360 compatible controller.

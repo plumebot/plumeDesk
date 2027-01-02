@@ -14,6 +14,25 @@ func TestDisplayStructSizes(t *testing.T) {
 	if got := unsafe.Sizeof(displayDeviceW{}); got != 840 {
 		t.Fatalf("displayDeviceW size = %d, want 840", got)
 	}
+	if got := unsafe.Sizeof(windowPos{}); got != 40 {
+		t.Fatalf("windowPos size = %d, want 40", got)
+	}
+	if got := unsafe.Sizeof(winMonitorInfo{}); got != 40 {
+		t.Fatalf("winMonitorInfo size = %d, want 40", got)
+	}
+}
+
+func TestSuppressedPopupClasses(t *testing.T) {
+	for _, cls := range []string{"TaskListThumbnailWnd", "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland", "Xaml_WindowedPopupClass"} {
+		if !isSuppressedPopupClass(cls) {
+			t.Fatalf("expected %q to be suppressed in privacy mode", cls)
+		}
+	}
+	for _, cls := range []string{"Chrome_WidgetWin_1", "Notepad", "CabinetWClass"} {
+		if isSuppressedPopupClass(cls) {
+			t.Fatalf("did not expect normal window class %q to be suppressed", cls)
+		}
+	}
 }
 
 func TestPickBestDisplayMode(t *testing.T) {

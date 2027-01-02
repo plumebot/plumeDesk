@@ -468,8 +468,14 @@ export class PlumeClient {
         gamepadActive: typeof msg.gamepad_active === 'boolean' ? msg.gamepad_active : this.hostInfo.gamepadActive,
         privacyEnabled: typeof msg.privacy_enabled === 'boolean' ? msg.privacy_enabled : this.hostInfo.privacyEnabled,
         virtualDisplay: typeof msg.virtual_display === 'boolean' ? msg.virtual_display : this.hostInfo.virtualDisplay,
+        screenLocked: typeof msg.screen_locked === 'boolean' ? msg.screen_locked : this.hostInfo.screenLocked,
+        unlockConfigured: typeof msg.unlock_configured === 'boolean' ? msg.unlock_configured : this.hostInfo.unlockConfigured,
+        autoUnlock: typeof msg.auto_unlock === 'boolean' ? msg.auto_unlock : this.hostInfo.autoUnlock,
+        secureDesktopOK: typeof msg.secure_desktop_ok === 'boolean' ? msg.secure_desktop_ok : this.hostInfo.secureDesktopOK,
       };
       this.h.onHostInfo?.(this.hostInfo);
+    } else if (msg.type === 'unlock_result') {
+      this.h.onUnlockResult?.({ ok: Boolean(msg.ok), message: msg.message || '' });
     } else if (msg.type === 'cursor') {
       const nx = typeof msg.x === 'number' ? Math.max(0, Math.min(1, msg.x / 65535)) : undefined;
       const ny = typeof msg.y === 'number' ? Math.max(0, Math.min(1, msg.y / 65535)) : undefined;
@@ -647,6 +653,29 @@ export class PlumeClient {
 
   sendAudioEnabled(enabled) {
     this.sendCtrl({ type: 'audio', audio_enabled: Boolean(enabled) });
+  }
+
+  sendSAS() {
+    this.sendCtrl({ type: 'sas' });
+  }
+
+  sendUnlockNow(secret = '', save = false, autoUnlock = undefined) {
+    const msg = { type: 'unlock_now' };
+    if (secret) msg.text = secret;
+    if (save) msg.save = true;
+    if (typeof autoUnlock === 'boolean') msg.auto_unlock = autoUnlock;
+    this.sendCtrl(msg);
+  }
+
+  sendUnlockConfig({ secret = '', autoUnlock = undefined, clear = false } = {}) {
+    const msg = { type: 'unlock_config' };
+    if (clear) {
+      msg.clear = true;
+    } else {
+      if (secret) msg.text = secret;
+      if (typeof autoUnlock === 'boolean') msg.auto_unlock = autoUnlock;
+    }
+    this.sendCtrl(msg);
   }
 
   sendGamepadState(index, buttons, lt, rt, lx, ly, rx, ry) {

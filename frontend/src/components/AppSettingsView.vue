@@ -1,13 +1,21 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue';
-import { Download, RefreshCw } from 'lucide-vue-next';
+import { Download, RefreshCw, Server } from 'lucide-vue-next';
 import {
   state,
+  activeServer,
   toggleTheme,
   persistPrefs,
   persistUpdateSettings,
   toast,
 } from '@/stores/app';
+import {
+  fetchServerInfo,
+  getServerUpdateStatus,
+  checkServerUpdate,
+  applyServerUpdate,
+  type ServerUpdateStatus,
+} from '@/core/api';
 import { checkForUpdates } from '@/core/updater';
 import {
   applyUpdate,
@@ -26,6 +34,144 @@ const updProgress = ref<UpdateProgressEvent | null>(null);
 const updating = computed(() =>
   Boolean(updProgress.value && ['downloading', 'verifying', 'applying'].includes(updProgress.value.stage)),
 );
+
+// Remote server self-update state
+const srvUpdStatus = ref<ServerUpdateStatus | null>(null);
+const srvUpdChecking = ref(false);
+const srvUpdError = ref('');
+const srvUpdBusy = computed(() =>
+  Boolean(srvUpdStatus.value && ['running', 'restarting'].includes(srvUpdStatus.value.state)),
+);
+let srvPollTimer: ReturnType<typeof setInterval> | null = null;
+
+function stopServerPoll() {
+  if (srvPollTimer) {
+    clearInterval(srvPollTimer);
+    srvPollTimer = null;
+  }
+}
+
+async function loadServerUpdateStatus() {
+  if (!state.token) return;
+  try {
+    srvUpdStatus.value = await getServerUpdateStatus(activeServer.value.url, state.token);
+    if (srvUpdStatus.value.current_version) {
+      state.serverVersion = srvUpdStatus.value.current_version;
+    }
+    if (srvUpdStatus.value.state === 'running' || srvUpdStatus.value.state === 'restarting') {
+      startServerUpdatePolling(srvUpdStatus.value.latest_version || '');
+    }
+  } catch {}
+}
+
+async function doCheckServerUpdate() {
+  if (!state.token) {
+    toast('请先登录服务器');
+    return;
+  }
+  srvUpdChecking.value = true;
+  srvUpdError.value = '';
+  try {
+    const res = await checkServerUpdate(activeServer.value.url, state.token, {
+      repo: state.updateSettings.repo,
+      channel: state.updateSettings.channel,
+      cn_accel: state.updateSettings.cnAccel,
+      custom_mirror: state.updateSettings.customMirror,
+    });
+    srvUpdStatus.value = res;
+    if (res.current_version) state.serverVersion = res.current_version;
+    toast(res.has_update ? `服务端发现新版本 ${res.latest_version}` : `服务端已是最新版本 (${res.current_version})`);
+  } catch (e) {
+    srvUpdError.value = extractErrorMessage(e, '检查服务端更新失败');
+    toast(srvUpdError.value);
+  } finally {
+    srvUpdChecking.value = false;
+  }
+}
+
+function startServerUpdatePolling(targetVer: string) {
+  stopServerPoll();
+  let restartStartedAt = 0;
+  srvPollTimer = setInterval(async () => {
+    if (restartStartedAt > 0) {
+      if (Date.now() - restartStartedAt > 45000) {
+        stopServerPoll();
+        srvUpdError.value = '等待服务端重启超时，请检查服务端日志';
+        return;
+      }
+      try {
+        const info = await fetchServerInfo(activeServer.value.url);
+        if (info?.version) {
+          state.serverVersion = info.version;
+          stopServerPoll();
+          srvUpdStatus.value = {
+            ...(srvUpdStatus.value || {
+              state: 'done',
+              percent: 100,
+              current_version: info.version,
+              has_update: false,
+              in_docker: false,
+              can_auto_restart: true,
+              goos: '',
+              goarch: '',
+              updated_at: Math.floor(Date.now() / 1000),
+            }),
+            state: 'done',
+            percent: 100,
+            current_version: info.version,
+            has_update: false,
+            message: `服务端已重启并升级至 ${info.version}`,
+          };
+          toast(`服务端已升级至 ${info.version}`);
+        }
+      } catch {}
+      return;
+    }
+
+    try {
+      const st = await getServerUpdateStatus(activeServer.value.url, state.token);
+      srvUpdStatus.value = st;
+      if (st.state === 'restarting') {
+        restartStartedAt = Date.now();
+      } else if (st.state === 'done' || st.state === 'error') {
+        stopServerPoll();
+        if (st.state === 'done') toast(st.message || `服务端已更新至 ${targetVer || st.latest_version}`);
+        if (st.state === 'error') srvUpdError.value = st.message || '服务端更新失败';
+      }
+    } catch {
+      // Request failure during apply likely means systemd is already restarting the server.
+      if (srvUpdStatus.value && srvUpdStatus.value.percent >= 90) {
+        restartStartedAt = Date.now();
+        srvUpdStatus.value = {
+          ...srvUpdStatus.value,
+          state: 'restarting',
+          percent: 98,
+          message: '正在等待服务端重启恢复...',
+        };
+      }
+    }
+  }, 2000);
+}
+
+async function doApplyServerUpdate() {
+  if (srvUpdBusy.value) return;
+  const targetVer = srvUpdStatus.value?.latest_version || '';
+  if (!confirm(`确定远程更新服务端至 ${targetVer || '最新版本'} 吗？\n更新期间远控连接将短暂断开。`)) return;
+  srvUpdError.value = '';
+  try {
+    const res = await applyServerUpdate(activeServer.value.url, state.token, {
+      repo: state.updateSettings.repo,
+      channel: state.updateSettings.channel,
+      cn_accel: state.updateSettings.cnAccel,
+      custom_mirror: state.updateSettings.customMirror,
+    });
+    srvUpdStatus.value = res;
+    startServerUpdatePolling(targetVer);
+  } catch (e) {
+    srvUpdError.value = extractErrorMessage(e, '触发服务端更新失败');
+    toast(srvUpdError.value);
+  }
+}
 
 async function doCheckUpdate() {
   state.updateChecking = true;
@@ -58,7 +204,7 @@ async function doApplyUpdate() {
   }
   updProgress.value = { stage: 'downloading', percent: 0, message: '准备下载...' };
   try {
-    await applyUpdate(res.resolvedUrl, res.asset?.sha256 || '', (evt) => {
+    await applyUpdate(res.candidateUrls || res.resolvedUrl, res.asset?.sha256 || '', (evt) => {
       updProgress.value = evt;
       if (evt.stage === 'error') toast(evt.message);
     });
@@ -84,9 +230,11 @@ onMounted(async () => {
   if (state.platform === 'pc') {
     autoStartEnabled.value = await getAutoStart();
   }
+  void loadServerUpdateStatus();
 });
 
 onBeforeUnmount(() => {
+  stopServerPoll();
   window.__plumeOnUpdateProgress = undefined;
 });
 </script>
@@ -216,6 +364,53 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <p v-if="state.updateError" class="err-text" style="margin-top:10px;">{{ state.updateError }}</p>
+      </div>
+
+      <div class="card mech-box">
+        <h3>
+          <Server :size="14" style="vertical-align:-2px;margin-right:4px;" />
+          远程服务端更新
+          <span class="tag outline mono">V{{ state.serverVersion || srvUpdStatus?.current_version || 'dev' }}</span>
+        </h3>
+        <p class="desc">
+          通过管理接口远程触发服务端下载、校验 SHA-256 并自动更新（共用上方更新通道与国内加速设置）。
+          <template v-if="srvUpdStatus?.in_docker">当前服务端运行在 Docker 容器中，更新后需重启容器。</template>
+          <template v-else-if="srvUpdStatus?.can_auto_restart">检测到 systemd 服务，替换后将自动重启。</template>
+        </p>
+
+        <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;">
+          <button class="btn secondary" type="button" :disabled="srvUpdChecking || srvUpdBusy" @click="doCheckServerUpdate">
+            <RefreshCw :size="13" /> {{ srvUpdChecking ? '检查中...' : '检查服务端更新' }}
+          </button>
+          <button
+            v-if="srvUpdStatus?.has_update"
+            class="btn primary"
+            type="button"
+            :disabled="srvUpdBusy"
+            @click="doApplyServerUpdate"
+          >
+            <Download :size="13" /> {{ srvUpdBusy ? '更新中...' : `更新服务端至 ${srvUpdStatus.latest_version}` }}
+          </button>
+        </div>
+
+        <div v-if="srvUpdStatus && (srvUpdStatus.latest_version || srvUpdStatus.goos)" class="upd-info">
+          <div class="mono" style="font-size:11px;color:var(--ink-2);">
+            <template v-if="srvUpdStatus.latest_version">LATEST: <b>{{ srvUpdStatus.latest_version }}</b></template>
+            <template v-if="srvUpdStatus.used_mirror"> · SOURCE: {{ srvUpdStatus.used_mirror }}</template>
+            <template v-if="srvUpdStatus.goos"> · {{ srvUpdStatus.goos }}/{{ srvUpdStatus.goarch }}</template>
+          </div>
+          <pre v-if="srvUpdStatus.notes" class="upd-notes">{{ srvUpdStatus.notes }}</pre>
+        </div>
+
+        <div v-if="srvUpdStatus && srvUpdStatus.state !== 'idle'" style="margin-top:10px;">
+          <div class="progress-track"><div class="progress-fill" :style="{ width: `${srvUpdStatus.percent}%` }"></div></div>
+          <div class="mono" style="font-size:11px;color:var(--ink-2);display:flex;justify-content:space-between;">
+            <span>{{ srvUpdStatus.message }}</span>
+            <span>{{ srvUpdStatus.percent }}%</span>
+          </div>
+          <pre v-if="srvUpdStatus.logs?.length" class="upd-notes">{{ srvUpdStatus.logs.join('\n') }}</pre>
+        </div>
+        <p v-if="srvUpdError" class="err-text" style="margin-top:10px;">{{ srvUpdError }}</p>
       </div>
     </div>
   </div>

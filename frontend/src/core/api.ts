@@ -190,3 +190,41 @@ export function deleteOfflineDevice(
 ): Promise<{ ok: boolean }> {
   return reqJSON(baseUrl, 'DELETE', '/api/devices', token, payload);
 }
+
+export interface ServerUpdateStatus {
+  state: 'idle' | 'running' | 'restarting' | 'done' | 'error';
+  percent: number;
+  current_version: string;
+  latest_version?: string;
+  channel?: string;
+  used_mirror?: string;
+  has_update: boolean;
+  notes?: string;
+  message?: string;
+  logs?: string[];
+  in_docker: boolean;
+  can_auto_restart: boolean;
+  goos: string;
+  goarch: string;
+  updated_at: number;
+}
+
+export function getServerUpdateStatus(baseUrl: string, token: string): Promise<ServerUpdateStatus> {
+  return reqJSON<ServerUpdateStatus>(baseUrl, 'GET', '/api/server/update/status', token);
+}
+
+export function checkServerUpdate(
+  baseUrl: string,
+  token: string,
+  payload: { repo?: string; channel?: 'stable' | 'main'; cn_accel?: boolean; custom_mirror?: string },
+): Promise<ServerUpdateStatus> {
+  return reqJSON<ServerUpdateStatus>(baseUrl, 'POST', '/api/server/update/check', token, payload);
+}
+
+export function applyServerUpdate(
+  baseUrl: string,
+  token: string,
+  payload: { repo?: string; channel?: 'stable' | 'main'; cn_accel?: boolean; custom_mirror?: string; force?: boolean },
+): Promise<ServerUpdateStatus> {
+  return reqJSON<ServerUpdateStatus>(baseUrl, 'POST', '/api/server/update/apply', token, payload);
+}

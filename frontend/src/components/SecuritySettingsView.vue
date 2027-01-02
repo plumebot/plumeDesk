@@ -2,7 +2,7 @@
 import { ref, computed, watch } from 'vue';
 import { Copy, RotateCw, LogOut } from 'lucide-vue-next';
 import { state, activeServer, setServerToken, toast } from '@/stores/app';
-import { copyToClipboard } from '@/bridge/native';
+import { copyToClipboard, syncTrayContext } from '@/bridge/native';
 import {
   changePassword,
   prepareTOTP,
@@ -141,6 +141,14 @@ async function handleRotateHostToken() {
   try {
     const res = await rotateHostToken(activeServer.value.url, state.token);
     state.hostToken = res.host_token;
+    if (state.platform === 'pc') {
+      void syncTrayContext(
+        activeServer.value.url,
+        res.host_token,
+        '',
+        Boolean(activeServer.value.allowSelfSigned),
+      );
+    }
     toast('被控端凭证已轮换');
   } catch (e) {
     toast(e instanceof Error ? e.message : '轮换失败');

@@ -4,12 +4,16 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
+import android.graphics.Rect
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Bundle
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
+import android.widget.FrameLayout
 import android.webkit.PermissionRequest
 import android.webkit.SslErrorHandler
 import android.webkit.ValueCallback
@@ -37,12 +41,18 @@ private class PlumeWebView(context: Context) : WebView(context) {
 }
 
 class MainActivity : AppCompatActivity() {
+    private lateinit var rootContainer: FrameLayout
     private lateinit var webView: WebView
     private lateinit var assetServer: LocalAssetServer
     private lateinit var bridge: PlumeBridge
     private val trustedHosts = ConcurrentHashMap.newKeySet<String>()
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var lastImeCssPx = -1
+    private var lastInsetLeft = 0
+    private var lastInsetTop = 0
+    private var lastInsetRight = 0
+    private var lastInsetBottom = 0
+    private var globalLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
 
     @Volatile
     private var isImmersive = false
@@ -72,9 +82,38 @@ class MainActivity : AppCompatActivity() {
 
     fun setImmersiveState(enabled: Boolean) {
         isImmersive = enabled
-        if (::webView.isInitialized) {
-            ViewCompat.requestApplyInsets(webView)
+        if (::rootContainer.isInitialized) {
+            ViewCompat.requestApplyInsets(rootContainer)
         }
+    }
+
+    private fun applyBottomImePadding(imeBottomPx: Int, left: Int, top: Int, right: Int, navBottom: Int) {
+        val effBottom = maxOf(imeBottomPx, navBottom)
+        if (left != lastInsetLeft || top != lastInsetTop || right != lastInsetRight || effBottom != lastInsetBottom) {
+            lastInsetLeft = left
+            lastInsetTop = top
+            lastInsetRight = right
+            lastInsetBottom = effBottom
+            rootContainer.setPadding(left, top, right, effBottom)
+        }
+        val imeCssPx = (imeBottomPx / resources.displayMetrics.density).toInt()
+        if (imeCssPx != lastImeCssPx) {
+            lastImeCssPx = imeCssPx
+            webView.evaluateJavascript(
+                "window.__plumeOnImeHeight && window.__plumeOnImeHeight($imeCssPx, true);",
+                null,
+            )
+        }
+    }
+
+    private fun computeVisibleFrameImePx(): Int {
+        val rect = Rect()
+        window.decorView.getWindowVisibleDisplayFrame(rect)
+        val totalHeight = window.decorView.rootView.height
+        if (totalHeight <= 0 || rect.bottom <= 0) return 0
+        val diff = totalHeight - rect.bottom
+        val minImePx = (100 * resources.displayMetrics.density).toInt()
+        return if (diff >= minImePx) diff else 0
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -96,27 +135,57 @@ class MainActivity : AppCompatActivity() {
             settings.cacheMode = WebSettings.LOAD_DEFAULT
         }
 
-        ViewCompat.setOnApplyWindowInsetsListener(webView) { v, insets ->
-            val imeBottomPx = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
-            val imeCssPx = (imeBottomPx / resources.displayMetrics.density).toInt()
-            if (imeCssPx != lastImeCssPx) {
-                lastImeCssPx = imeCssPx
-                webView.evaluateJavascript(
-                    "window.__plumeOnImeHeight && window.__plumeOnImeHeight($imeCssPx);",
-                    null,
-                )
-            }
-            val types = if (isImmersive) {
-                WindowInsetsCompat.Type.ime()
+        rootContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+        rootContainer.addView(
+            webView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
+
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { _, insets ->
+            val imeInsetsPx = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            val fallbackImePx = computeVisibleFrameImePx()
+            val imeBottomPx = maxOf(imeInsetsPx, fallbackImePx)
+            val barTypes = if (isImmersive) {
+                0
             } else {
-                WindowInsetsCompat.Type.systemBars() or
-                    WindowInsetsCompat.Type.displayCutout() or
-                    WindowInsetsCompat.Type.ime()
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             }
-            val bars = insets.getInsets(types)
-            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            val bars = if (barTypes == 0) {
+                androidx.core.graphics.Insets.NONE
+            } else {
+                insets.getInsets(barTypes)
+            }
+            applyBottomImePadding(imeBottomPx, bars.left, bars.top, bars.right, bars.bottom)
             WindowInsetsCompat.CONSUMED
         }
+
+        // OEM landscape immersive fallback when IME WindowInsets are suppressed.
+        val listener = ViewTreeObserver.OnGlobalLayoutListener {
+            if (!::rootContainer.isInitialized || !::webView.isInitialized) return@OnGlobalLayoutListener
+            val rootInsets = ViewCompat.getRootWindowInsets(rootContainer)
+            val insetImePx = rootInsets?.getInsets(WindowInsetsCompat.Type.ime())?.bottom ?: 0
+            val fallbackImePx = computeVisibleFrameImePx()
+            val imeBottomPx = maxOf(insetImePx, fallbackImePx)
+            val bars = if (isImmersive || rootInsets == null) {
+                androidx.core.graphics.Insets.NONE
+            } else {
+                rootInsets.getInsets(
+                    WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
+                )
+            }
+            applyBottomImePadding(imeBottomPx, bars.left, bars.top, bars.right, bars.bottom)
+        }
+        globalLayoutListener = listener
+        window.decorView.viewTreeObserver.addOnGlobalLayoutListener(listener)
 
         bridge = PlumeBridge(this, webView, trustedHosts)
         webView.addJavascriptInterface(bridge, "PlumeAndroid")
@@ -191,7 +260,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        setContentView(webView)
+        setContentView(rootContainer)
         webView.loadUrl("http://127.0.0.1:$port/index.html")
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -213,6 +282,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        globalLayoutListener?.let {
+            try {
+                window.decorView.viewTreeObserver.removeOnGlobalLayoutListener(it)
+            } catch (_: Exception) {
+            }
+        }
+        globalLayoutListener = null
         filePathCallback?.onReceiveValue(null)
         filePathCallback = null
         if (::bridge.isInitialized) {

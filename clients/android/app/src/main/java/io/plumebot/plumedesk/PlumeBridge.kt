@@ -20,6 +20,7 @@ import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedOutputStream
 import java.io.File
@@ -29,7 +30,10 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 private data class NativeDownloadSession(
     val id: String,
@@ -143,17 +147,18 @@ class PlumeBridge(
         }
     }
 
-    private fun openHttpsConnection(rawUrl: String): HttpURLConnection {
+    private fun openHttpsConnection(rawUrl: String, connTimeoutMs: Int = 15000, readTimeoutMs: Int = 60000): HttpURLConnection {
         var current = rawUrl.trim()
-        for (hop in 0 until 5) {
+        for (hop in 0 until 6) {
             val u = URL(current)
             if (!u.protocol.equals("https", true)) {
                 throw SecurityException("更新包下载地址必须使用 HTTPS 协议")
             }
             val conn = (u.openConnection() as HttpURLConnection).apply {
-                connectTimeout = 15000
-                readTimeout = 60000
+                connectTimeout = connTimeoutMs
+                readTimeout = readTimeoutMs
                 instanceFollowRedirects = false
+                setRequestProperty("User-Agent", "PlumeDesk-Android-Updater")
             }
             val code = conn.responseCode
             if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
@@ -170,11 +175,108 @@ class PlumeBridge(
         throw java.io.IOException("重定向次数过多")
     }
 
+    private fun fetchSingleManifest(rawUrl: String): String {
+        val u = rawUrl.trim()
+        val withTs = if (u.contains("?")) "$u&t=${System.currentTimeMillis()}" else "$u?t=${System.currentTimeMillis()}"
+        var conn: HttpURLConnection? = null
+        try {
+            conn = openHttpsConnection(withTs, connTimeoutMs = 8000, readTimeoutMs = 10000)
+            val status = conn.responseCode
+            if (status != HttpURLConnection.HTTP_OK) {
+                throw java.io.IOException("HTTP $status")
+            }
+            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val parsed = JSONObject(text)
+            if (parsed.optString("version").isBlank()) {
+                throw java.io.IOException("更新清单缺少 version 字段")
+            }
+            return text
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    @JavascriptInterface
+    fun fetchUpdateManifest(urlsJson: String): String {
+        return try {
+            val arr = JSONArray(urlsJson)
+            val urls = mutableListOf<String>()
+            val seen = mutableSetOf<String>()
+            for (i in 0 until arr.length()) {
+                val u = arr.optString(i).trim()
+                if (u.startsWith("https://", ignoreCase = true) && seen.add(u)) {
+                    urls.add(u)
+                }
+            }
+            if (urls.isEmpty()) {
+                return JSONObject().put("ok", false).put("error", "没有有效的 HTTPS 更新清单地址").toString()
+            }
+
+            // Race first 2 URLs concurrently for fast VPN/mainland resolution.
+            val raceList = urls.take(2)
+            val winner = AtomicReference<Pair<String, String>?>(null)
+            val lastErr = AtomicReference<String>("无法拉取更新清单")
+            val latch = CountDownLatch(1)
+            val remaining = java.util.concurrent.atomic.AtomicInteger(raceList.size)
+
+            for (u in raceList) {
+                Thread({
+                    try {
+                        val body = fetchSingleManifest(u)
+                        if (winner.compareAndSet(null, Pair(body, u))) {
+                            latch.countDown()
+                        }
+                    } catch (e: Exception) {
+                        lastErr.set(e.message ?: "网络请求失败")
+                    } finally {
+                        if (remaining.decrementAndGet() == 0) {
+                            latch.countDown()
+                        }
+                    }
+                }, "plume-manifest-race").start()
+            }
+            latch.await(12, TimeUnit.SECONDS)
+            winner.get()?.let { (body, usedUrl) ->
+                return JSONObject().put("ok", true).put("body", body).put("usedUrl", usedUrl).toString()
+            }
+
+            // Sequentially try remaining mirror candidates.
+            for (i in raceList.size until urls.size) {
+                try {
+                    val body = fetchSingleManifest(urls[i])
+                    return JSONObject().put("ok", true).put("body", body).put("usedUrl", urls[i]).toString()
+                } catch (e: Exception) {
+                    lastErr.set(e.message ?: "网络请求失败")
+                }
+            }
+            JSONObject().put("ok", false).put("error", lastErr.get()).toString()
+        } catch (e: Exception) {
+            JSONObject().put("ok", false).put("error", e.message ?: "获取更新清单失败").toString()
+        }
+    }
+
     @JavascriptInterface
     fun downloadAndInstallAPK(url: String, expectedSha256: String) {
-        val cleanUrl = url.trim()
+        downloadAndInstallAPKCandidates(JSONArray().put(url).toString(), expectedSha256)
+    }
+
+    @JavascriptInterface
+    fun downloadAndInstallAPKCandidates(urlsJson: String, expectedSha256: String) {
+        val urls = mutableListOf<String>()
+        try {
+            val arr = JSONArray(urlsJson)
+            for (i in 0 until arr.length()) {
+                val u = arr.optString(i).trim()
+                if (u.startsWith("https://", ignoreCase = true)) {
+                    urls.add(u)
+                }
+            }
+        } catch (_: Exception) {
+            emitProgress("error", 0, "更新包地址列表无效")
+            return
+        }
         val exp = expectedSha256.trim().lowercase()
-        if (!cleanUrl.startsWith("https://", ignoreCase = true)) {
+        if (urls.isEmpty()) {
             emitProgress("error", 0, "更新包下载地址必须使用 HTTPS 协议")
             return
         }
@@ -188,50 +290,70 @@ class PlumeBridge(
         }
 
         Thread({
-            var conn: HttpURLConnection? = null
             try {
                 emitProgress("downloading", 0, "正在下载 APK...")
                 val updDir = File(activity.cacheDir, "updates").apply { mkdirs() }
                 val apkFile = File(updDir, "plumedesk-update.apk")
-                if (apkFile.exists()) apkFile.delete()
+                var success = false
+                var lastErr = "下载失败"
 
-                conn = openHttpsConnection(cleanUrl)
-                val status = conn.responseCode
-                if (status != HttpURLConnection.HTTP_OK) {
-                    emitProgress("error", 0, "下载失败: HTTP $status")
-                    return@Thread
-                }
-                val total = conn.contentLengthLong
-                val digest = MessageDigest.getInstance("SHA-256")
-                var downloaded = 0L
-                var lastPct = -1
+                for (cleanUrl in urls) {
+                    var conn: HttpURLConnection? = null
+                    try {
+                        if (apkFile.exists()) apkFile.delete()
+                        conn = openHttpsConnection(cleanUrl)
+                        val status = conn.responseCode
+                        if (status != HttpURLConnection.HTTP_OK) {
+                            lastErr = "下载失败: HTTP $status"
+                            continue
+                        }
+                        val total = conn.contentLengthLong
+                        val digest = MessageDigest.getInstance("SHA-256")
+                        var downloaded = 0L
+                        var lastPct = -1
 
-                conn.inputStream.use { input ->
-                    FileOutputStream(apkFile).use { output ->
-                        val buf = ByteArray(32 * 1024)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n == -1) break
-                            if (n == 0) continue
-                            output.write(buf, 0, n)
-                            digest.update(buf, 0, n)
-                            downloaded += n
-                            if (total > 0) {
-                                val pct = ((downloaded * 90) / total).toInt().coerceIn(0, 90)
-                                if (pct >= lastPct + 5 || pct == 90) {
-                                    lastPct = pct
-                                    emitProgress("downloading", pct, "正在下载 APK...")
+                        conn.inputStream.use { input ->
+                            FileOutputStream(apkFile).use { output ->
+                                val buf = ByteArray(32 * 1024)
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n == -1) break
+                                    if (n == 0) continue
+                                    output.write(buf, 0, n)
+                                    digest.update(buf, 0, n)
+                                    downloaded += n
+                                    if (total > 0) {
+                                        val pct = ((downloaded * 90) / total).toInt().coerceIn(0, 90)
+                                        if (pct >= lastPct + 5 || pct == 90) {
+                                            lastPct = pct
+                                            emitProgress("downloading", pct, "正在下载 APK...")
+                                        }
+                                    }
                                 }
                             }
+                        }
+
+                        emitProgress("verifying", 94, "正在校验 SHA-256...")
+                        val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+                        if (actualSha != exp) {
+                            apkFile.delete()
+                            lastErr = "SHA-256 校验失败，已取消安装"
+                            continue
+                        }
+                        success = true
+                        break
+                    } catch (e: Exception) {
+                        lastErr = "下载失败: ${e.message ?: "未知错误"}"
+                    } finally {
+                        try {
+                            conn?.disconnect()
+                        } catch (_: Exception) {
                         }
                     }
                 }
 
-                emitProgress("verifying", 94, "正在校验 SHA-256...")
-                val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-                if (actualSha != exp) {
-                    apkFile.delete()
-                    emitProgress("error", 0, "SHA-256 校验失败，已取消安装")
+                if (!success) {
+                    emitProgress("error", 0, lastErr)
                     return@Thread
                 }
 
@@ -269,10 +391,6 @@ class PlumeBridge(
             } catch (e: Exception) {
                 emitProgress("error", 0, "更新失败: ${e.message ?: "未知错误"}")
             } finally {
-                try {
-                    conn?.disconnect()
-                } catch (_: Exception) {
-                }
                 updating.set(false)
             }
         }, "plume-apk-updater").start()

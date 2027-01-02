@@ -8,10 +8,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/gorilla/websocket"
@@ -165,5 +167,82 @@ func TestTLSProxySelfSignedHTTPAndWS(t *testing.T) {
 	_, echoed, err := wsConn.ReadMessage()
 	if err != nil || string(echoed) != "echo:ping" {
 		t.Fatalf("unexpected ws echo: err=%v got=%q", err, string(echoed))
+	}
+}
+
+func TestWindowsProxyParsingAndBypass(t *testing.T) {
+	if got := parseProxyServerValue("127.0.0.1:7890", "https"); got != "http://127.0.0.1:7890" {
+		t.Fatalf("single proxy mismatch: %q", got)
+	}
+	multi := "http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:7892"
+	if got := parseProxyServerValue(multi, "https"); got != "http://127.0.0.1:7891" {
+		t.Fatalf("https multi proxy mismatch: %q", got)
+	}
+	if got := parseProxyServerValue(multi, "http"); got != "http://127.0.0.1:7890" {
+		t.Fatalf("http multi proxy mismatch: %q", got)
+	}
+	if got := parseProxyServerValue("socks=127.0.0.1:1080", "https"); got != "socks5://127.0.0.1:1080" {
+		t.Fatalf("socks proxy mismatch: %q", got)
+	}
+
+	settings := winProxySettings{
+		Enabled:  true,
+		Server:   "127.0.0.1:7890",
+		Override: "<local>;*.internal.corp;192.168.*",
+	}
+	// Clear env vars so we strictly test Windows registry settings parsing.
+	for _, k := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"} {
+		t.Setenv(k, "")
+	}
+
+	ghURL, _ := url.Parse("https://github.com/plumebot/plumeDesk")
+	pu, err := windowsSystemProxyURLFrom(ghURL, settings)
+	if err != nil || pu == nil || pu.String() != "http://127.0.0.1:7890" {
+		t.Fatalf("expected github routed via proxy, got pu=%v err=%v", pu, err)
+	}
+
+	for _, bypass := range []string{
+		"http://127.0.0.1:8443/api/server-info",
+		"http://192.168.1.20:8443/api/server-info",
+		"https://nas.internal.corp:8443",
+		"http://intranet:8443",
+	} {
+		u, _ := url.Parse(bypass)
+		got, gerr := windowsSystemProxyURLFrom(u, settings)
+		if gerr != nil || got != nil {
+			t.Fatalf("expected %s to bypass proxy, got %v err=%v", bypass, got, gerr)
+		}
+	}
+}
+
+func TestFetchUpdateManifestRacingAndFallback(t *testing.T) {
+	badSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+	}))
+	defer badSrv.Close()
+
+	goodSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"version":"0.2.0","channel":"stable"}`))
+	}))
+	defer goodSrv.Close()
+
+	client := goodSrv.Client()
+	tr := client.Transport.(*http.Transport).Clone()
+	tr.TLSClientConfig.InsecureSkipVerify = true
+	client.Transport = tr
+	client.Timeout = 5 * time.Second
+
+	res, err := fetchUpdateManifest(
+		[]string{badSrv.URL + "/m.json", goodSrv.URL + "/m.json"},
+		false,
+		client,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("fetchUpdateManifest failed: %v", err)
+	}
+	if res.UsedURL != goodSrv.URL+"/m.json" || !strings.Contains(res.Body, `"0.2.0"`) {
+		t.Fatalf("unexpected manifest race result: %+v", res)
 	}
 }

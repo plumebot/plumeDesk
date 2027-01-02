@@ -16,17 +16,34 @@ import (
 )
 
 const (
-	genericAllDesktop = 0x10000000
-	noActiveSessionID = 0xFFFFFFFF
+	genericAllDesktop     = 0x10000000
+	desktopReadObjects    = 0x0001
+	desktopSwitchDesktop  = 0x0100
+	genericRead           = 0x80000000
+	maximumAllowed        = 0x02000000
+	uoiName               = 2
+	noActiveSessionID     = 0xFFFFFFFF
+	wtsCurrentServer      = 0
+	wtsCurrentSession     = 0xFFFFFFFF
+	wtsSessionInfoExClass = 25
+	wtsSessionStateLock   = 0
 )
 
 var (
-	procOpenInputDesktop = user32.NewProc("OpenInputDesktop")
-	procSetThreadDesktop = user32.NewProc("SetThreadDesktop")
-	procCloseDesktop     = user32.NewProc("CloseDesktop")
-	modAdvapi32          = windows.NewLazySystemDLL("advapi32.dll")
-	procSetTokenInfo     = modAdvapi32.NewProc("SetTokenInformation")
-	tokenSessionIDClass  = uint32(12) // TokenSessionId
+	procOpenInputDesktop          = user32.NewProc("OpenInputDesktop")
+	procGetThreadDesktop          = user32.NewProc("GetThreadDesktop")
+	procSetThreadDesktop          = user32.NewProc("SetThreadDesktop")
+	procCloseDesktop              = user32.NewProc("CloseDesktop")
+	procGetUserObjectInformationW = user32.NewProc("GetUserObjectInformationW")
+	procGetCurrentThreadId        = kernel32.NewProc("GetCurrentThreadId")
+	modAdvapi32                   = windows.NewLazySystemDLL("advapi32.dll")
+	procSetTokenInfo              = modAdvapi32.NewProc("SetTokenInformation")
+	modWtsapi32                   = windows.NewLazySystemDLL("wtsapi32.dll")
+	procWTSQuerySessionInfoW      = modWtsapi32.NewProc("WTSQuerySessionInformationW")
+	procWTSFreeMemory             = modWtsapi32.NewProc("WTSFreeMemory")
+	modSAS                        = windows.NewLazySystemDLL("sas.dll")
+	procSendSAS                   = modSAS.NewProc("SendSAS")
+	tokenSessionIDClass           = uint32(12) // TokenSessionId
 )
 
 // ActiveConsoleSessionID returns the session ID attached to the physical console.
@@ -55,9 +72,55 @@ func BuildWorkerArgs(rawArgs []string) []string {
 	return out
 }
 
+func desktopName(hDesk uintptr) string {
+	if hDesk == 0 {
+		return ""
+	}
+	var buf [128]uint16
+	var needed uint32
+	ok, _, _ := procGetUserObjectInformationW.Call(
+		hDesk,
+		uintptr(uoiName),
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(len(buf)*2-2),
+		uintptr(unsafe.Pointer(&needed)),
+	)
+	if ok == 0 {
+		return ""
+	}
+	return syscall.UTF16ToString(buf[:])
+}
+
+// GetThreadDesktopName returns the desktop name currently bound to the calling OS thread.
+func GetThreadDesktopName() string {
+	tid, _, _ := procGetCurrentThreadId.Call()
+	hDesk, _, _ := procGetThreadDesktop.Call(tid)
+	return desktopName(hDesk)
+}
+
+// GetInputDesktopName returns the name of the current active input desktop (Default/Winlogon/UAC).
+func GetInputDesktopName() (string, error) {
+	hDesk, _, err := procOpenInputDesktop.Call(0, 0, genericRead|desktopReadObjects|desktopSwitchDesktop)
+	if hDesk == 0 {
+		hDesk, _, err = procOpenInputDesktop.Call(0, 0, maximumAllowed)
+	}
+	if hDesk == 0 {
+		return "", fmt.Errorf("OpenInputDesktop: %w", err)
+	}
+	name := desktopName(hDesk)
+	_, _, _ = procCloseDesktop.Call(hDesk)
+	return name, nil
+}
+
 // SyncInputDesktop attaches the calling thread to the current input desktop (Default/Winlogon/UAC).
 func SyncInputDesktop() error {
 	hDesk, _, err := procOpenInputDesktop.Call(0, 0, genericAllDesktop)
+	if hDesk == 0 {
+		hDesk, _, err = procOpenInputDesktop.Call(0, 0, genericRead|desktopReadObjects|desktopSwitchDesktop)
+	}
+	if hDesk == 0 {
+		hDesk, _, err = procOpenInputDesktop.Call(0, 0, maximumAllowed)
+	}
 	if hDesk == 0 {
 		return fmt.Errorf("OpenInputDesktop: %w", err)
 	}
@@ -66,6 +129,99 @@ func SyncInputDesktop() error {
 	if ok == 0 {
 		return fmt.Errorf("SetThreadDesktop: %w", serr)
 	}
+	return nil
+}
+
+// SyncInputDesktopIfChanged switches the calling thread's desktop only when it differs from the input desktop.
+func SyncInputDesktopIfChanged() error {
+	hDesk, _, err := procOpenInputDesktop.Call(0, 0, genericRead|desktopReadObjects|desktopSwitchDesktop)
+	if hDesk == 0 {
+		hDesk, _, err = procOpenInputDesktop.Call(0, 0, maximumAllowed)
+	}
+	if hDesk == 0 {
+		return fmt.Errorf("OpenInputDesktop: %w", err)
+	}
+	inName := desktopName(hDesk)
+	curName := GetThreadDesktopName()
+	if inName != "" && strings.EqualFold(inName, curName) {
+		_, _, _ = procCloseDesktop.Call(hDesk)
+		return nil
+	}
+	ok, _, serr := procSetThreadDesktop.Call(hDesk)
+	_, _, _ = procCloseDesktop.Call(hDesk)
+	if ok == 0 {
+		return fmt.Errorf("SetThreadDesktop(%s): %w", inName, serr)
+	}
+	return nil
+}
+
+// IsSessionLocked reports whether the current interactive console session is locked (Winlogon).
+func IsSessionLocked() bool {
+	if procWTSQuerySessionInfoW.Find() == nil {
+		var buf uintptr
+		var bytesReturned uint32
+		ok, _, _ := procWTSQuerySessionInfoW.Call(
+			wtsCurrentServer,
+			wtsCurrentSession,
+			wtsSessionInfoExClass,
+			uintptr(unsafe.Pointer(&buf)),
+			uintptr(unsafe.Pointer(&bytesReturned)),
+		)
+		if ok != 0 && buf != 0 {
+			defer procWTSFreeMemory.Call(buf)
+			// WTSINFOEXW layout on amd64: Level (4B) + pad (4B) + WTSINFOEX_LEVEL1_W:
+			// SessionId (4B), SessionState (4B), SessionFlags (4B) -> offset 16.
+			if bytesReturned >= 20 {
+				level := *(*uint32)(unsafe.Pointer(buf))
+				if level == 1 {
+					sessionFlags := *(*int32)(unsafe.Pointer(buf + 16))
+					if sessionFlags == wtsSessionStateLock {
+						return true
+					}
+					// Confirm via input desktop name as well when flag says unlocked/unknown.
+				}
+			}
+		}
+	}
+	name, err := GetInputDesktopName()
+	if err != nil {
+		// Non-SYSTEM process gets ERROR_ACCESS_DENIED when Winlogon/UAC secure desktop is active.
+		if strings.Contains(strings.ToLower(err.Error()), "access is denied") {
+			return true
+		}
+		return false
+	}
+	return strings.EqualFold(name, "Winlogon")
+}
+
+// CanAccessSecureDesktop reports whether this process is privileged enough to interact with Winlogon/UAC.
+func CanAccessSecureDesktop() bool {
+	var tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &tok); err != nil {
+		return false
+	}
+	defer tok.Close()
+	u, err := tok.GetTokenUser()
+	if err != nil || u == nil || u.User.Sid == nil {
+		return false
+	}
+	if u.User.Sid.IsWellKnown(windows.WinLocalSystemSid) {
+		return true
+	}
+	_, derr := GetInputDesktopName()
+	return derr == nil
+}
+
+// SendSAS triggers the Windows Secure Attention Sequence (Ctrl+Alt+Del) via sas.dll.
+// Requires running as SYSTEM service with SoftwareSASGeneration policy enabled.
+func SendSAS() error {
+	if err := modSAS.Load(); err != nil {
+		return fmt.Errorf("load sas.dll: %w", err)
+	}
+	if err := procSendSAS.Find(); err != nil {
+		return fmt.Errorf("find SendSAS: %w", err)
+	}
+	_, _, _ = procSendSAS.Call(0) // AsUser = FALSE (service)
 	return nil
 }
 

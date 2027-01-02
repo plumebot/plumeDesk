@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,9 +26,10 @@ type PeerSession struct {
 	capturer    *Capturer
 	audioCap    *AudioCapturer
 	injector    *InputInjector
-	gamepad     *GamepadInjector
-	privacy     *PrivacyScreen
-	displayCtrl *DisplayController
+	gamepad        *GamepadInjector
+	privacy        *PrivacyScreen
+	displayCtrl    *DisplayController
+	unlockMgr      *UnlockManager
 	cursorMon      *CursorMonitor
 	clipMu         sync.Mutex
 	clipWatch      *ClipboardWatcher
@@ -65,9 +67,10 @@ type PeerSession struct {
 	audioAvailable  atomic.Bool
 	audioEnabled    atomic.Bool
 	gamepadErrLog   atomic.Bool
-	encFPS          atomic.Int64 // stored as fps * 10
-	mouseInputSeq   atomic.Uint64
-	closed          atomic.Bool
+	encFPS                 atomic.Int64 // stored as fps * 10
+	mouseInputSeq          atomic.Uint64
+	autoUnlockTriedForLock atomic.Bool
+	closed                 atomic.Bool
 }
 
 // SessionID returns the signaling session identifier for this PeerSession.
@@ -215,6 +218,7 @@ func NewPeerSession(
 		gamepad:        NewGamepadInjector(),
 		privacy:        NewPrivacyScreen(),
 		displayCtrl:    NewDisplayController(),
+		unlockMgr:      NewUnlockManager(),
 		cursorMon:      NewCursorMonitor(),
 		abr:            NewABRController(initBitrate),
 		hiResTimer:     NewHighResTimer(),
@@ -306,6 +310,7 @@ func NewPeerSession(
 			return
 		}
 		ps.sendStatusPong(0)
+		ps.maybeTriggerAutoUnlock()
 		go ps.cursorLoop()
 		cw := NewClipboardWatcher(func(text string) {
 			if ps.closed.Load() {
@@ -508,6 +513,13 @@ func (ps *PeerSession) sendStatusPong(ts int64) {
 	padActive := ps.gamepad != nil && ps.gamepad.Active()
 	privOn := ps.privacy != nil && ps.privacy.Enabled()
 	vddAvail := ps.virtualDisplay
+	locked := IsSessionLocked()
+	if !locked {
+		ps.autoUnlockTriedForLock.Store(false)
+	}
+	unlockCfg := ps.unlockMgr != nil && ps.unlockMgr.Configured()
+	autoUnlockOn := ps.unlockMgr != nil && ps.unlockMgr.AutoUnlockEnabled()
+	secDeskOK := CanAccessSecureDesktop()
 	resp := proto.CtrlMsg{
 		Type:             proto.CtrlPong,
 		Timestamp:        ts,
@@ -527,8 +539,41 @@ func (ps *PeerSession) sendStatusPong(ts int64) {
 		GamepadActive:    &padActive,
 		PrivacyEnabled:   &privOn,
 		VirtualDisplay:   &vddAvail,
+		ScreenLocked:     &locked,
+		UnlockConfigured: &unlockCfg,
+		AutoUnlock:       &autoUnlockOn,
+		SecureDesktopOK:  &secDeskOK,
 	}
 	ps.sendCtrl(resp)
+	if locked {
+		ps.maybeTriggerAutoUnlock()
+	}
+}
+
+func (ps *PeerSession) maybeTriggerAutoUnlock() {
+	if ps.closed.Load() || ps.unlockMgr == nil {
+		return
+	}
+	if !IsSessionLocked() {
+		ps.autoUnlockTriedForLock.Store(false)
+		return
+	}
+	if !ps.unlockMgr.AutoUnlockEnabled() || !ps.unlockMgr.Configured() {
+		return
+	}
+	if !ps.autoUnlockTriedForLock.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		ok, msg := ps.unlockMgr.UnlockNow(ps.injector, "")
+		okFlag := ok
+		ps.sendCtrl(proto.CtrlMsg{
+			Type:    proto.CtrlUnlockResult,
+			OK:      &okFlag,
+			Message: msg,
+		})
+		ps.sendStatusPong(0)
+	}()
 }
 
 func (ps *PeerSession) audioLoop() {
@@ -641,6 +686,9 @@ func (ps *PeerSession) AddICE(raw json.RawMessage) error {
 }
 
 func (ps *PeerSession) captureLoop() {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	buf := make([]byte, 2*1024*1024) // 2 MB initial max single encoded frame (auto-grows up to 8 MB)
 	const maxBufSize = 8 * 1024 * 1024
 	lastFrameAt := time.Now()
@@ -788,6 +836,11 @@ func (ps *PeerSession) handleCtrlJSON(data []byte) {
 		}
 	case proto.CtrlKey:
 		ps.injector.Key(msg.Code, msg.Down)
+		if msg.Down && msg.Code == "Delete" && ps.injector.IsCtrlAltDown() {
+			go func() {
+				_ = SendSAS()
+			}()
+		}
 	case proto.CtrlTypeText:
 		if msg.Text != "" {
 			ps.injector.TypeText(msg.Text)
@@ -968,6 +1021,64 @@ func (ps *PeerSession) handleCtrlJSON(data []byte) {
 			Type: proto.CtrlClipboardDat,
 			Text: text,
 		})
+
+	case proto.CtrlSAS:
+		go func() {
+			if err := SendSAS(); err != nil {
+				log.Printf("[sas:%s] SendSAS failed: %v", ps.sessionID, err)
+			} else {
+				log.Printf("[sas:%s] SendSAS triggered", ps.sessionID)
+			}
+		}()
+
+	case proto.CtrlUnlockConfig:
+		if ps.unlockMgr == nil {
+			break
+		}
+		if msg.Clear {
+			err := ps.unlockMgr.Clear()
+			okFlag := err == nil
+			resMsg := "已清除本地自动解锁凭证"
+			if err != nil {
+				resMsg = "清除凭证失败: " + err.Error()
+			}
+			ps.sendCtrl(proto.CtrlMsg{Type: proto.CtrlUnlockResult, OK: &okFlag, Message: resMsg})
+			ps.sendStatusPong(0)
+			break
+		}
+		err := ps.unlockMgr.Save(msg.Text, msg.AutoUnlock)
+		okFlag := err == nil
+		resMsg := "已更新自动解锁设置"
+		if err != nil {
+			resMsg = "保存自动解锁设置失败: " + err.Error()
+		} else if msg.Text != "" {
+			resMsg = "解锁密码已使用 Windows DPAPI 加密保存于本机"
+		}
+		ps.sendCtrl(proto.CtrlMsg{Type: proto.CtrlUnlockResult, OK: &okFlag, Message: resMsg})
+		ps.sendStatusPong(0)
+
+	case proto.CtrlUnlockNow:
+		if ps.unlockMgr == nil {
+			break
+		}
+		secret := msg.Text
+		save := msg.Save
+		autoFlag := msg.AutoUnlock
+		go func() {
+			if save && secret != "" {
+				if err := ps.unlockMgr.Save(secret, autoFlag); err != nil {
+					log.Printf("[unlock:%s] save credential failed: %v", ps.sessionID, err)
+				}
+			}
+			ok, resMsg := ps.unlockMgr.UnlockNow(ps.injector, secret)
+			okFlag := ok
+			ps.sendCtrl(proto.CtrlMsg{
+				Type:    proto.CtrlUnlockResult,
+				OK:      &okFlag,
+				Message: resMsg,
+			})
+			ps.sendStatusPong(0)
+		}()
 	}
 }
 

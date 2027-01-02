@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 	"plumedesk/internal/host"
@@ -108,6 +109,8 @@ func installService(extraArgs []string) error {
 		{Type: mgr.ServiceRestart, Delay: 30 * time.Second},
 	}, 86400)
 
+	_ = ensureSoftwareSASPolicy()
+
 	if err := s.Start(); err != nil {
 		log.Printf("[service] 警告: 服务已安装但立即启动失败: %v", err)
 	} else {
@@ -116,6 +119,20 @@ func installService(extraArgs []string) error {
 
 	log.Printf("[service] 已安装 Windows 服务 %s (%s)", serviceName, exePath)
 	return nil
+}
+
+func ensureSoftwareSASPolicy() error {
+	const keyPath = `SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, keyPath, registry.QUERY_VALUE|registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+	val, _, err := k.GetIntegerValue("SoftwareSASGeneration")
+	if err == nil && val != 0 {
+		return nil
+	}
+	return k.SetDWordValue("SoftwareSASGeneration", 1)
 }
 
 func uninstallService() error {

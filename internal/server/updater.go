@@ -99,6 +99,7 @@ type UpdateResult struct {
 	UsedMirror       string
 	TargetPath       string
 	RestartedService bool
+	Notes            string
 	Message          string
 }
 
@@ -319,11 +320,23 @@ func buildAssetRawURL(opts UpdateOptions, manifestVersion string, asset *UpdateA
 	return fmt.Sprintf("https://github.com/%s/releases/download/%s/%s", repo, tag, strings.TrimLeft(raw, "/"))
 }
 
+func hasEnvProxy() bool {
+	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
+		if strings.TrimSpace(os.Getenv(k)) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func fetchManifest(opts UpdateOptions, out io.Writer) (*UpdateManifest, string, error) {
 	rawURL := buildManifestRawURL(opts)
 	cands, err := BuildCandidateURLs(rawURL, opts.CNAccel, opts.CustomMirror)
 	if err != nil {
 		return nil, "", err
+	}
+	if opts.CNAccel && hasEnvProxy() {
+		cands = reorderCandidates(cands, "direct")
 	}
 	client := makeSafeHTTPClient(opts.HTTPClient, defaultManifestTimeout)
 	var lastErr error
@@ -637,27 +650,54 @@ func replaceBinaryAtomic(tmpBinPath, realTarget, goos string) error {
 	return nil
 }
 
+// IsRunningInDocker reports whether the process appears to run inside a Docker container.
+func IsRunningInDocker() bool {
+	_, err := os.Stat("/.dockerenv")
+	return err == nil
+}
+
+// IsSystemdServiceActive reports whether the named systemd unit is currently active on Linux.
+func IsSystemdServiceActive(serviceName string) bool {
+	if runtime.GOOS != "linux" || strings.TrimSpace(serviceName) == "" {
+		return false
+	}
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		return false
+	}
+	return exec.Command("systemctl", "is-active", "--quiet", strings.TrimSpace(serviceName)).Run() == nil
+}
+
+// RestartService attempts to restart the named systemd service on Linux.
+func RestartService(serviceName string, out io.Writer) bool {
+	if out == nil {
+		out = io.Discard
+	}
+	svc := strings.TrimSpace(serviceName)
+	if !IsSystemdServiceActive(svc) {
+		return false
+	}
+	fmt.Fprintf(out, "[update] 检测到 systemd 服务 %s 正在运行，正在重启...\n", svc)
+	if outBytes, err := exec.Command("systemctl", "restart", svc).CombinedOutput(); err != nil {
+		fmt.Fprintf(out, "[update] 重启服务 %s 失败: %v (%s)\n", svc, err, strings.TrimSpace(string(outBytes)))
+		return false
+	}
+	if IsSystemdServiceActive(svc) {
+		fmt.Fprintf(out, "[update] 服务 %s 已成功重启\n", svc)
+		return true
+	}
+	fmt.Fprintf(out, "[update] 警告: 服务 %s 重启后未处于 active 状态，请执行 systemctl status %s 查看日志\n", svc, svc)
+	return false
+}
+
 func maybeRestartService(opts UpdateOptions, out io.Writer) bool {
 	if runtime.GOOS != "linux" || opts.NoRestart || strings.TrimSpace(opts.ServiceName) == "" {
 		return false
 	}
 	svc := strings.TrimSpace(opts.ServiceName)
-	if _, err := exec.LookPath("systemctl"); err == nil {
-		if exec.Command("systemctl", "is-active", "--quiet", svc).Run() == nil {
-			fmt.Fprintf(out, "[update] 检测到 systemd 服务 %s 正在运行，正在重启...\n", svc)
-			if outBytes, err := exec.Command("systemctl", "restart", svc).CombinedOutput(); err != nil {
-				fmt.Fprintf(out, "[update] 重启服务 %s 失败: %v (%s)\n", svc, err, strings.TrimSpace(string(outBytes)))
-				return false
-			}
-			if exec.Command("systemctl", "is-active", "--quiet", svc).Run() == nil {
-				fmt.Fprintf(out, "[update] 服务 %s 已成功重启\n", svc)
-				return true
-			}
-			fmt.Fprintf(out, "[update] 警告: 服务 %s 重启后未处于 active 状态，请执行 systemctl status %s 查看日志\n", svc, svc)
-			return false
-		}
+	if IsSystemdServiceActive(svc) {
+		return RestartService(svc, out)
 	}
-	if _, err := os.Stat("/.dockerenv"); err == nil {
+	if IsRunningInDocker() {
 		fmt.Fprintln(out, "[update] 检测到 Docker 容器环境：二进制已更新，请重启容器使新版本生效（如 docker restart plume-server）")
 		return false
 	}
@@ -715,6 +755,7 @@ func RunSelfUpdate(opts UpdateOptions) (*UpdateResult, error) {
 		Channel:        opts.Channel,
 		UsedMirror:     usedMirror,
 		TargetPath:     realTarget,
+		Notes:          manifest.Notes,
 	}
 
 	if opts.Channel == "main" {

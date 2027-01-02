@@ -134,7 +134,7 @@ const initTheme: ThemeMode =
 
 export const state = reactive({
   platform: detectPlatform(),
-  appVersion: '0.1.2',
+  appVersion: '0.1.3',
   theme: initTheme as ThemeMode,
   view: 'login' as ViewName,
   mainPane: 'devices' as MainPane,
@@ -148,6 +148,7 @@ export const state = reactive({
   loginPasswordCache: '',
   suppressAutoLogin: false,
   serverName: 'PlumeDesk Server',
+  serverVersion: '',
   accountName: 'admin',
   mustChangePassword: false,
   totpEnabled: false,

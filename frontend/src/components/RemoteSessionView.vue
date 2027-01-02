@@ -14,6 +14,10 @@ import {
   Hand,
   MoreHorizontal,
   RotateCcw,
+  Lock,
+  Unlock,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-vue-next';
 import { state, persistPrefs, toast, type DeviceInfo } from '@/stores/app';
 import { PlumeClient, supportsWebRTCH265 } from '@/core/rtc.js';
@@ -73,6 +77,16 @@ const audioAvailable = ref(false);
 const privacyEnabled = ref(false);
 const virtualDisplay = ref(false);
 const pointerLocked = ref(false);
+const screenLocked = ref(false);
+const unlockConfigured = ref(false);
+const autoUnlockEnabled = ref(false);
+const secureDesktopOK = ref(true);
+const unlockModalOpen = ref(false);
+const unlockPasswordInput = ref('');
+const unlockSaveCred = ref(true);
+const unlockAutoAfterSave = ref(true);
+const unlockBusy = ref(false);
+const unlockConfigMode = ref<'unlock' | 'save'>('unlock');
 const monitors = ref<Array<{ index: number; name: string; width: number; height: number; is_primary: boolean }>>([]);
 const monitorIndex = ref(0);
 const scaleHeight = ref(state.prefs.scaleHeight);
@@ -112,6 +126,180 @@ const panMode = ref(false);
 const isLandscape = ref(true);
 const gestureHintVisible = ref(isTouch);
 const imeHeightPx = ref(0);
+const imeOffsetPx = ref(0);
+const nativeImeResized = ref(false);
+
+// Draggable & collapsible top-right perf HUD
+const HUD_POS_KEY = 'plume_hud_pos';
+const HUD_COLLAPSED_KEY = 'plume_hud_collapsed';
+const hudEl = ref<HTMLElement | null>(null);
+const hudCollapsed = ref(localStorage.getItem(HUD_COLLAPSED_KEY) === '1');
+const hudPos = ref<{ x: number; y: number } | null>((() => {
+  try {
+    const raw = localStorage.getItem(HUD_POS_KEY);
+    if (!raw) return null;
+    const obj = JSON.parse(raw) as { x?: number; y?: number };
+    if (typeof obj.x === 'number' && typeof obj.y === 'number') {
+      return { x: obj.x, y: obj.y };
+    }
+  } catch {}
+  return null;
+})());
+
+const hudStyle = computed(() => {
+  if (!hudPos.value) return undefined;
+  return {
+    left: `${hudPos.value.x}px`,
+    top: `${hudPos.value.y}px`,
+    right: 'auto',
+  };
+});
+
+function clampHudPos() {
+  if (!hudPos.value) return;
+  const w = hudEl.value?.offsetWidth || (hudCollapsed.value ? 86 : 220);
+  const h = hudEl.value?.offsetHeight || 28;
+  const maxX = Math.max(4, window.innerWidth - w - 4);
+  const maxY = Math.max(4, window.innerHeight - h - 4);
+  hudPos.value = {
+    x: Math.max(4, Math.min(maxX, hudPos.value.x)),
+    y: Math.max(4, Math.min(maxY, hudPos.value.y)),
+  };
+}
+
+let hudDragActive = false;
+let hudDragMoved = false;
+let hudDragStartX = 0;
+let hudDragStartY = 0;
+let hudOrigX = 0;
+let hudOrigY = 0;
+
+function onHudPointerDown(e: PointerEvent) {
+  hudDragActive = true;
+  hudDragMoved = false;
+  hudDragStartX = e.clientX;
+  hudDragStartY = e.clientY;
+  const rect = hudEl.value?.getBoundingClientRect();
+  hudOrigX = rect ? rect.left : Math.max(4, window.innerWidth - 220);
+  hudOrigY = rect ? rect.top : 8;
+  try {
+    (e.currentTarget as HTMLElement)?.setPointerCapture?.(e.pointerId);
+  } catch {}
+}
+
+function onHudPointerMove(e: PointerEvent) {
+  if (!hudDragActive) return;
+  const dx = e.clientX - hudDragStartX;
+  const dy = e.clientY - hudDragStartY;
+  if (!hudDragMoved && Math.hypot(dx, dy) > 8) {
+    hudDragMoved = true;
+  }
+  if (!hudDragMoved) return;
+  hudPos.value = { x: hudOrigX + dx, y: hudOrigY + dy };
+  clampHudPos();
+}
+
+function onHudPointerUp(e: PointerEvent) {
+  if (!hudDragActive) return;
+  hudDragActive = false;
+  try {
+    (e.currentTarget as HTMLElement)?.releasePointerCapture?.(e.pointerId);
+  } catch {}
+  if (hudDragMoved && hudPos.value) {
+    clampHudPos();
+    try {
+      localStorage.setItem(HUD_POS_KEY, JSON.stringify(hudPos.value));
+    } catch {}
+  }
+}
+
+function toggleHudCollapsed() {
+  if (hudDragMoved) return;
+  hudCollapsed.value = !hudCollapsed.value;
+  try {
+    localStorage.setItem(HUD_COLLAPSED_KEY, hudCollapsed.value ? '1' : '0');
+  } catch {}
+  nextTick(() => clampHudPos());
+}
+
+function onHudBodyClick() {
+  if (hudDragMoved) return;
+  drawerOpen.value = !drawerOpen.value;
+}
+
+function onWindowResize() {
+  clampHudPos();
+  updateWebImeOffset();
+  nextTick(() => touchCtrl?.syncCursorPosition());
+}
+
+function updateWebImeOffset() {
+  if (nativeImeResized.value) {
+    imeOffsetPx.value = 0;
+    return;
+  }
+  const vv = window.visualViewport;
+  if (!vv) {
+    imeOffsetPx.value = 0;
+    return;
+  }
+  const gap = Math.max(0, Math.round(window.innerHeight - (vv.height + vv.offsetTop)));
+  imeOffsetPx.value = gap > 80 ? gap : 0;
+}
+
+function triggerSAS() {
+  props.client.sendSAS();
+  sendCombo('ControlLeft+AltLeft+Delete');
+}
+
+function openUnlockModal(mode: 'unlock' | 'save' = 'unlock') {
+  unlockConfigMode.value = mode;
+  unlockPasswordInput.value = '';
+  unlockSaveCred.value = mode === 'save' ? true : !unlockConfigured.value;
+  unlockAutoAfterSave.value = true;
+  unlockModalOpen.value = true;
+}
+
+function triggerQuickUnlock() {
+  if (unlockBusy.value) return;
+  unlockBusy.value = true;
+  props.client.sendUnlockNow('', false);
+  toast('正在尝试自动解锁...');
+}
+
+function submitUnlockModal() {
+  const pw = unlockPasswordInput.value;
+  if (!pw) {
+    toast('请输入 Windows 登录密码或 PIN');
+    return;
+  }
+  unlockBusy.value = true;
+  if (unlockConfigMode.value === 'save') {
+    props.client.sendUnlockConfig({ secret: pw, autoUnlock: unlockAutoAfterSave.value });
+  } else {
+    props.client.sendUnlockNow(pw, unlockSaveCred.value, unlockSaveCred.value ? unlockAutoAfterSave.value : undefined);
+  }
+  unlockPasswordInput.value = '';
+  unlockModalOpen.value = false;
+}
+
+function toggleAutoUnlockPref(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const next = input.checked;
+  if (next && !unlockConfigured.value) {
+    input.checked = false;
+    openUnlockModal('save');
+    toast('请先设置本地加密的解锁密码');
+    return;
+  }
+  autoUnlockEnabled.value = next;
+  props.client.sendUnlockConfig({ autoUnlock: next });
+}
+
+function clearSavedUnlockCred() {
+  if (!confirm('确定清除被控端本地保存的自动解锁凭证吗？')) return;
+  props.client.sendUnlockConfig({ clear: true });
+}
 
 const vpZoom = ref(1);
 const vpPanX = ref(0);
@@ -517,23 +705,38 @@ onMounted(async () => {
   }
 
   // Android IME height notification for smart viewport scaling & cursor focusing
-  window.__plumeOnImeHeight = (heightPx: number) => {
+  window.__plumeOnImeHeight = (heightPx: number, containerResized?: boolean) => {
     imeHeightPx.value = Math.max(0, Number(heightPx) || 0);
-    if (keyboardOpen.value && imeHeightPx.value > 40) {
-      nextTick(() => {
+    if (containerResized) {
+      nativeImeResized.value = true;
+      imeOffsetPx.value = 0;
+    } else {
+      updateWebImeOffset();
+    }
+    nextTick(() => {
+      clampHudPos();
+      if (keyboardOpen.value && imeHeightPx.value > 40) {
         if (touchCtrl && vpZoom.value < 1.35 && window.innerHeight < 360) {
-          // On short landscape viewports when soft keyboard is visible, gently zoom in so text is readable
           touchCtrl.setViewport(1.5, vpPanX.value, vpPanY.value);
         }
         syncPanFreeSpace();
-      });
-    } else {
-      nextTick(() => touchCtrl?.syncCursorPosition());
-    }
+      } else {
+        touchCtrl?.syncCursorPosition();
+      }
+    });
   };
+
+  window.addEventListener('resize', onWindowResize);
+  window.visualViewport?.addEventListener('resize', onWindowResize);
+  window.visualViewport?.addEventListener('scroll', updateWebImeOffset);
+  nextTick(() => clampHudPos());
 
   // Android hardware back closes overlays step-by-step before exiting session
   window.__plumeOnBackPressed = () => {
+    if (unlockModalOpen.value) {
+      unlockModalOpen.value = false;
+      return true;
+    }
     if (keyboardOpen.value) {
       closeKeyboard();
       return true;
@@ -700,12 +903,20 @@ onMounted(async () => {
     if (typeof info.audioAvailable === 'boolean') audioAvailable.value = info.audioAvailable;
     if (typeof info.privacyEnabled === 'boolean') privacyEnabled.value = info.privacyEnabled;
     if (typeof info.virtualDisplay === 'boolean') virtualDisplay.value = info.virtualDisplay;
+    if (typeof info.screenLocked === 'boolean') screenLocked.value = info.screenLocked;
+    if (typeof info.unlockConfigured === 'boolean') unlockConfigured.value = info.unlockConfigured;
+    if (typeof info.autoUnlock === 'boolean') autoUnlockEnabled.value = info.autoUnlock;
+    if (typeof info.secureDesktopOK === 'boolean') secureDesktopOK.value = info.secureDesktopOK;
     if (typeof info.gamepadAvailable === 'boolean') physPadAvail.value = info.gamepadAvailable;
     if (typeof info.monitorIndex === 'number') monitorIndex.value = info.monitorIndex;
     if (typeof info.scaleHeight === 'number') scaleHeight.value = info.scaleHeight;
     if (Array.isArray(info.monitors)) {
       monitors.value = info.monitors as typeof monitors.value;
     }
+  };
+  props.client.h.onUnlockResult = (res: { ok: boolean; message: string }) => {
+    unlockBusy.value = false;
+    toast(res.message || (res.ok ? '操作成功' : '解锁失败'));
   };
   props.client.h.onCursor = (shape: string, normX?: number, normY?: number) => {
     if (videoEl.value) videoEl.value.style.cursor = shape;
@@ -751,6 +962,9 @@ onBeforeUnmount(() => {
     gestureHintTimer = null;
   }
   document.removeEventListener('pointerlockchange', handlePointerLockChange);
+  window.removeEventListener('resize', onWindowResize);
+  window.visualViewport?.removeEventListener('resize', onWindowResize);
+  window.visualViewport?.removeEventListener('scroll', updateWebImeOffset);
   window.__plumeOnBackPressed = undefined;
   window.__plumeOnImeHeight = undefined;
   hideAndroidSoftKeyboard();
@@ -768,6 +982,7 @@ onBeforeUnmount(() => {
   props.client.h.onRTCState = undefined;
   props.client.h.onStats = undefined;
   props.client.h.onHostInfo = undefined;
+  props.client.h.onUnlockResult = undefined;
   props.client.h.onCursor = undefined;
   props.client.h.onClipboardData = undefined;
   props.client.h.onFileChannel = undefined;
@@ -878,7 +1093,7 @@ onBeforeUnmount(() => {
           <VolumeX v-if="audioMuted" :size="13" />
           <Volume2 v-else :size="13" />
         </button>
-        <button class="tb-tool" @click="sendCombo('ControlLeft+AltLeft+Delete')"><Keyboard :size="13" /> CAD</button>
+        <button class="tb-tool" @click="triggerSAS"><Keyboard :size="13" /> CAD</button>
         <button class="tb-tool" @click="drawerOpen = true">更多设置</button>
         <button class="tb-tool" @click="toggleFullscreen"><Maximize2 :size="13" /></button>
         <span class="tb-sep"></span>
@@ -975,7 +1190,7 @@ onBeforeUnmount(() => {
         <button class="fm-item" @click="toggleAudioMute()">{{ audioMuted ? '开声音' : '静音' }}</button>
         <button class="fm-item" @click="pullClipboard(); moreMenuOpen = false">同步剪贴</button>
         <button class="fm-item" @click="openKeyboard('pc')">电脑键盘</button>
-        <button class="fm-item" @click="sendCombo('ControlLeft+AltLeft+Delete'); moreMenuOpen = false">CAD</button>
+        <button class="fm-item" @click="triggerSAS(); moreMenuOpen = false">CAD</button>
         <button class="fm-item danger" @click="disconnect">断开连接</button>
       </div>
 
@@ -1015,6 +1230,78 @@ onBeforeUnmount(() => {
       @toggle-drag-lock="toggleDragLock"
     />
 
+    <!-- Lock Screen Floating Bar (positioned at top so Windows password box stays clear) -->
+    <div
+      v-if="screenLocked && !connecting"
+      class="lock-bar mono"
+      @touchstart.stop
+      @touchmove.stop
+      @touchend.stop
+      @click.stop
+    >
+      <span class="lock-title"><Lock :size="12" /> 已锁屏</span>
+      <template v-if="secureDesktopOK">
+        <button
+          v-if="unlockConfigured"
+          type="button"
+          class="lock-btn primary"
+          :disabled="unlockBusy"
+          @click="triggerQuickUnlock"
+        >
+          <Unlock :size="11" /> {{ unlockBusy ? '解锁中...' : '一键解锁' }}
+        </button>
+        <button type="button" class="lock-btn" @click="openUnlockModal('unlock')">输入密码</button>
+        <button type="button" class="lock-btn" @click="triggerSAS">CAD</button>
+      </template>
+      <span v-else class="lock-warn">需开启无人值守服务</span>
+    </div>
+
+    <!-- Unlock / Save Credential Modal (local DPAPI encryption on host only) -->
+    <div
+      v-if="unlockModalOpen"
+      class="modal-backdrop"
+      style="z-index:70;"
+      @touchstart.stop
+      @click.self="unlockModalOpen = false"
+    >
+      <div class="modal mech-box" @click.stop>
+        <div class="modal-head">
+          <b class="mono">{{ unlockConfigMode === 'save' ? 'UNLOCK // SAVE' : 'UNLOCK // REMOTE' }}</b>
+          <button class="icon-btn" type="button" @click="unlockModalOpen = false">×</button>
+        </div>
+        <p class="desc" style="margin-bottom:10px;">
+          密码仅直传至被控端，使用 Windows DPAPI 本地加密保存，绝不经过服务器、不回传客户端、不写入日志或剪贴板。
+        </p>
+        <form @submit.prevent="submitUnlockModal">
+          <div class="field">
+            <label>Windows 登录密码 / PIN</label>
+            <input
+              v-model="unlockPasswordInput"
+              class="input mono"
+              type="password"
+              autocomplete="off"
+              placeholder="输入解锁密码或 PIN"
+              required
+            />
+          </div>
+          <label v-if="unlockConfigMode === 'unlock'" class="setting-row" style="padding:4px 0 8px;">
+            <span style="font-size:12px;">加密保存于被控端（供下次一键/自动解锁）</span>
+            <label class="switch"><input v-model="unlockSaveCred" type="checkbox" /><span class="slider"></span></label>
+          </label>
+          <label v-if="unlockConfigMode === 'save' || unlockSaveCred" class="setting-row" style="padding:4px 0 10px;">
+            <span style="font-size:12px;">下次连接锁屏时自动解锁</span>
+            <label class="switch"><input v-model="unlockAutoAfterSave" type="checkbox" /><span class="slider"></span></label>
+          </label>
+          <div style="display:flex;gap:8px;justify-content:flex-end;">
+            <button class="btn ghost" type="button" @click="unlockModalOpen = false">取消</button>
+            <button class="btn primary" type="submit" :disabled="unlockBusy">
+              {{ unlockConfigMode === 'save' ? '加密保存' : '立即解锁' }}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
     <!-- Bottom Dual-Mode Keyboard Panel -->
     <MobileKeyboardPanel
       v-if="keyboardOpen"
@@ -1022,6 +1309,7 @@ onBeforeUnmount(() => {
       :pan-mode="panMode"
       :zoom="vpZoom"
       :initial-mode="keyboardMode"
+      :ime-offset-px="imeOffsetPx"
       @close="closeKeyboard"
       @mode-change="onKeyboardModeChange"
       @key="sendKeyEvent"
@@ -1032,13 +1320,43 @@ onBeforeUnmount(() => {
       @reset-viewport="onResetViewport"
     />
 
-    <!-- Perf HUD -->
-    <div class="perf-hud mono" @click="drawerOpen = !drawerOpen">
-      <span>{{ pathType }}</span>
-      <span>{{ rtt }}MS</span>
-      <span>{{ fps }}FPS</span>
-      <span>{{ mbps }}M</span>
-      <span>{{ lossPct }}%</span>
+    <!-- Draggable & Collapsible Perf HUD -->
+    <div
+      ref="hudEl"
+      class="perf-hud mono"
+      :class="{ collapsed: hudCollapsed }"
+      :style="hudStyle"
+      @pointerdown.stop="onHudPointerDown"
+      @pointermove.stop="onHudPointerMove"
+      @pointerup.stop="onHudPointerUp"
+      @pointercancel.stop="onHudPointerUp"
+      @touchstart.stop
+      @touchmove.stop.prevent
+      @touchend.stop
+    >
+      <div class="hud-body" @click.stop="onHudBodyClick">
+        <span class="hud-dot" :class="health"></span>
+        <template v-if="hudCollapsed">
+          <span>{{ rtt }}MS</span>
+        </template>
+        <template v-else>
+          <span>{{ pathType }}</span>
+          <span>{{ rtt }}MS</span>
+          <span>{{ fps }}FPS</span>
+          <span>{{ mbps }}M</span>
+          <span>{{ lossPct }}%</span>
+        </template>
+      </div>
+      <button
+        type="button"
+        class="hud-fold-btn"
+        :title="hudCollapsed ? '展开状态栏' : '折叠状态栏'"
+        @pointerdown.stop
+        @click.stop="toggleHudCollapsed"
+      >
+        <ChevronLeft v-if="hudCollapsed" :size="12" />
+        <ChevronRight v-else :size="12" />
+      </button>
     </div>
 
     <!-- File Transfer Drawer -->
@@ -1168,7 +1486,17 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="d-sec">
-          <div class="d-lbl mono">POWER</div>
+          <div class="d-lbl mono">POWER &amp; UNLOCK</div>
+          <div class="setting-row">
+            <span>锁屏自动解锁（本地 DPAPI）</span>
+            <label class="switch"><input :checked="autoUnlockEnabled" type="checkbox" @change="toggleAutoUnlockPref" /><span class="slider"></span></label>
+          </div>
+          <div style="display:flex;gap:6px;margin-bottom:8px;">
+            <button class="btn secondary sm full" @click="openUnlockModal('save')">
+              {{ unlockConfigured ? '更新解锁密码' : '设置解锁密码' }}
+            </button>
+            <button v-if="unlockConfigured" class="btn ghost sm" @click="clearSavedUnlockCred">清除</button>
+          </div>
           <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:6px;">
             <button class="btn secondary sm" @click="powerAction('lock')"><Power :size="12" /> 锁屏</button>
             <button class="btn secondary sm" @click="powerAction('sleep')">睡眠</button>
@@ -1211,10 +1539,42 @@ onBeforeUnmount(() => {
 .tb-sep { width: 1px; height: 18px; background: rgba(255, 255, 255, 0.14); margin: 0 2px; }
 
 .perf-hud {
-  position: absolute; top: 8px; right: 8px; z-index: 22;
-  background: rgba(9, 9, 11, 0.78); color: #f4f4f5; border: 1px solid rgba(255, 255, 255, 0.2);
-  border-radius: 2px; padding: 4px 8px; display: flex; gap: 8px; font-size: 10px; cursor: pointer;
+  position: fixed; top: 8px; right: 8px; z-index: 28;
+  background: rgba(9, 9, 11, 0.8); backdrop-filter: blur(6px);
+  color: #f4f4f5; border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 3px; padding: 3px 4px 3px 8px;
+  display: inline-flex; align-items: center; gap: 6px; font-size: 10px;
+  cursor: grab; touch-action: none; user-select: none;
 }
+.perf-hud:active { cursor: grabbing; }
+.perf-hud.collapsed { padding: 3px 4px 3px 6px; gap: 4px; opacity: 0.85; }
+.hud-body { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; }
+.hud-dot { width: 6px; height: 6px; border-radius: 50%; background: #4ade80; flex-shrink: 0; }
+.hud-dot.warn { background: #fbbf24; }
+.hud-dot.bad { background: #f87171; }
+.hud-fold-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 20px; height: 20px; border-radius: 2px;
+  color: #d4d4d8; background: rgba(255, 255, 255, 0.08);
+}
+.hud-fold-btn:hover { background: rgba(255, 255, 255, 0.18); color: #fff; }
+
+.lock-bar {
+  position: fixed; top: 38px; left: 50%; transform: translateX(-50%); z-index: 33;
+  display: inline-flex; align-items: center; gap: 6px;
+  background: rgba(9, 9, 11, 0.9); backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.3); border-radius: 3px;
+  padding: 5px 10px; color: #f4f4f5; font-size: 11px; white-space: nowrap;
+  max-width: 94vw; overflow-x: auto;
+}
+.lock-title { display: inline-flex; align-items: center; gap: 4px; font-weight: 700; }
+.lock-btn {
+  display: inline-flex; align-items: center; gap: 3px;
+  padding: 3px 8px; border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 2px; font-size: 10.5px; color: #f4f4f5; background: rgba(255, 255, 255, 0.06);
+}
+.lock-btn.primary { background: #f4f4f5; color: #09090b; border-color: #f4f4f5; font-weight: 700; }
+.lock-warn { color: #fbbf24; font-size: 10.5px; }
 
 /* Mobile UU-style vertical floating dock */
 .m-dock {
